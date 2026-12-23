@@ -71,9 +71,9 @@ public class TtmlParserTests
         Assert.True(line.HasBackgroundWords);
         var bg = line.BackgroundWords!;
         Assert.Equal(2, bg.Count);
-        Assert.Equal("(I ", bg[0].Text);
+        Assert.Equal("I ", bg[0].Text); // shown without brackets (12-10)
         Assert.Equal(TimeSpan.FromMilliseconds(12_000), bg[0].Start);
-        Assert.Equal("will)", bg[1].Text);
+        Assert.Equal("will", bg[1].Text);
         Assert.Equal(TimeSpan.FromMilliseconds(14_000), line.BackgroundEndTimestamp);
     }
 
@@ -231,7 +231,7 @@ public class TtmlParserTests
         Assert.Single(line.Words!);
         Assert.Equal("Lead", line.Words![0].Text.Trim());
         Assert.Single(line.BackgroundWords!);
-        Assert.Equal("(echo)", line.BackgroundWords![0].Text);
+        Assert.Equal("echo", line.BackgroundWords![0].Text); // shown without brackets (12-10)
         Assert.Equal(TimeSpan.FromMilliseconds(21_000), line.BackgroundWords![0].Start);
     }
 
@@ -544,10 +544,11 @@ public class TtmlParserTests
     [Fact]
     public void Parse_MoreParagraphsThanLineCap_StopsAtCap()
     {
-        // The lyrics list is not virtualized: a hostile sidecar of 200k <p>s realized
-        // every line on the UI thread.
+        // The hard guard against a hostile sidecar of hundreds of thousands of <p>s (a long
+        // transcript's lines are all kept; the lists show a window of them). Half a second
+        // apart, so every begin stays inside TTML's 24 h bound.
         var body = string.Concat(Enumerable.Range(0, EnhancedLrcParser.MaxLyricLines + 50)
-            .Select(i => $"<p begin=\"{i}s\">l{i}</p>"));
+            .Select(i => $"<p begin=\"{i * 500}ms\">l{i}</p>"));
         var ttml = $"<tt {Ns}><body><div>{body}</div></body></tt>";
 
         var (lines, _) = TtmlParser.Parse(ttml);

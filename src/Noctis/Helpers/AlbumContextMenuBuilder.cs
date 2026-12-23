@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows.Input;
 using Avalonia.Controls;
 using Avalonia.Media;
@@ -31,14 +32,25 @@ public sealed class AlbumContextMenuBuilder
     public MenuItem Metadata { get; private set; } = null!;
     /// <summary>GitHub #178: the album (or the Ctrl-selection) → one album. Bound by <see cref="BindGroupAlbums"/>.</summary>
     public MenuItem GroupAlbums { get; private set; } = null!;
+    /// <summary>Undo Grouping: puts back what Group into One Album / Move to Album changed. Bound by <see cref="Bind"/> (rebound by <see cref="BindUndoGroupAlbums"/>).</summary>
+    public MenuItem UndoGroupAlbums { get; private set; } = null!;
     public MenuItem EditDescription { get; private set; } = null!;
     public MenuItem Convert { get; private set; } = null!;
     public MenuItem ScanReplayGain { get; private set; } = null!;
-    public MenuItem SearchLyrics { get; private set; } = null!;
+    /// <summary>GitHub #195: every song of the album (or the Ctrl-selection) → the bulk Find Lyrics dialog. Bound by <see cref="BindFindLyrics"/>.</summary>
+    public MenuItem FindLyrics { get; private set; } = null!;
+    /// <summary>GitHub #267: the album (or the Ctrl-selection) → Get Genres from Discogs. Bound by <see cref="BindDiscogsGenres"/>.</summary>
+    public MenuItem DiscogsGenres { get; private set; } = null!;
     public MenuItem ShowFolder { get; private set; } = null!;
     /// <summary>GitHub #121: the album's songs → Send to Folder (copy or move). Bound by <see cref="BindSendToFolder"/>.</summary>
     public MenuItem SendToFolder { get; private set; } = null!;
     public MenuItem Remove { get; private set; } = null!;
+    /// <summary>GitHub #233: "Carousel Style ▸" Default / Cover / CD Jewel Case / Vinyl / Cassette
+    /// for this album. Bound by <see cref="BindCarouselStyle"/>.</summary>
+    public MenuItem CarouselStyle { get; private set; } = null!;
+    /// <summary>The Carousel Style ▸ rows: [0] Default, then one per <see cref="AlbumCarouselStyle"/>.</summary>
+    public MenuItem[] CarouselStyleRows { get; private set; } = Array.Empty<MenuItem>();
+    private Control? _host;
 
     public ContextMenu Menu { get; private set; } = null!;
 
@@ -63,6 +75,7 @@ public sealed class AlbumContextMenuBuilder
     /// <param name="removeIsDanger">Red Remove row; null = infer from an English "Remove from…" header.</param>
     public ContextMenu Build(string removeHeader, Control resourceHost, bool v2 = false, bool? removeIsDanger = null)
     {
+        _host = resourceHost;
         if (v2)
             return BuildV2(removeHeader, resourceHost,
                 removeIsDanger ?? removeHeader.StartsWith("Remove from", StringComparison.OrdinalIgnoreCase));
@@ -118,6 +131,9 @@ public sealed class AlbumContextMenuBuilder
         GroupAlbums.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(GroupAlbums);
 
+        UndoGroupAlbums = MenuV2.Row(resourceHost, Loc.T("GroupAlbums.Undo"), "MenuLineUngroup", visible: false);
+        items.Add(UndoGroupAlbums);
+
         EditDescription = new MenuItem { Header = "Update Description", IsVisible = false };
         EditDescription.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(EditDescription);
@@ -130,19 +146,25 @@ public sealed class AlbumContextMenuBuilder
         ScanReplayGain.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(ScanReplayGain);
 
-        SearchLyrics = new MenuItem { Header = "Search Lyrics", IsVisible = false };
-        SearchLyrics.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
-        items.Add(SearchLyrics);
+        DiscogsGenres = MenuV2.Row(resourceHost, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        items.Add(DiscogsGenres);
+
+        // No "Search Lyrics" here (GitHub #208): it searched the album's first song only and opened
+        // the lyrics page over whatever was playing. Find Lyrics… covers every song of the album.
+        FindLyrics = new MenuItem { Header = Loc.T("LibraryAlbums.FindLyrics"), IsVisible = false };
+        FindLyrics.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
+        items.Add(FindLyrics);
 
         // Lyrics Background Video ▸ — one clip for every song on this album (a song's own
         // clip still wins). Static commands; see Helpers.LyricsBackgroundOverrides.
-        LyricsBackground = new MenuItem { Header = "Lyrics Background Video" };
+        LyricsBackground = new MenuItem { Header = Loc.T("AlbumDetail.LyricsBackgroundVideo") };
         LyricsBackground.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
-        LyricsBackgroundChoose = new MenuItem { Header = "Choose video for this album", Command = LyricsBackgroundOverrides.ChooseForAlbumCommand };
+        LyricsBackgroundChoose = new MenuItem { Header = Loc.T("AlbumDetail.ChooseAlbumVideo"), Command = LyricsBackgroundOverrides.ChooseForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
-        LyricsBackgroundClear = new MenuItem { Header = "Use default video", Command = LyricsBackgroundOverrides.ClearForAlbumCommand };
+        LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
+        items.Add(BuildCarouselStyle(resourceHost));
 
         // Don't Scrobble This Album (static command; header and visibility set per Bind).
         DontScrobble = new MenuItem { IsVisible = false };
@@ -169,7 +191,7 @@ public sealed class AlbumContextMenuBuilder
 
     /// <summary>
     /// The v2 layout: [header] [tiles] · [playlist, favorite] · [metadata, description,
-    /// search lyrics, lyrics video ▸] · [folder, tools ▸] · [remove]. Same named items as the
+    /// find lyrics, lyrics video ▸] · [folder, tools ▸] · [remove]. Same named items as the
     /// classic menu, so <see cref="Bind"/> serves both; Play / Shuffle / Play Next / Add to
     /// Queue stay off-menu as the source the tiles copy their command from.
     /// </summary>
@@ -199,6 +221,7 @@ public sealed class AlbumContextMenuBuilder
         Unfavorite = MenuV2.Row(host, Loc.T("LibraryAlbums.RemoveFromFavorites"), "MenuLineHeart");
         MenuV2.IconPath(Unfavorite.Icon)?.Classes.Add("mv2-fav");
         items.Add(Unfavorite);
+        MenuV2.KeepOpen(Favorite, Unfavorite, () => Favorite.CommandParameter is Album { IsAllTracksFavorite: true });
         // Same row and icon as the track menu's Snooze (TrackContextMenuBuilder.BuildV2).
         SnoozeForMonth = MenuV2.Row(host, Loc.T("Menu.Snooze"), "MenuLineSnooze", visible: false);
         items.Add(SnoozeForMonth);
@@ -206,18 +229,21 @@ public sealed class AlbumContextMenuBuilder
         items.Add(new Separator());
         Metadata = MenuV2.Row(host, Loc.T("LibraryAlbums.Metadata"), "MenuLineEdit");
         items.Add(Metadata);
-        GroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Menu"), "MenuLineAlbum", visible: false);
+        GroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Menu"), "MenuLineGroupAlbums", visible: false);
         items.Add(GroupAlbums);
+        UndoGroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Undo"), "MenuLineUngroup", visible: false);
+        items.Add(UndoGroupAlbums);
         EditDescription = MenuV2.Row(host, Loc.T("AlbumDetail.EditDescription"), null, visible: false);
         items.Add(EditDescription);
-        SearchLyrics = MenuV2.Row(host, Loc.T("Lyrics.SearchLyrics"), "MenuLineLyrics", visible: false);
-        items.Add(SearchLyrics);
+        FindLyrics = MenuV2.Row(host, Loc.T("LibraryAlbums.FindLyrics"), "MenuLineLyricsBulk", visible: false);
+        items.Add(FindLyrics);
         LyricsBackground = MenuV2.Row(host, Loc.T("AlbumDetail.LyricsBackgroundVideo"), "MenuLineVideo");
         LyricsBackgroundChoose = new MenuItem { Header = Loc.T("AlbumDetail.ChooseAlbumVideo"), Command = LyricsBackgroundOverrides.ChooseForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
         LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
+        items.Add(BuildCarouselStyle(host));
 
         items.Add(new Separator());
         ShowFolder = MenuV2.Row(host, Loc.T("LibraryAlbums.ShowFolder"), "MenuLineFolder");
@@ -231,6 +257,9 @@ public sealed class AlbumContextMenuBuilder
         Tools.Items.Add(Convert);
         ScanReplayGain = MenuV2.Row(host, Loc.T("LibraryAlbums.ScanReplayGain"), "MenuLineReplayGain", visible: false);
         Tools.Items.Add(ScanReplayGain);
+        // GitHub #267
+        DiscogsGenres = MenuV2.Row(host, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        Tools.Items.Add(DiscogsGenres);
         DontScrobble = MenuV2.Row(host, string.Empty, "MenuLineScrobbleOff", visible: false);
         Tools.Items.Add(DontScrobble);
         items.Add(Tools);
@@ -263,7 +292,6 @@ public sealed class AlbumContextMenuBuilder
         ICommand? editDescriptionCommand = null,
         ICommand? convertCommand = null,
         ICommand? scanReplayGainCommand = null,
-        ICommand? searchLyricsCommand = null,
         ICommand? snoozeCommand = null)
     {
         Menu.DataContext = album;
@@ -303,11 +331,18 @@ public sealed class AlbumContextMenuBuilder
         BindOptional(EditDescription, editDescriptionCommand, album);
         BindOptional(Convert, convertCommand, album);
         BindOptional(ScanReplayGain, scanReplayGainCommand, album);
-        BindOptional(SearchLyrics, searchLyricsCommand, album);
         BindOptional(SnoozeForMonth, snoozeCommand, album);
+        // Discord 12-01: every album menu offers Undo Grouping by the one rule; the Albums page
+        // rebinds it for its Ctrl-selection (BindUndoGroupAlbums with its own command).
+        BindOptional(UndoGroupAlbums, ViewModels.UndoGroupingFlow.CommandFor(album), album);
 
         ShowFolder.Command = showInExplorerCommand;
         ShowFolder.CommandParameter = album;
+
+        // A release kept by its links alone has no file of its own to edit, convert, scan or show
+        // (Album.IsLinkedOnly, Discord 12-17), as on the album page's menu.
+        Metadata.IsVisible = ShowFolder.IsVisible = !album.IsLinkedOnly;
+        if (album.IsLinkedOnly) Convert.IsVisible = ScanReplayGain.IsVisible = false;
 
         Remove.Command = removeCommand;
         Remove.CommandParameter = album;
@@ -328,7 +363,7 @@ public sealed class AlbumContextMenuBuilder
     /// </summary>
     public void BindSendToFolder(Album album, ICommand? sendToFolderCommand)
     {
-        BindOptional(SendToFolder, sendToFolderCommand, album);
+        BindOptional(SendToFolder, album.IsLinkedOnly ? null : sendToFolderCommand, album);
         if (IsV2) MenuV2.RefreshLayout(Menu.Items);
     }
 
@@ -339,6 +374,78 @@ public sealed class AlbumContextMenuBuilder
     public void BindGroupAlbums(Album album, ICommand? groupCommand)
     {
         BindOptional(GroupAlbums, groupCommand, album);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
+    /// <summary>
+    /// Undo Grouping, next to Group into One Album: shown only with a command, which the view
+    /// passes only when the album holds songs a grouping changed that can be put back. <see cref="Bind"/>
+    /// already binds it for the album alone; the Albums page calls this for its Ctrl-selection.
+    /// </summary>
+    public void BindUndoGroupAlbums(Album album, ICommand? undoCommand)
+    {
+        BindOptional(UndoGroupAlbums, undoCommand, album);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
+    /// <summary>
+    /// GitHub #195: "Find Lyrics…" for every song of the album or the Ctrl-selection it is in
+    /// (hidden when null). Separate from <see cref="Bind"/> like <see cref="BindSendToFolder"/>.
+    /// </summary>
+    public void BindFindLyrics(Album album, ICommand? findLyricsCommand)
+    {
+        BindOptional(FindLyrics, findLyricsCommand, album);
+        // GitHub #214: while a hidden Find Lyrics run is pending, this entry brings it back.
+        FindLyrics.Header = ViewModels.MetadataHelper.PendingFindLyricsMenuHeader() ?? Loc.T("LibraryAlbums.FindLyrics");
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
+    /// <summary>
+    /// GitHub #267: "Get Genres from Discogs" for the album or the Ctrl-selection it is in (hidden
+    /// when null). Separate from <see cref="Bind"/> like <see cref="BindSendToFolder"/>.
+    /// </summary>
+    public void BindDiscogsGenres(Album album, ICommand? discogsGenresCommand)
+    {
+        BindOptional(DiscogsGenres, album.IsLinkedOnly ? null : discogsGenresCommand, album);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
+    private MenuItem BuildCarouselStyle(Control host)
+    {
+        CarouselStyle = MenuV2.Row(host, Loc.T("Menu.CarouselStyle"), "MenuLineCarousel", visible: false);
+        var rows = new List<MenuItem> { new() { Header = Loc.T("Menu.CarouselStyleDefault"), Command = AlbumCarouselStyleOverrides.SetCommand } };
+        foreach (var style in Enum.GetValues<AlbumCarouselStyle>())
+            rows.Add(new MenuItem { Header = Loc.T(StyleKey(style)), Command = AlbumCarouselStyleOverrides.SetCommand });
+        CarouselStyleRows = rows.ToArray();
+        foreach (var row in CarouselStyleRows) CarouselStyle.Items.Add(row);
+        return CarouselStyle;
+    }
+
+    private static string StyleKey(AlbumCarouselStyle style) => style switch
+    {
+        AlbumCarouselStyle.JewelCase => "Main.CarouselJewelCase",
+        AlbumCarouselStyle.Vinyl => "Main.CarouselVinyl",
+        AlbumCarouselStyle.Cassette => "Main.CarouselCassette",
+        _ => "Main.CarouselCover",
+    };
+
+    /// <summary>
+    /// GitHub #233: Carousel Style ▸ for the album, a check on <paramref name="current"/> (null =
+    /// Default, the global style). Hidden when <paramref name="visible"/> is false (the Album
+    /// Carousel built-in feature is off). Call after Bind.
+    /// </summary>
+    public void BindCarouselStyle(Album album, AlbumCarouselStyle? current, bool visible)
+    {
+        CarouselStyle.IsVisible = visible;
+        for (var i = 0; i < CarouselStyleRows.Length; i++)
+        {
+            AlbumCarouselStyle? style = i == 0 ? null : (AlbumCarouselStyle)(i - 1);
+            var row = CarouselStyleRows[i];
+            row.CommandParameter = new AlbumCarouselStyleOverrides.Choice(album, style);
+            var on = style == current;
+            row.Icon = on && _host != null ? MenuV2.LineIcon(_host, "MenuLineCheck") : null;
+            row.Tag = on; // read by tests
+        }
         if (IsV2) MenuV2.RefreshLayout(Menu.Items);
     }
 

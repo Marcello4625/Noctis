@@ -3,8 +3,10 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Noctis.Helpers;
 using Noctis.Mobile.Services;
+using Noctis.Mobile.Services.Account;
 using Noctis.Models;
 using Noctis.Services;
+using Noctis.Services.Sync;
 using Noctis.Localization;
 
 namespace Noctis.Mobile.ViewModels;
@@ -41,7 +43,7 @@ public sealed partial class LibraryViewModel : ObservableObject
         _history = history;
         _marshal = marshal ?? (a => Avalonia.Threading.Dispatcher.UIThread.Post(a));
 
-        _library.LibraryUpdated += (_, _) => _marshal(RefreshFromLibrary);
+        _library.LibraryUpdated += (_, _) => QueueRefresh();
         _library.FavoritesChanged += (_, _) => _marshal(RefreshFavourites);
         _library.ScanProgress += (_, n) => _marshal(() => ScanProgress = n);
         _library.ScanAborted += (_, all) => _marshal(() =>
@@ -65,8 +67,90 @@ public sealed partial class LibraryViewModel : ObservableObject
     /// null leaves their covers.</summary>
     public IArtistPhotoSource? ArtistPhotos { get; set; }
 
-    /// <summary>Pinned artists whose photo was asked for this session: a lookup that found nothing
-    /// (or failed) is not repeated on every refresh.</summary>
+    /// <summary>The link to the computer (the shell hands it over), which tells the phone's own
+    /// songs from the computer's for <see cref="Source"/>; null on a host without one.</summary>
+    public INoctisAccountService? Account { get; set; }
+
+    /// <summary>The user's choice of which songs the lists show (AppSettings.PhoneLibrarySource).
+    /// In force only while <see cref="CanChooseSource"/>: see <see cref="ActiveSource"/>.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveSource), nameof(IsSourceFiltered))]
+    private LibrarySource _source;
+
+    /// <summary>There are two sources to choose between: signed in to a computer, or its songs are
+    /// still in the library (the computer revoked this phone). Without either every song is the
+    /// phone's own, and the Library's source button is hidden.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveSource), nameof(IsSourceFiltered))]
+    private bool _canChooseSource;
+
+    /// <summary>The source the lists follow: the user's choice, or All while there is no choice.</summary>
+    public LibrarySource ActiveSource => CanChooseSource ? Source : LibrarySource.All;
+
+    /// <summary>The source button lights up while the lists show only one source.</summary>
+    public bool IsSourceFiltered => ActiveSource != LibrarySource.All;
+
+    /// <summary>Whether a song is in the source the lists follow now.</summary>
+    public bool InSource(Track track) => LibrarySources.Includes(Account, track, ActiveSource);
+
+    private bool RecheckSource()
+    {
+        var can = Account is { } account && (account.IsSignedIn || _library.Tracks.Any(account.IsRemote));
+        if (can == CanChooseSource) return false;
+        CanChooseSource = can;
+        return true;
+    }
+
+    /// <summary>Signed in or out: the source button shows or hides, and the lists re-read.</summary>
+    public void NotifyAccountChanged()
+    {
+        if (RecheckSource()) AfterUserEdit();
+    }
+
+    /// <summary>The source menu's pick: the lists re-read at once, and the choice is saved.</summary>
+    public async Task SetSourceAsync(LibrarySource source)
+    {
+        if (source == Source) return;
+        Source = source;
+        AfterUserEdit();
+        await UpdateSettingsAsync(s => s.PhoneLibrarySource = LibrarySources.Key(source), nameof(AppSettings.PhoneLibrarySource));
+    }
+
+    /// <summary>The Songs list: every song, or the source's.</summary>
+    public IEnumerable<Track> SourceSongs() => ActiveSource == LibrarySource.All ? Songs : Songs.Where(InSource);
+
+    /// <summary>The Albums grid: albums with at least one song in the source.</summary>
+    public IEnumerable<Album> SourceAlbums() =>
+        ActiveSource == LibrarySource.All ? _library.Albums : _library.Albums.Where(a => a.Tracks.Any(InSource));
+
+    /// <summary>
+    /// The Artists grid: artists with a song in the source, counted over those songs only (an
+    /// artist with 3 of their 12 songs on the phone reads "3 songs" under On This Phone). Grouped
+    /// the way the library groups them (LibraryService: by <see cref="Track.GroupingArtist"/>).
+    /// </summary>
+    public IEnumerable<Artist> SourceArtists()
+    {
+        if (ActiveSource == LibrarySource.All) return _library.Artists;
+        var buckets = new Dictionary<string, (HashSet<Guid> Tracks, HashSet<Guid> Albums)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var track in _library.Tracks)
+        {
+            if (!InSource(track)) continue;
+            var name = track.GroupingArtist;
+            if (!buckets.TryGetValue(name, out var bucket)) buckets[name] = bucket = (new HashSet<Guid>(), new HashSet<Guid>());
+            bucket.Tracks.Add(track.Id);
+            bucket.Albums.Add(track.AlbumId);
+        }
+        return _library.Artists
+            .Where(a => buckets.ContainsKey(a.Name))
+            .Select(a =>
+            {
+                var bucket = buckets[a.Name];
+                return new Artist { Id = a.Id, Name = a.Name, ImagePath = a.ImagePath, IsFavorite = a.IsFavorite, TrackCount = bucket.Tracks.Count, AlbumCount = bucket.Albums.Count };
+            });
+    }
+
+    /// <summary>Pinned and top artists whose photo was asked for this session: a lookup that found
+    /// nothing (or failed) is not repeated on every refresh.</summary>
     private readonly HashSet<string> _pinnedPhotoAsked = new(StringComparer.OrdinalIgnoreCase);
 
     public IPersistenceService Persistence => _persistence;
@@ -76,6 +160,16 @@ public sealed partial class LibraryViewModel : ObservableObject
 
     /// <summary>Raised on the UI thread after every rebuild (library update, favourites, playlists, pins).</summary>
     public event EventHandler? Refreshed;
+
+    /// <summary>The <see cref="Refreshed"/> args of a heart toggled (<see cref="RefreshFavourites"/>):
+    /// no song, album or artist changed but its favourite, so a page whose rows and order do not
+    /// depend on hearts keeps them.</summary>
+    public static readonly EventArgs FavouritesRefresh = new();
+
+    /// <summary>The <see cref="Refreshed"/> args of the number of offline copies changing
+    /// (<see cref="NotifyDownloadsChanged"/>, during a download batch as songs land): no song's
+    /// tags changed, though a source or the Downloaded filter may now hold other songs.</summary>
+    public static readonly EventArgs DownloadsRefresh = new();
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasMusic), nameof(ShowConnectCard), nameof(HasNotice), nameof(ShowSections))]
@@ -90,8 +184,12 @@ public sealed partial class LibraryViewModel : ObservableObject
     private bool _isScanning;
     [ObservableProperty] private int _scanProgress;
 
-    /// <summary>When this run's last scan finished (local time); null until one has. Settings → Rescan Library says so.</summary>
+    /// <summary>When the last scan finished (local time), this run's or the saved one
+    /// (AppSettings.PhoneLastScanUtc); null until one has. Settings → Rescan Library says so.</summary>
     [ObservableProperty] private DateTime? _lastScanLocal;
+
+    /// <summary>The clock Scan Library's Daily and Weekly read (tests set it).</summary>
+    internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasMusic), nameof(ShowConnectCard), nameof(HasNotice), nameof(ShowSections))]
@@ -253,6 +351,9 @@ public sealed partial class LibraryViewModel : ObservableObject
     [ObservableProperty] private bool _hasPinned;
     [ObservableProperty] private bool _hasRecentlyAdded;
     [ObservableProperty] private bool _hasOnRepeat;
+    [ObservableProperty] private bool _hasMostPlayed;
+    [ObservableProperty] private bool _hasDownloaded;
+    [ObservableProperty] private bool _hasTopArtists;
 
     /// <summary>The Shelf as a horizontal rail of covers (true) or a vertical list (false).</summary>
     [ObservableProperty] private bool _isShelfGrid = true;
@@ -277,8 +378,17 @@ public sealed partial class LibraryViewModel : ObservableObject
     /// <summary>The plain status line; the reconnect card carries the text while it is up.</summary>
     public bool ShowStatusLine => !NeedsReconnect && !string.IsNullOrEmpty(StatusText);
 
-    /// <summary>Every track, sorted by title. Rebuilt with one Reset on each library update.</summary>
+    /// <summary>Every track, sorted by title. Rebuilt with one Reset on each library update that
+    /// changed the songs or their titles.</summary>
     public BulkObservableCollection<Track> Songs { get; } = new();
+
+    /// <summary>The phone sorts the songs on the thread pool and only swaps them in on the UI
+    /// thread (see <see cref="RefreshFromLibrary"/>). Off in tests: the sort runs inline.</summary>
+    public bool SortOffUiThread { get; init; }
+
+    /// <summary>Test hook: each off-thread sort waits for one release of it before it runs, so a
+    /// test can land an update while a sort is in flight however fast the pool is.</summary>
+    internal SemaphoreSlim? SortGate { get; init; }
 
     /// <summary>The configured roots (SAF tree URIs on Android), mirrored from settings.</summary>
     public ObservableCollection<string> Folders { get; } = new();
@@ -291,6 +401,19 @@ public sealed partial class LibraryViewModel : ObservableObject
     public BulkObservableCollection<RailItem> PinnedRail { get; } = new();
     public BulkObservableCollection<RailItem> RecentlyAddedRail { get; } = new();
     public BulkObservableCollection<RailItem> OnRepeatRail { get; } = new();
+    public BulkObservableCollection<RailItem> MostPlayedRail { get; } = new();
+
+    /// <summary>Home › Top Artists: the artists with the most plays, as round artist tiles
+    /// (<see cref="TopArtistItems"/>).</summary>
+    public BulkObservableCollection<RailItem> TopArtistsRail { get; } = new();
+
+    /// <summary>Home › Downloaded: the albums with a song downloaded from the computer, newest
+    /// download first (<see cref="MobileLibrary.DownloadedAlbums"/>).</summary>
+    public BulkObservableCollection<RailItem> DownloadedRail { get; } = new();
+
+    /// <summary>Home › Downloaded's › page: every such album (the rail holds the first twelve).</summary>
+    public IEnumerable<RailItem> DownloadedAlbums() =>
+        MobileLibrary.DownloadedAlbums(_library, Account, int.MaxValue).Select(RailItem.ForAlbum);
 
     /// <summary>The Shelf's albums as rail tiles: Library → Recently Played.</summary>
     public BulkObservableCollection<RailItem> RecentlyPlayedRail { get; } = new();
@@ -305,7 +428,8 @@ public sealed partial class LibraryViewModel : ObservableObject
     /// </summary>
     public IEnumerable<Track> RecentlyAdded()
     {
-        var tracks = _library.Tracks;
+        // Under a source, its songs only (as the rail: its albums by their newest song of the source).
+        var tracks = ActiveSource == LibrarySource.All ? _library.Tracks : _library.Tracks.Where(InSource).ToList();
         var albumNewest = tracks.Where(t => t.AlbumId != Guid.Empty).GroupBy(t => t.AlbumId)
             .ToDictionary(g => g.Key, g => g.Max(t => t.DateAdded));
         DateTime Added(Track t) => t.AlbumId != Guid.Empty ? albumNewest[t.AlbumId] : t.DateAdded;
@@ -325,9 +449,41 @@ public sealed partial class LibraryViewModel : ObservableObject
     public IEnumerable<Track> OnRepeatTracks() =>
         OnRepeatRail.Select(r => r.Payload).OfType<Track>().Select(t => _library.GetTrackById(t.Id) ?? t);
 
-    /// <summary>A playlist's cover: the first of its tracks that has one.</summary>
+    /// <summary>Home's Most Played shows once this many songs have a counted play (On Repeat's
+    /// rule is three plays of one song; one song played once is not a chart yet).</summary>
+    internal const int MostPlayedMinSongs = 3;
+
+    /// <summary>Home's Top Artists shows once this many artists have a counted play.</summary>
+    internal const int TopArtistsMinArtists = 3;
+
+    /// <summary>Most Played's › list: every song with a counted play (Track.PlayCount, the number
+    /// Sort by Most Played uses), the hidden ones left out as everywhere (Tracks).</summary>
+    public IEnumerable<Track> MostPlayedTracks() => _library.Tracks.Where(t => t.PlayCount > 0);
+
+    /// <summary>A playlist's cover: its custom cover (set on the phone or synced from the
+    /// computer), else the first of its tracks that has one.</summary>
     public string? PlaylistArtwork(Playlist playlist) =>
-        playlist.TrackIds.Select(_library.GetTrackById).FirstOrDefault(t => !string.IsNullOrEmpty(t?.AlbumArtworkPath))?.AlbumArtworkPath;
+        HasCustomCover(playlist) ? playlist.CoverArtPath
+            : playlist.TrackIds.Select(_library.GetTrackById).FirstOrDefault(t => !string.IsNullOrEmpty(t?.AlbumArtworkPath))?.AlbumArtworkPath;
+
+    /// <summary>A playlist's song count as its page shows it: the songs the phone has. A playlist
+    /// synced from the computer can name songs that are not here (not in the phone's catalog,
+    /// hidden on the phone); counting its ids said more songs than the page lists.</summary>
+    public int PlaylistSongCount(Playlist playlist) =>
+        playlist.TrackIds.Count(id => _library.GetTrackById(id) != null);
+
+    public static bool HasCustomCover(Playlist playlist) =>
+        !string.IsNullOrEmpty(playlist.CoverArtPath) && CoverFileExists.GetOrAdd(playlist.CoverArtPath, File.Exists);
+
+    /// <summary>
+    /// Whether each playlist cover file exists, as last asked. Every refresh (a heart, a download
+    /// landing) asked the file system once per playlist; with 300 playlists that was most of the
+    /// Playlists page's refresh. Forgotten whenever the playlists are read again or a cover is set
+    /// or removed (a new cover is a new file name, PlaylistCovers.Store).
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> CoverFileExists = new(StringComparer.Ordinal);
+
+    private static void ForgetCoverChecks() => CoverFileExists.Clear();
 
     /// <summary>Pin or unpin an album on the Pinned rail (AppSettings.PinnedAlbumIds).</summary>
     public async Task SetAlbumPinnedAsync(Guid albumId, bool pinned)
@@ -417,9 +573,72 @@ public sealed partial class LibraryViewModel : ObservableObject
     }
 
     /// <summary>Desktop parity (SidebarViewModel.DeletePlaylistAsync): the playlist leaves
-    /// playlists.json, and the Pinned rail with it.</summary>
-    public Task DeletePlaylistAsync(Playlist playlist) =>
-        EditPlaylistsAsync(list => list.RemoveAll(p => p.Id == playlist.Id));
+    /// playlists.json, and the Pinned rail with it; its custom cover file goes too.</summary>
+    public async Task DeletePlaylistAsync(Playlist playlist)
+    {
+        await EditPlaylistsAsync(list => list.RemoveAll(p => p.Id == playlist.Id));
+        PlaylistCovers.DeleteOthers(playlist.Id, PlaylistCoversDirectory, except: null);
+        ForgetCoverChecks();
+    }
+
+    private string PlaylistCoversDirectory => PlaylistCovers.CoversDirectory(_persistence.DataDirectory);
+
+    /// <summary>
+    /// Desktop parity (EditPlaylistDialog's Change cover): <paramref name="image"/> becomes the
+    /// playlist's cover, saved in the data folder under a name made from its bytes (the image cache
+    /// is keyed by path), and ModifiedAt moves so the sync carries it to the computer. False when
+    /// the file is not a picture (JPEG, PNG, WebP, GIF, BMP) or is too big.
+    /// </summary>
+    public async Task<bool> SetPlaylistCoverAsync(Playlist playlist, byte[] image)
+    {
+        if (image.Length == 0 || image.Length > PlaylistCovers.MaxBytes || PlaylistCovers.ImageExtension(image) is null) return false;
+        string? path;
+        var dir = PlaylistCoversDirectory;
+        var temp = Path.Combine(dir, ".picked-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            path = await Task.Run(() =>
+            {
+                Directory.CreateDirectory(dir);
+                File.WriteAllBytes(temp, image);
+                return PlaylistCovers.Store(temp, playlist.Id, dir, move: true);
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DebugLog.Write("Library", $"Playlist cover not saved: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        if (path is null) return false;
+        ForgetCoverChecks();
+        var now = DateTime.UtcNow;
+        playlist.CoverArtPath = path;
+        await EditPlaylistAsync(playlist, p =>
+        {
+            p.CoverArtPath = path;
+            p.ModifiedAt = now;
+        });
+        return true;
+    }
+
+    /// <summary>Desktop parity (Remove custom cover): back to the automatic cover (the first
+    /// song's), with a ModifiedAt bump for the sync.</summary>
+    public async Task RemovePlaylistCoverAsync(Playlist playlist)
+    {
+        var now = DateTime.UtcNow;
+        playlist.CoverArtPath = null;
+        await EditPlaylistAsync(playlist, p =>
+        {
+            p.CoverArtPath = null;
+            p.ModifiedAt = now;
+        });
+        PlaylistCovers.DeleteOthers(playlist.Id, PlaylistCoversDirectory, except: null);
+        ForgetCoverChecks();
+    }
 
     /// <summary>Desktop parity (PlaylistViewModel.RemoveTrack): the songs leave the playlist with
     /// their "added" stamps (TrackAddedAt), and ModifiedAt moves so the sync carries it. Not for
@@ -469,6 +688,7 @@ public sealed partial class LibraryViewModel : ObservableObject
         try
         {
             _playlists = await _persistence.LoadPlaylistsAsync();
+            ForgetCoverChecks();
         }
         catch (Exception ex)
         {
@@ -515,7 +735,11 @@ public sealed partial class LibraryViewModel : ObservableObject
 
     /// <summary>The desktop songs' offline copies changed: open lists (Downloaded, the Downloaded
     /// filter) re-read.</summary>
-    public void NotifyDownloadsChanged() => Refreshed?.Invoke(this, EventArgs.Empty);
+    public void NotifyDownloadsChanged()
+    {
+        RefreshDownloaded();
+        Refreshed?.Invoke(this, DownloadsRefresh);
+    }
 
     /// <summary>The UI language changed: the rails' subtitles ("Artist", "12 songs") and the open
     /// pages' rows are rebuilt; the library itself is unchanged.</summary>
@@ -544,19 +768,33 @@ public sealed partial class LibraryViewModel : ObservableObject
         {
             _applyingSettings = true;
             ScanOnStartup = settings.ScanOnStartup;
+            _scanInterval = ScanSchedules.ParseInterval(settings.PhoneScanSchedule);
             _applyingSettings = false;
+            OnPropertyChanged(nameof(ScanSchedule));
         }
+        // A scan this run already finished is newer than the saved one.
+        LastScanLocal ??= settings.PhoneLastScanUtc?.ToLocalTime();
         _pinnedAlbumIds = settings.PinnedAlbumIds.ToList();
         _pinnedArtistNames = settings.PinnedArtistNames.ToList();
         _pinnedTrackIds = settings.PinnedTrackIds.ToList();
         LibraryRowKeys = settings.PhoneLibraryRows.ToList();
+        Source = LibrarySources.Parse(settings.PhoneLibrarySource);
+        _settingsApplied = true;
     }
 
-    public async Task InitializeAsync()
+    /// <summary>The host applied the settings at start (<see cref="ApplySettings"/>): the start does
+    /// not read them again. That second read put back a source picked during the library load
+    /// whose save had not landed yet, and read settings.json once more on every cold launch.</summary>
+    private bool _settingsApplied;
+
+    public Task InitializeAsync() => InitializeAsync(null);
+
+    /// <param name="settings">The start's one read (ShellViewModel.InitializeAsync); null = read here.</param>
+    public async Task InitializeAsync(AppSettings? settings)
     {
         try
         {
-            ApplySettings(await _persistence.LoadSettingsAsync());
+            if (!_settingsApplied) ApplySettings(settings ?? await _persistence.LoadSettingsAsync());
             await LoadPlaylistsAsync();
             RefreshFromLibrary();
         }
@@ -703,6 +941,7 @@ public sealed partial class LibraryViewModel : ObservableObject
 
     partial void OnScanOnStartupChanged(bool value)
     {
+        OnPropertyChanged(nameof(ScanSchedule));
         if (_applyingSettings) return;
         _scanOnStartupSetByUser = true;
         _ = SaveScanOnStartupAsync(value);
@@ -711,8 +950,41 @@ public sealed partial class LibraryViewModel : ObservableObject
     private Task SaveScanOnStartupAsync(bool value) =>
         UpdateSettingsAsync(s => s.ScanOnStartup = value, "Scan on startup");
 
-    /// <summary>The host calls this once the library has loaded at launch.</summary>
-    public Task ScanAtStartupAsync() => ScanOnStartup && (HasFolders || AllMusic) ? ScanAsync() : Task.CompletedTask;
+    /// <summary>How often a start scans while <see cref="ScanOnStartup"/> is on (AppSettings.PhoneScanSchedule).</summary>
+    private ScanSchedule _scanInterval;
+
+    /// <summary>Settings › Library › Scan Library: Every Start (the default), Daily, Weekly, or
+    /// Manual Only (<see cref="ScanOnStartup"/> off). Set through <see cref="SetScanSchedule"/>.</summary>
+    public ScanSchedule ScanSchedule => ScanOnStartup ? _scanInterval : ScanSchedule.Manual;
+
+    /// <summary>A pick on the Scan Library menu: applied at once, saved in one write.</summary>
+    public void SetScanSchedule(ScanSchedule schedule)
+    {
+        var on = schedule != ScanSchedule.Manual;
+        if (on) _scanInterval = schedule;
+        var interval = _scanInterval;
+        _scanOnStartupSetByUser = true;
+        _applyingSettings = true;
+        ScanOnStartup = on;
+        _applyingSettings = false;
+        OnPropertyChanged(nameof(ScanSchedule));
+        _ = UpdateSettingsAsync(s =>
+        {
+            s.ScanOnStartup = on;
+            s.PhoneScanSchedule = ScanSchedules.Key(interval);
+        }, nameof(AppSettings.PhoneScanSchedule));
+    }
+
+    /// <summary>The host calls this once the library has loaded at launch: a scan when Scan Library
+    /// says one is due by the last scan's time (<see cref="ScanSchedules.IsDue"/>).</summary>
+    public Task ScanAtStartupAsync()
+    {
+        if (!(HasFolders || AllMusic)) return Task.CompletedTask;
+        var last = LastScanLocal?.ToUniversalTime();
+        if (ScanSchedules.IsDue(ScanSchedule, last, UtcNow())) return ScanAsync();
+        DebugLog.Write("Library", $"Start scan skipped: {ScanSchedule}, last scan {last:u}");
+        return Task.CompletedTask;
+    }
 
     /// <summary>Set when a scan is asked for while one runs: the running one goes again once it
     /// ends, so a folder added or removed mid-scan is never left out of (or in) the library.</summary>
@@ -764,11 +1036,21 @@ public sealed partial class LibraryViewModel : ObservableObject
                 }
                 if (folders.Count == 0 && !_scanWithoutFolders) break;
                 _scanWithoutFolders = false;
-                await _library.ScanAsync(folders);
+                // On the pool: the Core scan awaits without ConfigureAwait(false), so started
+                // from here everything after the file walk (the library sort, the cover pass's
+                // existence probe per album, the library.json save) ran on the UI thread and
+                // froze the app at the end of every startup scan. Its events are marshalled.
+                await Task.Run(() => _library.ScanAsync(folders));
             }
             while (_scanAgain);
             if (StatusText == Loc.T("Mobile.Library.Scanning")) StatusText = string.Empty; // ScanAborted may have replaced it
-            if ((HasFolders || AllMusic) && !NeedsReconnect) LastScanLocal = DateTime.Now;
+            if ((HasFolders || AllMusic) && !NeedsReconnect)
+            {
+                // Saved: Scan Library's Daily and Weekly count from it on the next starts.
+                var finished = UtcNow();
+                LastScanLocal = finished.ToLocalTime();
+                _ = UpdateSettingsAsync(s => s.PhoneLastScanUtc = finished, nameof(AppSettings.PhoneLastScanUtc));
+            }
         }
         catch (Exception ex)
         {
@@ -801,6 +1083,7 @@ public sealed partial class LibraryViewModel : ObservableObject
             DebugLog.Write("Library", $"Playlist load failed: {ex.Message}");
             _playlists = new List<Playlist>();
         }
+        ForgetCoverChecks();
         PlaylistCount = _playlists.Count;
     }
 
@@ -811,9 +1094,34 @@ public sealed partial class LibraryViewModel : ObservableObject
         HasFolders = Folders.Count > 0;
     }
 
+    /// <summary>Set while a refresh is posted to the UI thread and has not run yet.</summary>
+    private int _refreshQueued;
+
+    /// <summary>
+    /// A library update, on whatever thread raised it. A burst (the load, the shell's start, a
+    /// scan's publishes, the sync after it) that arrives while the UI thread is busy is one
+    /// refresh, not one per event queued behind each other: each re-read the whole library.
+    /// </summary>
+    private void QueueRefresh()
+    {
+        if (Interlocked.Exchange(ref _refreshQueued, 1) == 1) return;
+        _marshal(RefreshFromLibrary);
+    }
+
+    // The songs (and their titles) the last title sort was taken from, in the library's order:
+    // an update that changed neither (a cover attached, a play counted, the shell's start, a
+    // scan that found nothing new) keeps the sorted list instead of sorting every song again.
+    private Track[] _sortedFrom = Array.Empty<Track>();
+    private string?[] _sortedTitles = Array.Empty<string?>();
+    private bool _sorting;
+    private bool _sortAgain;
+
+    /// <summary>The off-thread sort in flight (<see cref="SortOffUiThread"/>), for tests.</summary>
+    internal Task PendingSort { get; private set; } = Task.CompletedTask;
+
     private void RefreshFromLibrary()
     {
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Volatile.Write(ref _refreshQueued, 0);
         var tracks = _library.Tracks;
         SongCount = tracks.Count;
         AlbumCount = _library.Albums.Count;
@@ -821,18 +1129,104 @@ public sealed partial class LibraryViewModel : ObservableObject
         FavoriteCount = tracks.Count(t => t.IsFavorite);
         var cutoff = DateTime.UtcNow.AddDays(-RecentlyAddedDays);
         RecentlyAddedCount = tracks.Count(t => t.DateAdded >= cutoff);
-        Songs.ReplaceAll(tracks.OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase));
-        var sorted = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+        // A sort still running: it goes again with the library as it is when it ends.
+        if (_sorting)
+        {
+            _sortAgain = true;
+            return;
+        }
+        if (SameSongsAsSorted(tracks))
+        {
+            AfterSongs();
+            return;
+        }
+
+        var source = tracks.ToArray();
+        _sortedFrom = source;
+        _sortedTitles = Array.ConvertAll(source, t => (string?)t.Title);
+        if (!SortOffUiThread)
+        {
+            ApplySorted(SortByTitle(source));
+            return;
+        }
+        // The culture-aware title sort of every song held the UI thread for a good part of a
+        // second on a big library (owner's ~4,400 songs), at every library update during the
+        // startup load and scan: the app sat unresponsive while it loaded (Discord #mobile-beta).
+        // It runs on the pool; only the swap comes back.
+        _sorting = true;
+        PendingSort = SortAndApplyAsync(source);
+    }
+
+    private async Task SortAndApplyAsync(Track[] source)
+    {
+        Track[]? sorted = null;
+        try
+        {
+            sorted = await Task.Run(async () =>
+            {
+                if (SortGate is { } gate) await gate.WaitAsync().ConfigureAwait(false);
+                return SortByTitle(source);
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Library", $"Song sort failed: {ex.Message}");
+        }
+        _marshal(() =>
+        {
+            _sorting = false;
+            if (sorted != null) ApplySorted(sorted);
+            else _sortedFrom = Array.Empty<Track>(); // the next update sorts again
+            if (_sortAgain)
+            {
+                _sortAgain = false;
+                RefreshFromLibrary();
+            }
+        });
+    }
+
+    private static Track[] SortByTitle(Track[] tracks)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var sorted = tracks.OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        // Measured 5-12 ms on the emulator with 1206 songs. Logged when slow, so a big library
+        // or a slow phone shows it.
+        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        if (ms >= SlowRefreshMs)
+            DebugLog.Write("Library", $"slow song sort: {tracks.Length} songs, {ms:F0} ms");
+        return sorted;
+    }
+
+    private bool SameSongsAsSorted(IReadOnlyList<Track> tracks)
+    {
+        if (tracks.Count != _sortedFrom.Length) return false;
+        for (var i = 0; i < tracks.Count; i++)
+        {
+            if (!ReferenceEquals(tracks[i], _sortedFrom[i])
+                || !string.Equals(tracks[i].Title, _sortedTitles[i], StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private void ApplySorted(Track[] sorted)
+    {
+        Songs.ReplaceAll(sorted);
+        AfterSongs();
+    }
+
+    /// <summary>The rails, the play-log rows and the open pages, once Songs is current.</summary>
+    private void AfterSongs()
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        RecheckSource();   // the computer's songs came or went (a sync, a sign-out)
         RefreshRails();
         RefreshRecents();
         Refreshed?.Invoke(this, EventArgs.Empty);
-        // Runs on each library update, a scan's progressive publishes too (every 1.5 s while it
-        // finds songs). Measured 10-20 on the emulator with 1206 songs: 5-12 ms each, 12-14 per
-        // re-reading scan, 3 per scan with no changes. Logged when slow, so a big library or a
-        // slow phone shows it.
         var total = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         if (total >= SlowRefreshMs)
-            DebugLog.Write("Library", $"slow refresh: {tracks.Count} songs, sort {sorted:F0} ms, total {total:F0} ms (scanning={IsScanning})");
+            DebugLog.Write("Library", $"slow refresh: {Songs.Count} songs, rails and pages {total:F0} ms (scanning={IsScanning})");
     }
 
     private const double SlowRefreshMs = 100;
@@ -846,7 +1240,7 @@ public sealed partial class LibraryViewModel : ObservableObject
     private void RefreshFavourites()
     {
         FavoriteCount = _library.Tracks.Count(t => t.IsFavorite);
-        Refreshed?.Invoke(this, EventArgs.Empty);
+        Refreshed?.Invoke(this, FavouritesRefresh);
     }
 
     /// <summary>Pinned and Recently Added: library structure and pins only.</summary>
@@ -861,33 +1255,48 @@ public sealed partial class LibraryViewModel : ObservableObject
         // The artist's photo when the phone has one, else the cover; a missing photo is asked for.
         var pinnedArtists = pinnedArtistList
             .Select(a => RailItem.ForArtist(a, ArtistPhotos?.CachedPhoto(a.Name) ?? artistArt?.GetValueOrDefault(a.Name)));
-        foreach (var artist in pinnedArtistList) AskPinnedArtistPhoto(artist.Name);
+        foreach (var artist in pinnedArtistList) AskArtistPhoto(artist.Name);
         var pinned = _pinnedAlbumIds.Select(_library.GetAlbumById).OfType<Album>().Select(RailItem.ForAlbum)
             .Concat(pinnedArtists)
-            .Concat(_playlists.Where(p => p.IsPinned).Select(p => RailItem.ForPlaylist(p, PlaylistArtwork(p))))
+            .Concat(_playlists.Where(p => p.IsPinned).Select(p => RailItem.ForPlaylist(p, PlaylistArtwork(p), PlaylistSongCount(p))))
             .Concat(_pinnedTrackIds.Select(_library.GetTrackById).OfType<Track>().Select(RailItem.ForTrack))
             .ToList();
         MobileLibrary.ReplaceIfChanged(PinnedRail, pinned);
         HasPinned = PinnedRail.Count > 0;
 
-        var recent = MobileLibrary.RecentlyAddedAlbums(_library, RailSize).Select(RailItem.ForAlbum).ToList();
+        var recent = MobileLibrary.RecentlyAddedAlbums(_library, RailSize, InSource).Select(RailItem.ForAlbum).ToList();
         MobileLibrary.ReplaceIfChanged(RecentlyAddedRail, recent);
         HasRecentlyAdded = RecentlyAddedRail.Count > 0;
+
+        RefreshDownloaded();
     }
 
-    /// <summary>A pinned artist's circle shows on the Library tab: ask once a session for a photo
+    /// <summary>Home › Downloaded: the library or the offline copies changed.</summary>
+    private void RefreshDownloaded()
+    {
+        var downloaded = MobileLibrary.DownloadedAlbums(_library, Account, RailSize).Select(RailItem.ForAlbum).ToList();
+        MobileLibrary.ReplaceIfChanged(DownloadedRail, downloaded);
+        HasDownloaded = DownloadedRail.Count > 0;
+    }
+
+    /// <summary>A pinned or top artist's circle shows on a rail: ask once a session for a photo
     /// the phone does not have yet, and rebuild the rails when one arrives.</summary>
-    private void AskPinnedArtistPhoto(string name)
+    private void AskArtistPhoto(string name)
     {
         if (ArtistPhotos is not { } photos || photos.CachedPhoto(name) != null || !_pinnedPhotoAsked.Add(name)) return;
-        _ = LoadPinnedArtistPhotoAsync(photos, name);
+        _ = LoadArtistPhotoAsync(photos, name);
     }
 
-    private async Task LoadPinnedArtistPhotoAsync(IArtistPhotoSource photos, string name)
+    private async Task LoadArtistPhotoAsync(IArtistPhotoSource photos, string name)
     {
         try
         {
-            if (await photos.GetPhotoAsync(name, CancellationToken.None) != null) _marshal(RefreshRails);
+            if (await photos.GetPhotoAsync(name, CancellationToken.None) != null)
+                _marshal(() =>
+                {
+                    RefreshRails();
+                    RefreshRecents();
+                });
         }
         catch (Exception ex)
         {
@@ -896,7 +1305,7 @@ public sealed partial class LibraryViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Shelf and On Repeat: the play log. Called on every library refresh and by the shell
+    /// Shelf and On Repeat: the play log; Most Played and Top Artists: the play counts. Called on every library refresh and by the shell
     /// whenever a track starts (the play is recorded before CurrentTrack changes).
     /// </summary>
     public void RefreshRecents()
@@ -914,5 +1323,50 @@ public sealed partial class LibraryViewModel : ObservableObject
             .Select(RailItem.ForTrack).ToList();
         MobileLibrary.ReplaceIfChanged(OnRepeatRail, onRepeat);
         HasOnRepeat = OnRepeatRail.Count > 0;
+
+        // Most Played: the songs of all time by play count, as the computer's Home (most first,
+        // ties by the more recent play).
+        var played = MostPlayedTracks().ToList();
+        var mostPlayed = played.Count < MostPlayedMinSongs ? new List<RailItem>()
+            : played.OrderByDescending(t => t.PlayCount).ThenByDescending(t => t.LastPlayed ?? DateTime.MinValue)
+                .Take(RailSize).Select(RailItem.ForTrack).ToList();
+        MobileLibrary.ReplaceIfChanged(MostPlayedRail, mostPlayed);
+        HasMostPlayed = MostPlayedRail.Count > 0;
+
+        MobileLibrary.ReplaceIfChanged(TopArtistsRail, TopArtistItems(played));
+        HasTopArtists = TopArtistsRail.Count > 0;
+    }
+
+    /// <summary>
+    /// Top Artists (beta testers 11-22): the desktop Home's rule, the artists whose songs have the
+    /// most counted plays (Track.PlayCount added up by Track.GroupingArtist, the Artists list's key;
+    /// "Unknown Artist" left out), most first. Each shows its photo when the phone has one, else the
+    /// cover of its most played song. Read from <paramref name="played"/>, the songs with a play,
+    /// so it costs no second walk of the library; nothing until three artists have a play.
+    /// </summary>
+    private List<RailItem> TopArtistItems(IReadOnlyList<Track> played)
+    {
+        var byArtist = new Dictionary<string, (int Plays, string? Cover, int CoverPlays)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var track in played)
+        {
+            var name = track.GroupingArtist;
+            if (string.IsNullOrWhiteSpace(name) || name.Equals("Unknown Artist", StringComparison.OrdinalIgnoreCase)) continue;
+            byArtist.TryGetValue(name, out var entry);
+            var (cover, coverPlays) = (entry.Cover, entry.CoverPlays);
+            if (!string.IsNullOrEmpty(track.AlbumArtworkPath) && (cover == null || track.PlayCount > coverPlays))
+                (cover, coverPlays) = (track.AlbumArtworkPath, track.PlayCount);
+            byArtist[name] = (entry.Plays + track.PlayCount, cover, coverPlays);
+        }
+        if (byArtist.Count < TopArtistsMinArtists) return new List<RailItem>();
+        var items = new List<RailItem>();
+        foreach (var (name, entry) in byArtist.OrderByDescending(kv => kv.Value.Plays)
+                     .ThenBy(kv => kv.Key, StringComparer.CurrentCultureIgnoreCase).Take(RailSize))
+        {
+            var artist = _library.Artists.FirstOrDefault(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase))
+                ?? new Artist { Name = name };
+            AskArtistPhoto(artist.Name);
+            items.Add(RailItem.ForArtist(artist, ArtistPhotos?.CachedPhoto(artist.Name) ?? entry.Cover));
+        }
+        return items;
     }
 }

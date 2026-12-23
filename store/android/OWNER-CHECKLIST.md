@@ -1,8 +1,8 @@
 # Noctis for Android — first upload, owner checklist
 
 Do these in order. Commands run in PowerShell from
-`C:\Users\okfer\Downloads\Noctis\Noctis-phase3` (branch `android-phase4`, or wherever
-Phase 4 was merged). Anything in `store/android/` is ready to copy.
+`C:\Users\okfer\Downloads\Noctis\Noctis` (branch `release/1.7.1`; the old Noctis-phase3 /
+android-phase4 checkout is long merged). Anything in `store/android/` is ready to copy.
 
 Prerequisite: your Play Console developer account is created, paid and identity-verified
 (design spec §8 steps 1–4). If verification is still pending, do steps 1–3 below anyway.
@@ -115,7 +115,9 @@ Dashboard → "Set up your app". Work through every item with
 7. Data safety → No data collected or shared
 8. Government apps, Financial features, Health → No / none
 9. Advertising ID → No
-10. Foreground service permissions → Media playback, the two texts, the video link from step 4
+10. Foreground service permissions → Media playback, the two texts, the video link from step 4;
+    since beta 6 also Data sync (background downloads), its texts and video in
+    `play-console-answers.md`
 11. Store settings → Music & Audio, contact email, website
 12. Main store listing → the three text files, `icon-512.png`, `feature-graphic.png`,
     the PNGs in `store/android/screenshots/` (in file-name order). That folder doesn't

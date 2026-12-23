@@ -171,6 +171,22 @@ public class BuiltInFeaturesTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void Scrobbling_ReadsOff_AfterLastFmLogOut()
+    {
+        var vm = Settings();
+        var row = vm.BuiltInFeatures.Single(r => r.Key == "Scrobbling");
+        vm.IsLastFmConnected = true;
+        vm.LastFmScrobblingEnabled = true;
+        Assert.True(row.IsOn);
+
+        vm.LogoutLastFmCommand.Execute(null);
+
+        Assert.False(vm.LastFmScrobblingEnabled);
+        Assert.False(row.IsOn);
+        Assert.False(row.CanToggle); // no account left to scrobble to
+    }
+
+    [AvaloniaFact]
     public void Card_HidesWhileSearchingPlugins()
     {
         var vm = Settings();
@@ -181,6 +197,24 @@ public class BuiltInFeaturesTests : IDisposable
         vm.PluginSearchText = "lyrics";
         Assert.False(vm.ShowBuiltInFeatures);
         Assert.True(raised);
+    }
+
+    /// <summary>The Plugins search finds a Built-in Feature by name (searching "Discord" used to
+    /// hide the card and say no plugin matches).</summary>
+    [AvaloniaFact]
+    public void Card_SearchShowsTheMatchingRowsOnly()
+    {
+        var vm = Settings();
+        _ = vm.BuiltInFeatures;
+        vm.PluginSearchText = "discord";
+        Assert.True(vm.ShowBuiltInFeatures);
+        Assert.Equal(new[] { "Discord" }, vm.VisibleBuiltInFeatures.Select(r => r.Key));
+        Assert.False(vm.ShowNoPluginMatches);
+        vm.PluginSearchText = "zzz nothing";
+        Assert.False(vm.ShowBuiltInFeatures);
+        Assert.True(vm.ShowNoPluginMatches);
+        vm.PluginSearchText = "";
+        Assert.Same(vm.BuiltInFeatures, vm.VisibleBuiltInFeatures);
     }
 
     // ── Effects ──
@@ -249,6 +283,168 @@ public class BuiltInFeaturesTests : IDisposable
 
         settings.AlbumCarouselEnabled = true;
         Assert.True(albums.IsCarouselView);
+    }
+
+    /// <summary>A feature switched off leaves no usable settings behind: Player hides the Mini
+    /// player sub-tab and its card, Lyrics closes the visualizer's options under
+    /// its greyed switch and says where the feature was turned off.</summary>
+    [AvaloniaFact]
+    public void SettingsPages_HideTheOptionsOfAFeatureThatIsOff()
+    {
+        var vm = Settings();
+        vm.LyricsVisualizerEnabled = true;
+        vm.SelectedSettingsTab = SettingsViewModel.TabPlayer;
+        var view = new SettingsView { DataContext = vm };
+        var window = new Window { Width = 920, Height = 720, Content = view };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            // Tab pages are realized on their first visit (GitHub #139): visit Lyrics too.
+            vm.SelectedSettingsTab = SettingsViewModel.TabLyrics;
+            Dispatcher.UIThread.RunJobs();
+            // Layout B (owner 12-19): the Mini player section is Player's "Mini" sub-tab; with the
+            // feature off its card hides and the strip stops offering the sub-tab.
+            var miniCard = view.FindControl<Border>("MiniPlayerSectionCard")!;
+            var vizOptions = view.FindControl<Noctis.Controls.CollapsibleContent>("LyricsVisualizerOptions")!;
+            var vizHint = view.FindControl<Noctis.Controls.CollapsibleContent>("LyricsVisualizerFeatureOffHint")!;
+            string[] PlayerSubTabs() => vm.SubTabsOf(SettingsViewModel.TabPlayer).Select(s => s.Key).ToArray();
+            vm.SelectSubTab(SettingsViewModel.TabPlayer, SettingsViewModel.SubPlayerMini);
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.True(miniCard.IsVisible);
+            Assert.Contains(SettingsViewModel.SubPlayerMini, PlayerSubTabs());
+            Assert.True(vizOptions.IsOpen);
+            Assert.False(vizHint.IsOpen);
+
+            vm.MiniPlayerEnabled = false;
+            vm.VisualizerEnabled = false;
+            Dispatcher.UIThread.RunJobs();
+            Assert.DoesNotContain(SettingsViewModel.SubPlayerMini, PlayerSubTabs());
+            Assert.Equal(SettingsViewModel.SubPlayerButtons, vm.SelectedSubTab(SettingsViewModel.TabPlayer));
+            Assert.False(miniCard.IsVisible);
+            Assert.False(vizOptions.IsOpen);
+            Assert.True(vizHint.IsOpen);
+            Assert.True(vm.LyricsVisualizerEnabled); // the user's own switch is kept
+
+            vm.MiniPlayerEnabled = true;
+            vm.VisualizerEnabled = true;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Contains(SettingsViewModel.SubPlayerMini, PlayerSubTabs());
+            Assert.True(miniCard.IsVisible);
+            Assert.True(vizOptions.IsOpen);
+            Assert.False(vizHint.IsOpen);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    /// <summary>Found by clicking in the app: with the Player page on screen, Mini Player off and
+    /// on again left "Clicking the artwork" on Lyrics Page for good. The picker echoed the
+    /// option it was showing while its list was rebuilt, and that echo was stored over the
+    /// user's Mini Player choice.</summary>
+    [AvaloniaFact]
+    public void MiniPlayerOffAndOnAgain_WithThePlayerPageOnScreen_KeepsTheStoredArtworkChoice()
+    {
+        var vm = Settings();
+        vm.PlaybackBarArtworkClick = "MiniPlayer";
+        // As in the app: the feature is already off when the page first shows its picker.
+        vm.MiniPlayerEnabled = false;
+        vm.SelectedSettingsTab = SettingsViewModel.TabPlayer;
+        var view = new SettingsView { DataContext = vm };
+        var window = new Window { Width = 920, Height = 720, Content = view };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("MiniPlayer", vm.PlaybackBarArtworkClick);
+            Assert.Equal("LyricsPage", vm.SelectedArtworkClickOption?.Value);
+            // The switch lives on another page: the Player page stays loaded behind it.
+            vm.SelectedSettingsTab = SettingsViewModel.TabPlugins;
+            Dispatcher.UIThread.RunJobs();
+
+            vm.MiniPlayerEnabled = true;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("MiniPlayer", vm.PlaybackBarArtworkClick);
+            Assert.Equal("MiniPlayer", vm.SelectedArtworkClickOption?.Value);
+
+            // And the picker itself shows it once the page is back on screen: it kept
+            // showing Lyrics Page while the island already opened the mini player.
+            vm.SelectedSettingsTab = SettingsViewModel.TabPlayer;
+            Dispatcher.UIThread.RunJobs();
+            var combo = view.FindControl<ComboBox>("ArtworkClickCombo")!;
+            Assert.Equal("MiniPlayer", (combo.SelectedItem as SettingsViewModel.LyricsChoiceOption)?.Value);
+            Assert.Equal("MiniPlayer", vm.PlaybackBarArtworkClick);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    /// <summary>The rest of Mini Player off: the island's Mini player button switch says why
+    /// it is greyed, Appearance › Text Animation drops its Mini Player rows (stored values
+    /// kept), and Settings search no longer finds the hidden mini player rows and card.</summary>
+    [AvaloniaFact]
+    public void MiniPlayerOff_ExplainsTheGreyedButton_HidesItsMarqueeRows_AndSearchSkipsThem()
+    {
+        var vm = Settings();
+        vm.MiniPlayerTitleMarqueeEnabled = true;
+        vm.MiniPlayerAlbumMarqueeEnabled = true;
+        vm.SelectedSettingsTab = SettingsViewModel.TabPlayer;
+        var view = new SettingsView { DataContext = vm };
+        var window = new Window { Width = 920, Height = 720, Content = view };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            vm.SelectedSettingsTab = SettingsViewModel.TabAppearance; // realize the page (GitHub #139)
+            Dispatcher.UIThread.RunJobs();
+
+            var buttonHint = view.FindControl<Noctis.Controls.CollapsibleContent>("MiniPlayerButtonFeatureOffHint")!;
+            var marquee = new Control[]
+            {
+                view.FindControl<TextBlock>("MiniPlayerMarqueeHeader")!,
+                view.FindControl<Grid>("MiniPlayerTitleMarqueeRow")!,
+                view.FindControl<Grid>("MiniPlayerArtistMarqueeRow")!,
+            };
+            var panels = new (string, Control)[]
+            {
+                ("Appearance", view.FindControl<StackPanel>("AppearanceTabPanel")!),
+                ("Player", view.FindControl<StackPanel>("PlayerTabPanel")!),
+            };
+            var designTitle = Loc.T("Settings.MiniPlayerDesign");
+            var marqueeHeader = Loc.T("Settings.MINIPLAYER");
+            string MarqueeCardText(Noctis.Helpers.SettingsSearchIndex index) =>
+                index.Entries.Single(e => e.Blocks.Contains((TextBlock)marquee[0])).Text;
+
+            Assert.False(buttonHint.IsOpen);
+            Assert.All(marquee, c => Assert.True(c.IsVisible));
+            var index = Noctis.Helpers.SettingsSearchIndex.Build(panels);
+            Assert.NotEmpty(index.Query(designTitle));
+            Assert.Contains(marqueeHeader, MarqueeCardText(index));
+
+            vm.MiniPlayerEnabled = false;
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(buttonHint.IsOpen);
+            Assert.All(marquee, c => Assert.False(c.IsVisible));
+            Assert.True(vm.MiniPlayerTitleMarqueeEnabled && vm.MiniPlayerAlbumMarqueeEnabled);
+            // SettingsSearchIndex: hidden card (IsNaturallyVisible) and hidden rows (Entry.Text).
+            Assert.Empty(index.Query(designTitle));
+            Assert.DoesNotContain(marqueeHeader, MarqueeCardText(index));
+
+            vm.MiniPlayerEnabled = true;
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(buttonHint.IsOpen);
+            Assert.All(marquee, c => Assert.True(c.IsVisible));
+            Assert.NotEmpty(index.Query(designTitle));
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     // ── Playlist rail ──
@@ -327,8 +523,10 @@ public class BuiltInFeaturesTests : IDisposable
         for (var i = 0; i < n; i++) { Dispatcher.UIThread.RunJobs(); AvaloniaHeadlessPlatform.ForceRenderTimerTick(); }
     }
 
+    /// <summary>12-17e (design D): Featured Artists and Suggested are two strips after the list, so
+    /// the list has the page's whole width with or without them; hiding them takes the strips away.</summary>
     [AvaloniaFact]
-    public void Rail_Hidden_TheTrackListTakesItsWidth()
+    public void Rail_Hidden_TheStripsGo_TheTrackListKeepsTheWholeWidth()
     {
         EnsureAppStyles();
         var (vm, _) = PlaylistVm(showRail: true);
@@ -336,17 +534,17 @@ public class BuiltInFeaturesTests : IDisposable
         var win = new Window { Width = 1400, Height = 900, Content = view };
         win.Show(); Pump(6);
 
-        var rail = view.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "PlaylistSideRail");
+        var strips = view.GetVisualDescendants().OfType<StackPanel>().Single(b => b.Name == "Strips");
         var list = view.GetVisualDescendants().OfType<Grid>().Single(g => g.Name == "TrackListWrapper");
-        Assert.True(rail.IsVisible);
-        var withRail = list.Bounds.Width;
-        var railWidth = rail.Bounds.Width;
-        Assert.True(railWidth > 200);
+        Assert.True(strips.IsVisible);
+        var width = list.Bounds.Width;
+        // The page less its scroll bar's 16 (the header runs under it) less the side margins.
+        Assert.Equal(1400 - 16 - 2 * 40, width, 1);
 
         vm.ShowSideRail = false;
         Pump(6);
-        Assert.False(rail.IsVisible);
-        Assert.Equal(withRail + railWidth, list.Bounds.Width, 1);
+        Assert.False(strips.IsVisible);
+        Assert.Equal(width, list.Bounds.Width, 1);
         win.Close();
     }
 }

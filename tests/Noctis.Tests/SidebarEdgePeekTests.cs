@@ -96,6 +96,27 @@ public class SidebarEdgePeekTests
         r.Host.Close();
     }
 
+    /// <summary>11-23 feedback: with "Hide sidebar until hover" and "Hover to expand" both on,
+    /// touching the edge brought the icon rail, and only a second hover on the rail expanded
+    /// it. One touch of the edge now brings the expanded sidebar, and it stays expanded while
+    /// the pointer moves onto it.</summary>
+    [AvaloniaFact]
+    public void Peek_TouchingTheEdge_BringsTheExpandedSidebarAtOnce()
+    {
+        var r = Build(hoverExpand: true);
+        r.Move(2);
+        Assert.True(r.Rail.IsVisible);
+        Assert.Equal(SidebarEdgePeek.ExpandedWidth, r.Rail.Width);
+        Assert.True(r.Expanded);
+        r.Move(120); // onto the expanded rail
+        Assert.Equal(SidebarEdgePeek.ExpandedWidth, r.Rail.Width);
+        Assert.True(r.Expanded);
+        r.Move(900);
+        Assert.False(r.Rail.IsVisible);
+        Assert.False(r.Expanded);
+        r.Host.Close();
+    }
+
     [AvaloniaFact]
     public void Peek_IsPinnedWide_WhenKeepExpandedIsOn()
     {
@@ -116,6 +137,118 @@ public class SidebarEdgePeekTests
         // Not hidden: the edge does nothing (the normal hover handler owns the rail).
         r.Move(0);
         Assert.False(r.Peek.IsPeeking);
+        r.Host.Close();
+    }
+
+    /// <summary>GitHub #233 (Hide sidebar until hover): keyboard focus inside the slid-in rail
+    /// keeps it there with the pointer gone, and focus leaving tucks it away.</summary>
+    [AvaloniaFact]
+    public void KeyboardFocusInsideTheRail_KeepsItOpen()
+    {
+        var r = Build(hoverExpand: false);
+        // A focusable stand-in for the rail's rows (unbound here, so the real rows are empty),
+        // filling the rail like its real content so the pointer lands on it. Put in before the
+        // rail slides in: swapped in under the resting pointer (as this test did), the old
+        // content took the rail's IsPointerOver with it until Avalonia's next hit test, which
+        // waits for a render tick on the wall clock, and with no CloseDelay here the rail
+        // sometimes tucked away first. The shell's 300 ms CloseDelay rides that out.
+        var target = new Button
+        {
+            Content = "Row",
+            Focusable = true,
+            Background = Avalonia.Media.Brushes.Transparent,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch,
+        };
+        r.Rail.Child = target;
+        r.Move(0);
+        r.Move(30);
+        Assert.True(r.Peek.IsPeeking);
+        // Tab into it (GitHub #290: a click's focus does not count, see below).
+        Assert.True(target.Focus(Avalonia.Input.NavigationMethod.Tab),
+            $"focus refused: peeking {r.Peek.IsPeeking}, rail visible {r.Rail.IsVisible}, rail bounds {r.Rail.Bounds}, row visible {target.IsEffectivelyVisible}");
+        Dispatcher.UIThread.RunJobs();
+
+        r.Move(700); // pointer back on the page, focus still in the rail
+        Assert.True(r.Peek.IsPeeking, "focus inside the sidebar must keep it open");
+        Assert.True(r.Rail.IsVisible);
+
+        // Focus moves onto the page (a control far from the rail).
+        var onPage = new Button { Content = "Page", Focusable = true, Margin = new Thickness(800, 0, 0, 0) };
+        ((Panel)r.Host.Content!).Children.Add(onPage);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(onPage.Focus());
+        for (var i = 0; i < 3; i++) Dispatcher.UIThread.RunJobs();
+        Assert.False(r.Peek.IsPeeking);
+        Assert.False(r.Rail.IsVisible);
+        r.Host.Close();
+    }
+
+    /// <summary>GitHub #290: a click on a row focuses the row, and that focus stays after the
+    /// click. It kept the rail open for good once the pointer left. Only focus that is in use
+    /// (keyboard navigation, a text box) holds it.</summary>
+    [AvaloniaTheory]
+    [InlineData("click")]
+    [InlineData("textbox")]
+    public void OnlyFocusInUse_KeepsTheRailOpen(string kind)
+    {
+        var r = Build(hoverExpand: false);
+        Control target = kind == "textbox"
+            ? new TextBox { Text = "Rename me" }
+            : new Button { Content = "Row", Focusable = true, Background = Avalonia.Media.Brushes.Transparent };
+        target.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch;
+        target.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch;
+        r.Rail.Child = target;
+        r.Move(0);
+        r.Move(30);
+        Assert.True(r.Peek.IsPeeking);
+        Assert.True(target.Focus(kind == "textbox" ? Avalonia.Input.NavigationMethod.Unspecified : Avalonia.Input.NavigationMethod.Pointer));
+        Dispatcher.UIThread.RunJobs();
+
+        r.Move(700);
+        if (kind == "textbox")
+        {
+            Assert.True(r.Peek.IsPeeking, "typing in the sidebar must keep it open");
+            Assert.True(r.Rail.IsVisible);
+        }
+        else
+        {
+            Assert.False(r.Peek.IsPeeking, "a clicked row's focus must not keep the sidebar open");
+            Assert.False(r.Rail.IsVisible);
+        }
+        r.Host.Close();
+    }
+
+    /// <summary>With a CloseDelay the rail waits out the grace period before tucking away,
+    /// and coming back within it keeps the rail.</summary>
+    [AvaloniaFact]
+    public async Task CloseDelay_KeepsTheRail_ForTheGracePeriod()
+    {
+        AddToPlaylistDialogTests.EnsureAppStyles();
+        var r = Build(hoverExpand: false);
+        // Rebuild the peek with a delay over the same strip and rail.
+        var hidden = true;
+        var peek = new SidebarEdgePeek(r.Edge, r.Rail, () => hidden, () => false, () => false, _ => { })
+        {
+            CloseDelay = TimeSpan.FromMilliseconds(150),
+        };
+        r.Hidden = false; // silence the first peek
+        peek.SyncHidden();
+
+        r.Move(0);
+        Assert.True(peek.IsPeeking);
+        r.Move(700);
+        Assert.True(peek.IsPeeking, "still inside the grace period");
+        r.Move(30); // back onto the rail in time
+        await Task.Delay(250);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(peek.IsPeeking);
+
+        r.Move(700);
+        await Task.Delay(250);
+        for (var i = 0; i < 3; i++) Dispatcher.UIThread.RunJobs();
+        Assert.False(peek.IsPeeking);
+        Assert.False(r.Rail.IsVisible);
         r.Host.Close();
     }
 }

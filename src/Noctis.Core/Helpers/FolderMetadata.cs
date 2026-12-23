@@ -105,6 +105,7 @@ public static partial class FolderMetadata
             if (albumMissing && album != null)
             {
                 track.Album = album;
+                track.AlbumFromFolder = true; // not album evidence for AlbumGrouping (GitHub #193)
                 changed = true;
             }
             if (changed)
@@ -130,7 +131,7 @@ public static partial class FolderMetadata
         return changed;
     }
 
-    private static bool IsPlaceholderArtist(string? artist) =>
+    internal static bool IsPlaceholderArtist(string? artist) =>
         string.IsNullOrWhiteSpace(artist) ||
         artist.Trim().Equals("Unknown Artist", StringComparison.OrdinalIgnoreCase);
 

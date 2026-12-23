@@ -83,7 +83,7 @@ public class ArtistGridSpacingProbeTests
         }
         // Pins (09-14): Home's column count in Auto, tiles never clipped by their cells
         // (the tab grids used a hard-coded 8-column UniformGrid), 8px cover-to-cover gap
-        // as on Home (2 margin + 2 padding per side).
+        // as on Home and Albums (AlbumGridMetrics.ClassicTileChrome: 4px padding per side, 1.6.9).
         Assert.Equal(AlbumGridMetrics.ClassicColumns, vm.GridColumns);
         Assert.Equal(vm.GridColumns, rows[0].Count());
         foreach (var tile in tiles)
@@ -92,8 +92,8 @@ public class ArtistGridSpacingProbeTests
             Assert.True(tile.Bounds.Width >= g.Bounds.Width + 4 - 0.5, $"tile {tile.Bounds.Width} clips its {g.Bounds.Width} content");
         }
         var first = rows[0].OrderBy(t => t.Bounds.X).Take(2).ToList();
-        var c0 = first[0].GetVisualDescendants().OfType<Border>().First(b => b.CornerRadius.TopLeft == 6);
-        var c1 = first[1].GetVisualDescendants().OfType<Border>().First(b => b.CornerRadius.TopLeft == 6);
+        var c0 = first[0].GetVisualDescendants().OfType<Border>().First(b => b.Classes.Count == 0 && b.CornerRadius.TopLeft == 6);
+        var c1 = first[1].GetVisualDescendants().OfType<Border>().First(b => b.Classes.Count == 0 && b.CornerRadius.TopLeft == 6);
         var coverGap = c1.TranslatePoint(new Point(0, 0), grid)!.Value.X - (c0.TranslatePoint(new Point(0, 0), grid)!.Value.X + c0.Bounds.Width);
         _o.WriteLine($"cover-to-cover gap={coverGap:0.#}");
         Assert.InRange(coverGap, 7.5, 9.5);
@@ -115,14 +115,14 @@ public class ArtistGridSpacingProbeTests
         var row = view.GetVisualDescendants().OfType<Button>().First(b => b.Classes.Contains("song-row"));
         var art = row.GetVisualDescendants().OfType<Border>().First(b => b.Width == b.Height && b.Width >= 30 && b.Width <= 56);
         var ap = art.TranslatePoint(new Point(0, 0), row)!.Value;
-        var title = row.GetVisualDescendants().OfType<TextBlock>().First(t => t.FontSize == 13);
+        var title = row.GetVisualDescendants().OfType<TextBlock>().First(t => t.FontSize == 13.5);
         var tp = title.TranslatePoint(new Point(0, 0), row)!.Value;
         _o.WriteLine($"row h={row.Bounds.Height:0.#} padding={row.Padding} | art at x={ap.X:0.#} y={ap.Y:0.#} size={art.Width} radius={art.CornerRadius} | title x={tp.X:0.#}");
-        // Home's chart row: 48 tall, rank column 40, 36px art (radius 4) in a 40 column, title 14 in.
-        Assert.Equal(48, row.Bounds.Height, 1);
-        Assert.Equal(36, art.Width); Assert.Equal(4, art.CornerRadius.TopLeft);
-        Assert.Equal(42, ap.X, 1); Assert.Equal(6, ap.Y, 1);
-        Assert.Equal(94, tp.X, 1);
+        // Top Songs (12-17, design A): 56 tall, 44px art (radius 5) at the row's left, the title 58 in; no rank.
+        Assert.Equal(56, row.Bounds.Height, 1);
+        Assert.Equal(44, art.Width); Assert.Equal(5, art.CornerRadius.TopLeft);
+        Assert.Equal(4, ap.X, 1); Assert.Equal(6, ap.Y, 1);
+        Assert.Equal(58, tp.X, 1);
         win.Close();
     }
 }

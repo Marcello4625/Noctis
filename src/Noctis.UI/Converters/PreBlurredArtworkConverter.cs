@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Data.Converters;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 
@@ -65,6 +66,29 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
 
     private static readonly ConditionalWeakTable<Bitmap, TunedArt> TunedCache = new();
 
+    static PreBlurredArtworkConverter() => Noctis.Services.ArtworkCache.Disposing += OnSourceDisposing;
+
+    /// <summary>
+    /// A cover the cache is disposing (the song moved on and nothing shows it any more): its
+    /// blurred copies go with it. They were left to the finalizer, one 128 px native bitmap per
+    /// song for as long as no full collection happened to run. Every surface that showed one
+    /// binds the player's current cover, so it already shows the next song's copy. Disposed on
+    /// the UI thread after the render that may still hold the old one. The phone's washes are
+    /// left as they were: they are shown from their own caches.
+    /// </summary>
+    private static void OnSourceDisposing(Bitmap source)
+    {
+        Bitmap? blurred = null, tuned = null;
+        if (Cache.TryGetValue(source, out var b)) { blurred = b; Cache.Remove(source); }
+        if (TunedCache.TryGetValue(source, out var t)) { tuned = t.Result; t.Result = null; TunedCache.Remove(source); }
+        if (blurred is null && tuned is null) return;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            blurred?.Dispose();
+            tuned?.Dispose();
+        }, Avalonia.Threading.DispatcherPriority.Background);
+    }
+
     public object? Convert(IList<object?> values, Type targetType, object? parameter, CultureInfo culture)
     {
         var art = values.Count > 0 ? values[0] : null;
@@ -81,9 +105,16 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
             });
             if (tuned.Result is null || tuned.Blur != blur || tuned.Saturation != saturation)
             {
+                var previous = tuned.Result;
                 tuned.Result = ToBitmap(Tune(tuned.Small, tuned.Width, tuned.Height, blur, saturation), tuned.Width, tuned.Height);
                 tuned.Blur = blur;
                 tuned.Saturation = saturation;
+                // The copy for the old knob values was left to the finalizer: one native bitmap per
+                // step of a Blur/Saturation slider drag. The lyrics page, the lyrics panel and the
+                // mini player share it and each re-converts on the same knob change, so it is freed
+                // once those synchronous updates have run, not here.
+                if (previous != null)
+                    Avalonia.Threading.Dispatcher.UIThread.Post(previous.Dispose, Avalonia.Threading.DispatcherPriority.Background);
             }
             return tuned.Result;
         }
@@ -127,8 +158,162 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
     private static Bitmap CreateWash(Bitmap source)
     {
         var pixels = ReadDownscaled(source, out var w, out var h);
+        MakeWash(pixels, w, h);
+        var wash = ToBitmap(pixels, w, h);
+        WashToneCache.AddOrUpdate(wash, new StrongBox<WashTones>(MeasureTones(pixels)));
+        return wash;
+    }
+
+    /// <summary>The Vivify and blur a wash is made of, on a cover's downscaled pixels (in place).</summary>
+    internal static void MakeWash(byte[] pixels, int w, int h)
+    {
+        Vivify(pixels);
         Blur(pixels, w, h, WashSigma);
-        return ToBitmap(pixels, w, h);
+    }
+
+    /// <summary>A wash's brightest pixel as a dark page shows it (over black) and its darkest as a
+    /// light page shows it (over white): all the phone's Colour Wash needs of its pixels.</summary>
+    public readonly record struct WashTones(Color Brightest, Color Darkest);
+
+    // Each wash's tones, measured while its pixels are in hand. Its pixels used to be kept instead
+    // (64 KB a cover, for as long as the cover stayed decoded), as a WriteableBitmap "could not be
+    // read back": that is the headless test platform's bitmap stub, which hands every Lock a fresh
+    // native buffer and frees it after (MobileWashCacheTests); Skia, the phone's, reads back fine.
+    private static readonly ConditionalWeakTable<Bitmap, StrongBox<WashTones>> WashToneCache = new();
+
+    /// <summary>The "wash" this converter already made of <paramref name="source"/>, or null: a
+    /// caller that makes washes off the UI thread shows a known one at once.</summary>
+    public static Bitmap? CachedWash(Bitmap source) => WashCache.TryGetValue(source, out var wash) ? wash : null;
+
+    /// <summary>The <see cref="WashTones"/> of a bitmap this converter made as a "wash"; null for any other bitmap.</summary>
+    public static WashTones? WashTonesOf(Bitmap wash) => WashToneCache.TryGetValue(wash, out var tones) ? tones.Value : null;
+
+    /// <summary>The <see cref="WashTones"/> of premultiplied BGRA pixels: as they are, a pixel over
+    /// black; plus the rest of white, over white.</summary>
+    internal static WashTones MeasureTones(byte[] pixels)
+    {
+        // Every 128 px pixel, for each wash: DominantColorExtractor's relative luminance from a
+        // table, not six Math.Pow calls a pixel.
+        var lin = LinearTable;
+        Color brightest = Colors.Black, darkest = Colors.White;
+        double most = -1, least = 2;
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            byte r = pixels[i + 2], g = pixels[i + 1], b = pixels[i];
+            var clear = 255 - pixels[i + 3];
+            byte wr = (byte)Math.Min(255, r + clear), wg = (byte)Math.Min(255, g + clear), wb = (byte)Math.Min(255, b + clear);
+            var lb = 0.2126 * lin[r] + 0.7152 * lin[g] + 0.0722 * lin[b];
+            var lw = 0.2126 * lin[wr] + 0.7152 * lin[wg] + 0.0722 * lin[wb];
+            if (lb > most) { most = lb; brightest = Color.FromRgb(r, g, b); }
+            if (lw < least) { least = lw; darkest = Color.FromRgb(wr, wg, wb); }
+        }
+        return new WashTones(brightest, darkest);
+    }
+
+    // DominantColorExtractor.GetRelativeLuminance's linearisation of each 8-bit channel value.
+    private static readonly double[] LinearTable = BuildLinearTable();
+
+    private static double[] BuildLinearTable()
+    {
+        var table = new double[256];
+        for (var c = 0; c < 256; c++)
+        {
+            var v = c / 255.0;
+            table[c] = v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+        }
+        return table;
+    }
+
+    // A pixel counts as vivid from this much chroma (max - min channel, 0..255) and brightness
+    // (max channel) up; the share of a cover's pixels that must be vivid for it to have a colour
+    // worth showing; and how far a dull pixel goes toward that colour.
+    private const int VividChroma = 64;
+    private const int VividValue = 90;
+    private const double VividMinShare = 0.04;
+    private const double VividFill = 0.85;
+    private const int HueBins = 24;
+
+    /// <summary>
+    /// Phone beta 2 ("the background almost always prefers a very dark colour"): blurred as it
+    /// was, a cover of 60% black and 40% bright red averaged to a dark maroon, and the page's
+    /// shade then took it near black. Here, before the blur, the cover's dull pixels (near
+    /// black, grey, washed out) are pulled toward its strongest vivid colour (<see
+    /// cref="VividAccent"/>), each by how dull it is; vivid pixels keep their own colour, so a
+    /// cover's colours still sit where they are. A cover with no meaningful colour (fewer than
+    /// <see cref="VividMinShare"/> of its pixels vivid) is left as it is: dark stays dark.
+    /// Premultiplied BGRA, opaque or not (the mix keeps each pixel's alpha).
+    /// </summary>
+    internal static void Vivify(byte[] pixels)
+    {
+        if (VividAccent(pixels) is not var (ab, ag, ar)) return;
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            int b = pixels[i], g = pixels[i + 1], r = pixels[i + 2], a = pixels[i + 3];
+            if (a == 0) continue;
+            var max = Math.Max(r, Math.Max(g, b));
+            var chroma = max - Math.Min(r, Math.Min(g, b));
+            // 0 = fully vivid (keeps its colour), 1 = fully dull (takes the accent at VividFill).
+            var vivid = Math.Min(1.0, chroma / (double)VividChroma) * Math.Min(1.0, max / (double)VividValue);
+            var t = VividFill * (1 - vivid);
+            if (t <= 0) continue;
+            var scale = a / 255.0;   // the accent, premultiplied by this pixel's alpha
+            pixels[i] = (byte)Math.Round(b + (ab * scale - b) * t);
+            pixels[i + 1] = (byte)Math.Round(g + (ag * scale - g) * t);
+            pixels[i + 2] = (byte)Math.Round(r + (ar * scale - r) * t);
+        }
+    }
+
+    /// <summary>
+    /// The cover's strongest vivid colour (B, G, R), or null when it has none worth showing.
+    /// Vivid pixels are binned by hue, each weighted by its chroma (a bright red outweighs a
+    /// dusty one); the heaviest hue (with half its neighbours' weight, so a hue split across a
+    /// bin edge is not halved) wins, and its pixels' chroma-weighted average is the colour.
+    /// Near-black and grey pixels never vote, however many there are.
+    /// </summary>
+    internal static (byte B, byte G, byte R)? VividAccent(byte[] pixels)
+    {
+        var weight = new double[HueBins];
+        var sumB = new double[HueBins];
+        var sumG = new double[HueBins];
+        var sumR = new double[HueBins];
+        int vividCount = 0, total = 0;
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            int a = pixels[i + 3];
+            if (a < 128) continue;
+            total++;
+            // Un-premultiply, so a half-transparent edge reads as its own colour.
+            double b = pixels[i] * 255.0 / a, g = pixels[i + 1] * 255.0 / a, r = pixels[i + 2] * 255.0 / a;
+            var max = Math.Max(r, Math.Max(g, b));
+            var min = Math.Min(r, Math.Min(g, b));
+            var chroma = max - min;
+            if (chroma < VividChroma || max < VividValue) continue;
+            vividCount++;
+            double hue;
+            if (max == r) hue = (g - b) / chroma;
+            else if (max == g) hue = 2 + (b - r) / chroma;
+            else hue = 4 + (r - g) / chroma;
+            var bin = (int)((hue + 6) % 6 / 6 * HueBins) % HueBins;
+            weight[bin] += chroma;
+            sumB[bin] += b * chroma;
+            sumG[bin] += g * chroma;
+            sumR[bin] += r * chroma;
+        }
+        if (total == 0 || vividCount < total * VividMinShare) return null;
+
+        var best = 0;
+        var bestScore = -1.0;
+        for (var k = 0; k < HueBins; k++)
+        {
+            var score = weight[k] + 0.5 * (weight[(k + HueBins - 1) % HueBins] + weight[(k + 1) % HueBins]);
+            if (score > bestScore) { bestScore = score; best = k; }
+        }
+        double wSum = 0, bSum = 0, gSum = 0, rSum = 0;
+        foreach (var k in new[] { (best + HueBins - 1) % HueBins, best, (best + 1) % HueBins })
+        {
+            wSum += weight[k]; bSum += sumB[k]; gSum += sumG[k]; rSum += sumR[k];
+        }
+        return ((byte)Math.Round(bSum / wSum), (byte)Math.Round(gSum / wSum), (byte)Math.Round(rSum / wSum));
     }
 
     /// <summary>
@@ -143,6 +328,24 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
         if (blurPercent > 0) Blur(pixels, w, h, Sigma * (blurPercent / 100.0));
         if (saturationPercent != 100) Saturate(pixels, saturationPercent / 100.0);
         return pixels;
+    }
+
+    /// <summary>
+    /// The phone's Blurred Cover background (Settings › Appearance › Now Playing Background): the
+    /// cover's <see cref="WorkingSize"/> px downscale blurred at <paramref name="blurPercent"/> of
+    /// the stock sigma (<see cref="Tune"/>), as a new bitmap the caller owns and disposes. Touches
+    /// no cache, so it may run off the UI thread while the caller keeps the source alive.
+    /// </summary>
+    public static Bitmap BlurredCopy(Bitmap source, int blurPercent) => BlurredCopy(source, blurPercent, out _);
+
+    /// <summary><see cref="BlurredCopy(Bitmap, int)"/>, and the blurred copy's brightest pixel as
+    /// it shows over black (premultiplied), measured from its pixels while they are in hand.</summary>
+    public static Bitmap BlurredCopy(Bitmap source, int blurPercent, out Color brightest)
+    {
+        var small = ReadDownscaled(source, out var w, out var h);
+        var pixels = Tune(small, w, h, Math.Max(0, blurPercent), 100);
+        brightest = MeasureTones(pixels).Brightest;
+        return ToBitmap(pixels, w, h);
     }
 
     private static void Blur(byte[] pixels, int w, int h, double sigma)

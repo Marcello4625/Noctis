@@ -162,6 +162,52 @@ public class LyricsAutoDownloadTests : IDisposable
         Assert.True(rig.Vm.ShowSearchButton);
     }
 
+    /// <summary>
+    /// GitHub #221: after the automatic search came back empty, island ⋯ › Lyrics › Search Lyrics
+    /// ran the same empty search again (nothing appeared); it opens the Search Lyrics dialog, as
+    /// the island's search button does.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task MenuSearchLyrics_AfterAnEmptyAutomaticSearch_OpensTheDialogLikeTheIslandButton()
+    {
+        var rig = Mount(new StubLrcLib());
+        var dialogs = 0;
+        rig.Vm.ShowLyricsSearchDialog = _ => { dialogs++; return Task.CompletedTask; };
+        rig.Vm.SetLyricsSurfaceVisible(true);
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+        Assert.Equal(1, rig.LrcLib.Calls);
+        Assert.True(rig.Vm.ShowSearchButton);
+
+        rig.Vm.SearchLyricsForTrack(rig.Track); // the menu entry
+        await PumpUntilAsync(() => dialogs > 0);
+        await SettleAsync(rig.Vm);
+
+        Assert.Equal(1, dialogs);
+        Assert.Equal(2, rig.LrcLib.Calls); // the dialog's own search; the page did not repeat its empty one
+
+        rig.Vm.OpenLyricsSearchCommand.Execute(null); // the island button
+        await PumpUntilAsync(() => dialogs > 1);
+        Assert.Equal(2, dialogs);
+    }
+
+    [AvaloniaFact]
+    public async Task MenuSearchLyrics_SongNotYetSearched_SearchesOnThePage()
+    {
+        var rig = Mount(new StubLrcLib { GetImpl = () => Task.FromResult<LrcLibResult?>(Result(synced: Lrc)) }, autoDownload: false);
+        var dialogs = 0;
+        rig.Vm.ShowLyricsSearchDialog = _ => { dialogs++; return Task.CompletedTask; };
+        rig.Vm.SetLyricsSurfaceVisible(true);
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+
+        rig.Vm.SearchLyricsForTrack(rig.Track);
+        await PumpUntilAsync(() => rig.Vm.LyricsSourceName == "LRCLIB");
+
+        Assert.Equal(1, rig.LrcLib.Calls);
+        Assert.Equal(0, dialogs);
+    }
+
     [AvaloniaFact]
     public async Task SettingOff_NoSearch()
     {
@@ -202,6 +248,139 @@ public class LyricsAutoDownloadTests : IDisposable
 
         Assert.Equal(0, rig.LrcLib.Calls);
         Assert.Contains(rig.Vm.UnsyncedLines, l => l.Text == "my own words");
+    }
+
+    // ── Upgrade plain lyrics (GitHub #194) ──
+
+    private Rig MountPlainInTags(Func<Track, bool> upgrade, Action<int> onCall, string preferred = "WordSynced")
+    {
+        var rig = Mount(new StubLrcLib { GetImpl = () => Task.FromResult<LrcLibResult?>(Result(synced: Lrc)) },
+            ext: "flac", tag: f => ((TagLib.Ogg.XiphComment)f.GetTag(TagLib.TagTypes.Xiph, true)).SetField("UNSYNCEDLYRICS", "my own words"),
+            autoDownload: false, preferred: preferred);
+        var calls = 0;
+        rig.Vm.UpgradePlainLyrics = (t, _) => { onCall(++calls); return Task.FromResult(upgrade(t)); };
+        rig.Player.LyricsUpgradePlain = true;
+        return rig;
+    }
+
+    [AvaloniaFact]
+    public async Task PlainLyricsInTheTags_UpgradeOn_LooksUpOnce_AndShowsTheSavedSyncedLyrics()
+    {
+        var calls = 0;
+        var rig = MountPlainInTags(t => { File.WriteAllText(Path.ChangeExtension(t.FilePath, ".lrc"), Lrc); return true; }, n => calls = n);
+        rig.Vm.SetLyricsSurfaceVisible(true);
+
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await PumpUntilAsync(() => rig.Vm.HasSyncedLyricsAvailable);
+        await SettleAsync(rig.Vm);
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+
+        Assert.Equal(1, calls);
+        Assert.True(rig.Vm.HasSyncedLyricsAvailable);
+        Assert.Contains(rig.Vm.LyricLines, l => l.Text == "line timed");
+        Assert.Equal(0, rig.LrcLib.Calls); // the page's own search did not run
+    }
+
+    [AvaloniaFact]
+    public async Task PlainLyricsInTheTags_NothingBetterFound_ThePlainLyricsStay()
+    {
+        var calls = 0;
+        var rig = MountPlainInTags(_ => false, n => calls = n);
+        rig.Vm.SetLyricsSurfaceVisible(true);
+
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+
+        Assert.Equal(1, calls);
+        Assert.False(rig.Vm.HasSyncedLyricsAvailable);
+        Assert.Contains(rig.Vm.UnsyncedLines, l => l.Text == "my own words");
+        Assert.Equal("my own words", EmbeddedLyrics.ReadFile(rig.Track.FilePath).PlainText.Trim());
+    }
+
+    [AvaloniaFact]
+    public async Task PlainLyricsInTheTags_UpgradeOffOrPlainPreferred_NoLookup()
+    {
+        var calls = 0;
+        var plainPreferred = MountPlainInTags(_ => true, n => calls = n, preferred: "Plain");
+        plainPreferred.Vm.SetLyricsSurfaceVisible(true);
+        plainPreferred.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(plainPreferred.Vm);
+
+        var off = MountPlainInTags(_ => true, n => calls = n);
+        off.Player.LyricsUpgradePlain = false;
+        off.Vm.SetLyricsSurfaceVisible(true);
+        off.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(off.Vm);
+
+        Assert.Equal(0, calls);
+    }
+
+    // ── GitHub #326: Upgrade lyrics ▸ To word-synced also looks up line-synced lyrics ──
+
+    /// <summary>A song whose own lyrics file next to it is <paramref name="sidecar"/>, with Upgrade lyrics on.</summary>
+    private Rig MountTimedSidecar(string sidecar, bool lineSynced, Action<int> onCall, string preferred = "WordSynced")
+    {
+        var rig = Mount(new StubLrcLib { GetImpl = () => Task.FromResult<LrcLibResult?>(Result(synced: Elrc)) },
+            ext: "flac", autoDownload: false, preferred: preferred);
+        File.WriteAllText(Path.ChangeExtension(rig.Track.FilePath, sidecar == Elrc ? ".elrc" : ".lrc"), sidecar);
+        var calls = 0;
+        rig.Vm.UpgradePlainLyrics = (_, _) => { onCall(++calls); return Task.FromResult(false); };
+        rig.Player.LyricsUpgradePlain = true;
+        rig.Player.LyricsUpgradeLineSynced = lineSynced;
+        return rig;
+    }
+
+    [AvaloniaFact]
+    public async Task LineSyncedLyrics_ToWordSynced_LooksUpOnce_AndKeepsThemWhenNothingBetter()
+    {
+        var calls = 0;
+        var rig = MountTimedSidecar(Lrc, lineSynced: true, n => calls = n);
+        rig.Vm.SetLyricsSurfaceVisible(true);
+
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await PumpUntilAsync(() => calls > 0);
+        await SettleAsync(rig.Vm);
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+
+        Assert.Equal(1, calls);
+        Assert.True(rig.Vm.HasSyncedLyricsAvailable);
+        Assert.Contains(rig.Vm.LyricLines, l => l.Text == "line timed");
+        Assert.Equal(Lrc, File.ReadAllText(Path.ChangeExtension(rig.Track.FilePath, ".lrc")));
+        Assert.Equal(0, rig.LrcLib.Calls);
+    }
+
+    [AvaloniaFact]
+    public async Task LineSyncedLyrics_PlainToSyncedOnly_OrLinePreferred_NoLookup()
+    {
+        var calls = 0;
+        var plainOnly = MountTimedSidecar(Lrc, lineSynced: false, n => calls = n);
+        plainOnly.Vm.SetLyricsSurfaceVisible(true);
+        plainOnly.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(plainOnly.Vm);
+
+        var linePreferred = MountTimedSidecar(Lrc, lineSynced: true, n => calls = n, preferred: "LineSynced");
+        linePreferred.Vm.SetLyricsSurfaceVisible(true);
+        linePreferred.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(linePreferred.Vm);
+
+        Assert.True(plainOnly.Vm.HasSyncedLyricsAvailable);
+        Assert.True(linePreferred.Vm.HasSyncedLyricsAvailable);
+        Assert.Equal(0, calls);
+    }
+
+    [AvaloniaFact]
+    public async Task WordSyncedLyrics_ToWordSynced_NoLookup()
+    {
+        var calls = 0;
+        var rig = MountTimedSidecar(Elrc, lineSynced: true, n => calls = n);
+        rig.Vm.SetLyricsSurfaceVisible(true);
+        rig.Vm.EnsureLyricsForCurrentTrack();
+        await SettleAsync(rig.Vm);
+
+        Assert.Contains(rig.Vm.LyricLines, l => l.HasWords);
+        Assert.Equal(0, calls);
     }
 
     [AvaloniaFact]
@@ -436,7 +615,7 @@ public class LyricsAutoDownloadTests : IDisposable
         rig.Vm.SetLyricsSurfaceVisible(true);
         rig.Vm.EnsureLyricsForCurrentTrack();
         await SettleAsync(rig.Vm);
-        using (var f = TagLib.File.Create(rig.Track.FilePath)) { f.Tag.Lyrics = "the user's own"; f.Save(); }
+        using (var f = TagLib.File.Create(rig.Track.FilePath)) { f.Tag.Lyrics = "the user's own"; TestTagFiles.Save(f); }
 
         rig.Vm.ApplySearchedLyrics(rig.Track, Result(synced: Lrc), "LRCLIB");
         await DrainAsync();

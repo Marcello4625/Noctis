@@ -70,6 +70,9 @@ public sealed record LyricCardSpec
     public LyricCardWeight LyricWeight { get; init; } = LyricCardWeight.SemiBold;
     /// <summary>How artwork, title/artist and lyrics are arranged on the card.</summary>
     public ShareCardLayout Layout { get; init; } = ShareCardLayout.Panel;
+    /// <summary>Draws the Noctis wordmark (logo + "Noctis"). Off: the card leaves it out and
+    /// gives its band to the lyrics (the share dialog's "Noctis watermark" option).</summary>
+    public bool ShowWordmark { get; init; } = true;
 }
 
 /// <summary>Everything needed to render a Noctis Wrap recap card.</summary>
@@ -266,7 +269,10 @@ public static class ShareCardRenderer
         }
 
         float boxContentW = w - 2 * marginX - 2 * pad;
-        float fixedH = headerPanelH + LyricGapTop + LyricGapBottom + FooterHeight;
+        // Without the wordmark its band (gap + logo) goes: the box hugs the lyrics, whose
+        // bottom padding (pad) then mirrors the header's gap above them (LyricGapTop).
+        float footerBand = spec.ShowWordmark ? LyricGapBottom + FooterHeight : 0f;
+        float fixedH = headerPanelH + LyricGapTop + footerBand;
         float maxBoxH = h - marginTop - marginBottom;
         var fit = FitLyrics(spec, boxContentW, maxBoxH - 2 * pad - fixedH, lyricFace);
         float contentH = fixedH + fit.wrapped.Count * fit.lineHeight;
@@ -310,30 +316,30 @@ public static class ShareCardRenderer
         float titleBaseline = headRect.MidY - 10;
         float badgeReserve = spec.IsExplicit ? titlePaint.TextSize * 0.72f + 14 : 0;
         var titleText = Ellipsize(SanitizeForRender(spec.Title), textMaxW - badgeReserve, s => MeasureTextFallback(titlePaint, s));
-        DrawTextFallback(canvas, titleText, textX, titleBaseline, titlePaint);
-        if (spec.IsExplicit)
-        {
-            float badgeX = textX + MeasureTextFallback(titlePaint, titleText) + 14;
-            DrawExplicitBadge(canvas, regularFace, fg, badgeLetter,
-                badgeX, titleBaseline - titlePaint.TextSize * 0.34f, titlePaint.TextSize);
-        }
-        DrawTextFallback(canvas, Ellipsize(SanitizeForRender(spec.Artist), textMaxW, s => MeasureTextFallback(artistPaint, s)),
-            textX, titleBaseline + 42, artistPaint);
+        DrawHeaderLines(canvas, titleText, Ellipsize(SanitizeForRender(spec.Artist), textMaxW, s => MeasureTextFallback(artistPaint, s)),
+            textX, textMaxW, titleBaseline, titleBaseline + 42, titlePaint, artistPaint, spec.IsExplicit, regularFace, fg, badgeLetter);
 
         // ── Footer wordmark, pinned to the card's bottom ────────────────
         float footerTop = boxRect.Bottom - pad - FooterHeight;
-        DrawWordmark(canvas, boldFace, fg, headRect.Left, footerTop);
+        if (spec.ShowWordmark)
+            DrawWordmark(canvas, boldFace, fg, headRect.Left, footerTop);
 
         // ── Lyric geometry: auto-fit, then vertically center between header & footer ──
         float lyTop = headRect.Bottom + LyricGapTop;
-        float lyBottom = footerTop - LyricGapBottom;
+        float lyBottom = spec.ShowWordmark ? footerTop - LyricGapBottom : boxRect.Bottom - pad;
         float avail = Math.Max(0f, lyBottom - lyTop);
 
         var (wrapped, lyricSize, lineHeight, _) = FitLyrics(spec, boxContentW, avail, lyricFace);
         float blockH = wrapped.Count * lineHeight;
         float firstBaseline = lyTop + Math.Max(0f, (avail - blockH) / 2f) + lyricSize * 0.80f;
+        // Rows start at the left edge, a line that reads right to left (its first letter's way, as
+        // the lyrics page has it) at the right one.
+        using var lyricMeasure = TextPaint(lyricFace, lyricSize, fg);
         var rowX = new float[wrapped.Count];
-        Array.Fill(rowX, headRect.Left);
+        for (int i = 0; i < wrapped.Count; i++)
+            rowX[i] = Noctis.Helpers.RightToLeftScript.StartsRightToLeft(spec.Lines[wrapped[i].Line])
+                ? headRect.Right - MeasureTextFallback(lyricMeasure, wrapped[i].Text)
+                : headRect.Left;
         return new CardChrome(fg, rowX, firstBaseline, wrapped, lyricSize, lineHeight);
     }
 
@@ -367,8 +373,10 @@ public static class ShareCardRenderer
         float contentW = w - 2 * contentInset;
         float safeH = h - marginTop - marginBottom;
 
+        // Without the wordmark the block ends at the lyrics, and is centred again without it.
+        float footerBand = spec.ShowWordmark ? gapLyricsFooter + FooterHeight : 0f;
         float FixedH(float a) => a + gapArtTitle + titleSize + gapTitleArtist + artistSize
-                                 + gapArtistLyrics + gapLyricsFooter + FooterHeight;
+                                 + gapArtistLyrics + footerBand;
         var fit = FitLyrics(spec, contentW, safeH - FixedH(artSize), lyricFace, ComfortLyricSize);
         float overflow = FixedH(artSize) + fit.naturalRows * fit.lineHeight - safeH;
         if (overflow > 0)
@@ -427,8 +435,9 @@ public static class ShareCardRenderer
 
         // ── Centered wordmark under the lyric block ─────────────────────
         float footerTop = lyTop + wrapped.Count * lineHeight + gapLyricsFooter;
-        using (var wordmarkPaint = TextPaint(boldFace, 38, fg))
+        if (spec.ShowWordmark)
         {
+            using var wordmarkPaint = TextPaint(boldFace, 38, fg);
             float textW = MeasureTextFallback(wordmarkPaint, "Noctis");
             float wordmarkW = FooterHeight + 14 + textW;
             DrawWordmark(canvas, boldFace, fg, (w - wordmarkW) / 2f, footerTop);
@@ -439,7 +448,7 @@ public static class ShareCardRenderer
 
     /// <summary>Draws the album artwork (or a placeholder tone) as a rounded tile with a
     /// subtle hairline outline, shared by both layouts.</summary>
-    private static void DrawArtworkTile(SKCanvas canvas, SKBitmap? art, SKRect artRect, float radius, SKColor fg)
+    internal static void DrawArtworkTile(SKCanvas canvas, SKBitmap? art, SKRect artRect, float radius, SKColor fg)
     {
         if (art != null)
         {
@@ -468,7 +477,7 @@ public static class ShareCardRenderer
     }
 
     /// <summary>Held-note glow blur radius, in em — the page's EmphasisGlowBlurConverter.</summary>
-    private const float KaraokeGlowRadiusEm = 0.45f;
+    internal const float KaraokeGlowRadiusEm = 0.45f;
 
     /// <summary>
     /// Renders the karaoke frame sequence for a clip: the same card as
@@ -540,7 +549,7 @@ public static class ShareCardRenderer
     /// clip, so the preview is exactly what Save Video produces. Not thread-safe — build
     /// off the UI thread if desired, then render from one thread at a time.
     /// </summary>
-    public sealed class KaraokeCardAnimator : IDisposable
+    public sealed class KaraokeCardAnimator : IDisposable, IShareFrameAnimator
     {
         private readonly SKSurface _surface;
         private readonly SKImage _baseImage;
@@ -652,18 +661,40 @@ public static class ShareCardRenderer
         for (int r = 0; r < rows.Length; r++)
         {
             var (text, line) = chrome.Wrapped[r];
-            var tokens = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var xs = new float[tokens.Length];
-            var ws = new float[tokens.Length];
-            for (int k = 0; k < tokens.Length; k++)
-            {
-                xs[k] = k > 0 ? MeasureTextFallback(paint, string.Join(' ', tokens.Take(k)) + " ") : 0f;
-                ws[k] = MeasureTextFallback(paint, tokens[k]);
-            }
+            var (tokens, xs, ws) = MeasureRowTokens(paint, text);
             var width = MeasureTextFallback(paint, text);
             rows[r] = new KaraokeRow(text, line, chrome.RowX[r], width, ranges[r], tokens, xs, ws);
         }
         return rows;
+    }
+
+    /// <summary>Splits a wrapped row into its space-separated tokens and measures, for each,
+    /// where it starts (from the row's left edge, trailing space included) and how wide its
+    /// glyphs are. Shared by the karaoke card and the Lyrics Page video layout.</summary>
+    internal static (string[] Tokens, float[] TokenX, float[] TokenWidth) MeasureRowTokens(SKPaint paint, string text)
+    {
+        var tokens = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var xs = new float[tokens.Length];
+        var ws = new float[tokens.Length];
+        if (HasRightToLeft(text))
+        {
+            // Each word where the line draws it: a Persian line's first word is its rightmost.
+            var at = 0;
+            for (int k = 0; k < tokens.Length; k++)
+            {
+                at = text.IndexOf(tokens[k], at, StringComparison.Ordinal);
+                (xs[k], _) = CharSpan(paint, text, at, tokens[k].Length);
+                ws[k] = MeasureTextFallback(paint, tokens[k]);
+                at += tokens[k].Length;
+            }
+            return (tokens, xs, ws);
+        }
+        for (int k = 0; k < tokens.Length; k++)
+        {
+            xs[k] = k > 0 ? MeasureTextFallback(paint, string.Join(' ', tokens.Take(k)) + " ") : 0f;
+            ws[k] = MeasureTextFallback(paint, tokens[k]);
+        }
+        return (tokens, xs, ws);
     }
 
     /// <summary>
@@ -696,7 +727,7 @@ public static class ShareCardRenderer
                 // Line-level highlight: an unsynced line is always lit; a synced one lights
                 // with its focus.
                 paint.Shader = null;
-                paint.Color = fg.WithAlpha(ToAlpha(fg, lineOpacity));
+                paint.Color = fg.WithAlpha(KaraokeTokenPainter.ToAlpha(fg, lineOpacity));
                 DrawTextFallback(canvas, row.Text, row.X, baseline, paint);
                 continue;
             }
@@ -704,65 +735,12 @@ public static class ShareCardRenderer
             // Unsung text: the page's word base 0.45 on the focused line, the line's own
             // opacity elsewhere (the inactive look draws unsung and sung alike).
             var unsung = lineOpacity * (1f - focus * (1f - (float)KaraokeFlow.UnsungOpacity));
-            var litColor = fg.WithAlpha(ToAlpha(fg, lineOpacity));
-            var dimColor = fg.WithAlpha(ToAlpha(fg, unsung));
 
             for (int k = 0; k < row.Tokens.Length && range.Start + k < words.Count; k++)
-            {
-                var word = words[range.Start + k];
-                float x = row.X + row.TokenX[k];
-                float w = row.TokenWidth[k];
-                float y = baseline;
-
-                // Held-note glow under the text (page: word-cell.emphasis word-glow).
-                if (word.IsEmphasis)
-                {
-                    var glow = EmphasisGlow.Opacity(word.EmphasisMs, word.HeldDurationMs, word.IsLastInLine,
-                        word.EmphasisCharCount) * lineOpacity;
-                    if (glow > 0.004)
-                    {
-                        paint.Shader = null;
-                        paint.MaskFilter = glowBlur;
-                        paint.Color = fg.WithAlpha(ToAlpha(fg, (float)glow));
-                        DrawTextFallback(canvas, row.Tokens[k], x, y, paint);
-                        paint.MaskFilter = null;
-                    }
-                }
-
-                // The soft band, in this word's glyph space (KaraokeWordText.Band).
-                var feather = KaraokeBand.Feather(w, size);
-                var center = KaraokeBand.Center(word.Progress, feather, word.SweepLeadIn, word.SweepTrailOut);
-                var lo = (float)((center - feather) * w);
-                var hi = (float)((center + feather) * w);
-                if (hi <= 0 || dimColor == litColor)
-                {
-                    paint.Shader = null;
-                    paint.Color = hi <= 0 ? dimColor : litColor;
-                }
-                else if (lo >= w)
-                {
-                    paint.Shader = null;
-                    paint.Color = litColor;
-                }
-                else
-                {
-                    paint.Color = litColor;
-                    paint.Shader = SKShader.CreateLinearGradient(
-                        new SKPoint(x + lo, 0), new SKPoint(x + Math.Max(hi, lo + 0.5f), 0),
-                        new[] { litColor, dimColor }, null, SKShaderTileMode.Clamp);
-                }
-                DrawTextFallback(canvas, row.Tokens[k], x, y, paint);
-                if (paint.Shader is { } shader)
-                {
-                    paint.Shader = null;
-                    shader.Dispose();
-                }
-            }
+                KaraokeTokenPainter.DrawToken(canvas, row.Tokens[k], row.X + row.TokenX[k], baseline,
+                    row.TokenWidth[k], words[range.Start + k], size, fg, lineOpacity, unsung, paint, glowBlur);
         }
         paint.Color = fg;
-
-        static byte ToAlpha(SKColor c, float opacity) =>
-            (byte)Math.Clamp(Math.Round(c.Alpha * Math.Clamp(opacity, 0f, 1f)), 0, 255);
     }
 
     /// <summary>Smallest lyric size the fit shrinks to before it drops rows.</summary>
@@ -823,128 +801,26 @@ public static class ShareCardRenderer
         return (wrapped, lyricSize, lineHeight, naturalRows);
     }
 
-    private const int VibrantCacheMax = 300;
-    private static readonly ConcurrentDictionary<string, string> _vibrantHexCache =
-        new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>Whether <see cref="GetVibrantColorHex"/> would answer from cache (no decode).</summary>
-    public static bool HasVibrantColor(string artworkPath) => _vibrantHexCache.ContainsKey(artworkPath);
+    public static bool HasVibrantColor(string artworkPath) => ArtworkVibrantColor.IsCached(artworkPath);
 
     /// <summary>
     /// The vibrant background color this renderer derives for <paramref name="artworkPath"/>,
     /// as a "#RRGGBB" hex string — so the dialog's "Auto" swatch and the lyrics page's
-    /// Solid·Auto background match the rendered card exactly. Cached per path: decoding
-    /// the artwork is the expensive part and callers may sit on the UI thread.
+    /// Solid·Auto background match the rendered card exactly. Cached per path
+    /// (<see cref="ArtworkVibrantColor"/>, shared with the phone): decoding the artwork is the
+    /// expensive part and callers may sit on the UI thread.
     /// </summary>
-    public static string GetVibrantColorHex(string? artworkPath)
-    {
-        if (string.IsNullOrEmpty(artworkPath))
-            return "#1A1A2E";
-        if (_vibrantHexCache.TryGetValue(artworkPath, out var cached))
-            return cached;
+    public static string GetVibrantColorHex(string? artworkPath) => ArtworkVibrantColor.GetHex(artworkPath);
 
-        using var art = LoadArtwork(artworkPath);
-        var c = DeriveVibrantColor(art);
-        var hex = $"#{c.Red:X2}{c.Green:X2}{c.Blue:X2}";
-
-        if (_vibrantHexCache.Count >= VibrantCacheMax)
-            _vibrantHexCache.Clear();
-        _vibrantHexCache.TryAdd(artworkPath, hex);
-        return hex;
-    }
-
-    /// <summary>
-    /// A vibrant background color faithful to the artwork: pixels vote for one of 24 hue
-    /// buckets weighted by chroma², the winning bucket (plus its neighbours) is averaged,
-    /// and lightness is clamped to a legible background range. Unlike a global weighted
-    /// average — which blends opposing hues (blue cover + skin tones) into brown mud —
-    /// this keeps the hue of the cover's dominant colorful region.
-    /// </summary>
-    private static SKColor DeriveVibrantColor(SKBitmap? art)
-    {
-        var fallback = new SKColor(0x1A, 0x1A, 0x2E);
-        if (art == null)
-            return fallback;
-
-        const int Buckets = 24;
-        var bw = new double[Buckets];
-        var br = new double[Buckets]; var bg = new double[Buckets]; var bb = new double[Buckets];
-        double ar = 0, ag = 0, ab = 0; long an = 0;   // plain average (grey-cover fallback)
-
-        // Walk the pixel span directly. GetPixel is a native P/Invoke per call, and at a
-        // stride of 6 over a 1024² bitmap that was ~29,000 interop transitions plus a
-        // ToHsl call each — per artwork, on the UI thread, at every track change.
-        var pixels = art.Pixels;
-        var width = art.Width;
-        for (int y = 0; y < art.Height; y += 6)
-        {
-            var row = y * width;
-            for (int x = 0; x < width; x += 6)
-            {
-                var px = pixels[row + x];
-                if (px.Alpha < 32) continue;
-                ar += px.Red; ag += px.Green; ab += px.Blue; an++;
-
-                double r = px.Red / 255.0, g = px.Green / 255.0, b = px.Blue / 255.0;
-                double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                if (luma < 0.06 || luma > 0.94) continue;  // skip near-black / near-white
-                double max = Math.Max(r, Math.Max(g, b));
-                double min = Math.Min(r, Math.Min(g, b));
-                double chroma = max - min;
-                if (chroma < 0.05) continue;               // near-grey pixels don't vote a hue
-
-                // Hue inline from the RGB we already have, rather than a second native
-                // call per pixel (SKColor.ToHsl).
-                double hDeg;
-                if (chroma <= 0) hDeg = 0;
-                else if (max == r) hDeg = 60.0 * (((g - b) / chroma) % 6.0);
-                else if (max == g) hDeg = 60.0 * (((b - r) / chroma) + 2.0);
-                else hDeg = 60.0 * (((r - g) / chroma) + 4.0);
-                if (hDeg < 0) hDeg += 360.0;
-
-                int bucket = (int)(hDeg / 360.0 * Buckets) % Buckets;
-                double weight = chroma * chroma;
-                bw[bucket] += weight;
-                br[bucket] += px.Red * weight; bg[bucket] += px.Green * weight; bb[bucket] += px.Blue * weight;
-            }
-        }
-
-        SKColor baseColor;
-        int best = 0;
-        for (int i = 1; i < Buckets; i++)
-            if (bw[i] > bw[best]) best = i;
-
-        if (bw[best] > 0.25)
-        {
-            // Merge the winner with its hue neighbours so colors straddling a bucket
-            // boundary aren't split.
-            int prev = (best + Buckets - 1) % Buckets, next = (best + 1) % Buckets;
-            double w = bw[prev] + bw[best] + bw[next];
-            baseColor = new SKColor(
-                (byte)((br[prev] + br[best] + br[next]) / w),
-                (byte)((bg[prev] + bg[best] + bg[next]) / w),
-                (byte)((bb[prev] + bb[best] + bb[next]) / w));
-        }
-        else if (an > 0)
-        {
-            baseColor = new SKColor((byte)(ar / an), (byte)(ag / an), (byte)(ab / an));
-        }
-        else
-        {
-            return fallback;
-        }
-
-        baseColor.ToHsl(out var hue, out var s, out var l);
-        s = Math.Clamp(Math.Max(s, 30f) * 1.06f, 0f, 96f);
-        l = Math.Clamp(l, 20f, 54f);
-        return SKColor.FromHsl(hue, s, l);
-    }
+    /// <summary>The card's vibrant colour for decoded artwork (<see cref="ArtworkVibrantColor.Derive"/>).</summary>
+    private static SKColor DeriveVibrantColor(SKBitmap? art) => ArtworkVibrantColor.Derive(art);
 
     /// <summary>
     /// Fills the whole canvas with the cover art, scaled UniformToFill plus a small
     /// overscan and heavily Gaussian-blurred — the lyrics-page backdrop look.
     /// </summary>
-    private static void DrawBlurredCover(SKCanvas canvas, SKBitmap art, int w, int h)
+    internal static void DrawBlurredCover(SKCanvas canvas, SKBitmap art, int w, int h)
     {
         // Cover the canvas, then a little extra so the blur's soft edges never reveal black.
         float scale = Math.Max((float)w / art.Width, (float)h / art.Height) * 1.18f;
@@ -1078,7 +954,7 @@ public static class ShareCardRenderer
             pad, y, cellW, 20f, 40f, fg, fgSubtle);
         DrawWrapStat(canvas, boldFace, regularFace, "TOP GENRE", spec.TopGenre,
             pad + cellW + 32f, y, cellW, 20f, 40f, fg, fgSubtle);
-        DrawWrapStat(canvas, boldFace, regularFace, "LOSSLESS", $"{spec.LosslessPercent:0}%",
+        DrawWrapStat(canvas, boldFace, regularFace, "LOSSLESS", WrapStatsBuilder.FormatShare(spec.LosslessPercent),
             pad + 2 * (cellW + 32f), y, cellW, 20f, 40f, fg, fgSubtle);
 
         DrawWordmark(canvas, boldFace, fg, pad, h - 68f - FooterHeight);
@@ -1219,7 +1095,7 @@ public static class ShareCardRenderer
         DrawTextFallback(canvas, fitted, x, y + labelSize + 8f + valueSize, valuePaint);
     }
 
-    private static SKPaint TextPaint(SKTypeface face, float size, SKColor color) => new()
+    internal static SKPaint TextPaint(SKTypeface face, float size, SKColor color) => new()
     {
         IsAntialias = true,
         Typeface = face,
@@ -1264,8 +1140,32 @@ public static class ShareCardRenderer
         canvas.DrawText("Noctis", textX, y + logoSize - 13, textPaint);
     }
 
+    /// <summary>
+    /// A header's title (with its explicit badge) and artist beside the artwork, in the column
+    /// from <paramref name="textX"/>, <paramref name="textMaxW"/> wide: against its left edge, or
+    /// its right one for a line that reads right to left (a Persian title, its badge on its left).
+    /// </summary>
+    internal static void DrawHeaderLines(SKCanvas canvas, string title, string artist, float textX, float textMaxW,
+        float titleBaseline, float artistBaseline, SKPaint titlePaint, SKPaint artistPaint, bool isExplicit,
+        SKTypeface badgeFace, SKColor fg, SKColor badgeLetter)
+    {
+        float titleW = MeasureTextFallback(titlePaint, title);
+        bool rtlTitle = Noctis.Helpers.RightToLeftScript.StartsRightToLeft(title);
+        float titleX = rtlTitle ? textX + textMaxW - titleW : textX;
+        DrawTextFallback(canvas, title, titleX, titleBaseline, titlePaint);
+        if (isExplicit)
+        {
+            float size = titlePaint.TextSize;
+            float badgeX = rtlTitle ? titleX - 14 - size * 0.72f : titleX + titleW + 14;
+            DrawExplicitBadge(canvas, badgeFace, fg, badgeLetter, badgeX, titleBaseline - size * 0.34f, size);
+        }
+        float artistX = Noctis.Helpers.RightToLeftScript.StartsRightToLeft(artist)
+            ? textX + textMaxW - MeasureTextFallback(artistPaint, artist) : textX;
+        DrawTextFallback(canvas, artist, artistX, artistBaseline, artistPaint);
+    }
+
     /// <summary>Draws a small rounded "E" explicit badge centered vertically on <paramref name="centerY"/>.</summary>
-    private static void DrawExplicitBadge(SKCanvas canvas, SKTypeface face, SKColor fg, SKColor cardColor,
+    internal static void DrawExplicitBadge(SKCanvas canvas, SKTypeface face, SKColor fg, SKColor cardColor,
         float x, float centerY, float refSize)
     {
         float size = refSize * 0.72f;
@@ -1374,8 +1274,11 @@ public static class ShareCardRenderer
             int len = char.IsSurrogatePair(text, i) ? 2 : 1;
 
             SKTypeface face;
-            if (char.IsWhiteSpace(text[i]) || primary.ContainsGlyph(cp))
-                face = sb.Length > 0 && char.IsWhiteSpace(text[i]) ? currentFace : primary;
+            // A joiner (ZWNJ in "می‌خواهم") draws nothing and stays with its word, like a space:
+            // shaped apart from it, the word would be cut in two runs.
+            var sticks = char.IsWhiteSpace(text[i]) || Noctis.Helpers.RightToLeftScript.IsJoiner(text[i]);
+            if (sticks || primary.ContainsGlyph(cp))
+                face = sb.Length > 0 && sticks ? currentFace : primary;
             else
                 face = MatchFallbackFace(primary, cp) ?? primary;
 
@@ -1410,8 +1313,9 @@ public static class ShareCardRenderer
 
     /// <summary>Width of <paramref name="text"/> under <paramref name="paint"/> with
     /// font fallback — the sum of each run measured with its own typeface.</summary>
-    private static float MeasureTextFallback(SKPaint paint, string text)
+    internal static float MeasureTextFallback(SKPaint paint, string text)
     {
+        if (HasRightToLeft(text)) return LayoutRuns(paint, text).Sum(r => r.Width);
         var runs = SplitFallbackRuns(text, paint.Typeface!);
         if (runs.Count == 1 && ReferenceEquals(runs[0].Face, paint.Typeface))
             return paint.MeasureText(text);
@@ -1429,8 +1333,13 @@ public static class ShareCardRenderer
 
     /// <summary>Draws <paramref name="text"/> with font fallback, advancing x run by
     /// run — the drawing twin of <see cref="MeasureTextFallback"/>.</summary>
-    private static void DrawTextFallback(SKCanvas canvas, string text, float x, float y, SKPaint paint)
+    internal static void DrawTextFallback(SKCanvas canvas, string text, float x, float y, SKPaint paint)
     {
+        if (HasRightToLeft(text))
+        {
+            DrawBidi(canvas, text, x, y, paint);
+            return;
+        }
         var runs = SplitFallbackRuns(text, paint.Typeface!);
         if (runs.Count == 1 && ReferenceEquals(runs[0].Face, paint.Typeface))
         {
@@ -1444,6 +1353,387 @@ public static class ShareCardRenderer
             paint.Typeface = face;
             canvas.DrawText(run, x, y, paint);
             x += paint.MeasureText(run);
+        }
+        paint.Typeface = saved;
+    }
+
+    // ── Right-to-left text ───────────────────────────────────────────────
+    // SkiaSharp's DrawText neither shapes nor reorders: a Persian or Arabic line came out letter
+    // by letter, unjoined, left to right (measured: "بب" drew the same pixels as two lone "ب").
+    // A line holding a right-to-left letter is cut by the app's one direction rule
+    // (RightToLeftScript.Stretches, the rule the desktop's and the phone's joiner fix use: a
+    // joiner never cuts a word), each right-to-left piece is shaped by HarfBuzz (Avalonia's own
+    // shaper library) and the pieces are placed in reading order. Text without one draws as before.
+
+    private static bool HasRightToLeft(string text)
+    {
+        foreach (var c in text)
+            if (char.IsLetter(c) && Noctis.Helpers.RightToLeftScript.IsLetter(c)) return true;
+        return false;
+    }
+
+    /// <summary>A piece of a line as drawn, in drawing order: its text (a mirrored bracket for a
+    /// neutral read right to left), where it comes from in the line, its face and direction.</summary>
+    private readonly record struct BidiPiece(string Text, int Start, int Length, SKTypeface Face, bool RightToLeft);
+
+    private static readonly ConcurrentDictionary<(string Text, SKTypeface Face), List<BidiPiece>> _pieceCache = new();
+
+    /// <summary>
+    /// The line's pieces left to right, in the order the app's screen reads it: Avalonia's own
+    /// Unicode bidi (UAX #9, the TextLayout every TextBlock uses) orders the line the way of its
+    /// first letter, with the joiner rule the desktop and the phone apply (IsolateJoined), so a
+    /// card and the lyrics page place "سلام (دنیا [خوب]) Hello World" alike. Without Avalonia's
+    /// text system (nothing started it: a test, a tool), <see cref="RulePieces"/>.
+    /// </summary>
+    private static List<BidiPiece> BidiPieces(string text, SKTypeface primary)
+    {
+        if (_pieceCache.TryGetValue((text, primary), out var cached)) return cached;
+        var pieces = ScreenPieces(text, primary) ?? RulePieces(text, primary);
+        if (_pieceCache.Count >= RunCacheMax) _pieceCache.Clear();
+        _pieceCache.TryAdd((text, primary), pieces);
+        return pieces;
+    }
+
+    private static readonly object _layoutLock = new();
+
+    /// <summary>Whether the line is ordered by Avalonia's bidi here (not <see cref="RulePieces"/>); for tests.</summary>
+    internal static bool OrdersLikeTheScreen(string text)
+    {
+        // Not disposed: SkiaSharp hands out one shared wrapper per font.
+        return ScreenPieces(text, ResolveTypeface(SKFontStyleWeight.Normal)) is not null;
+    }
+
+    /// <summary>
+    /// The pieces as Avalonia's TextLayout orders the line (its runs' places and bidi levels: an
+    /// odd level reads right to left and is shaped so, numbers and Latin words inside keep their
+    /// order, paired brackets follow UAX #9 N0); null when Avalonia's text system is not there.
+    /// The joined right-to-left stretches are isolated first, as the screen's TextBlocks have them
+    /// (the isolate marks themselves draw nothing and are left out).
+    /// </summary>
+    private static List<BidiPiece>? ScreenPieces(string text, SKTypeface primary)
+    {
+        // The line with its joined stretches isolated, and each of its characters' place in the text (-1: a mark).
+        var shown = new StringBuilder(text.Length + 8);
+        var map = new List<int>(text.Length + 8);
+        foreach (var (start, length, rtl) in Noctis.Helpers.RightToLeftScript.Stretches(text))
+        {
+            var joined = rtl && text.AsSpan(start, length).IndexOfAny('\u200C', '\u200D') >= 0;
+            if (joined) { shown.Append('\u2067'); map.Add(-1); }
+            for (var i = start; i < start + length; i++) { shown.Append(text[i]); map.Add(i); }
+            if (joined) { shown.Append('\u2069'); map.Add(-1); }
+        }
+        var rtlLine = Noctis.Helpers.RightToLeftScript.StartsRightToLeft(text);
+        List<(double Left, int Start, int Length, bool Rtl)> runs;
+        try
+        {
+            lock (_layoutLock)
+            {
+                using var layout = new Avalonia.Media.TextFormatting.TextLayout(shown.ToString(), Avalonia.Media.Typeface.Default, 16, null,
+                    flowDirection: rtlLine ? Avalonia.Media.FlowDirection.RightToLeft : Avalonia.Media.FlowDirection.LeftToRight);
+                runs = new();
+                foreach (var line in layout.TextLines)
+                    foreach (var bounds in line.GetTextBounds(line.FirstTextSourceIndex, line.Length))
+                        foreach (var run in bounds.TextRunBounds)
+                        {
+                            var level = (run.TextRun as Avalonia.Media.TextFormatting.ShapedTextRun)?.BidiLevel
+                                ?? (bounds.FlowDirection == Avalonia.Media.FlowDirection.RightToLeft ? 1 : 0);
+                            runs.Add((run.Rectangle.Left, run.TextSourceCharacterIndex, run.Length, (level & 1) == 1));
+                        }
+            }
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        // Every character placed once, or the layout is not one to trust.
+        var seen = new bool[text.Length];
+        foreach (var r in runs)
+            for (var k = r.Start; k < r.Start + r.Length && k < map.Count; k++)
+                if (k >= 0 && map[k] >= 0)
+                {
+                    if (seen[map[k]]) return null;
+                    seen[map[k]] = true;
+                }
+        if (seen.Any(b => !b)) return null;
+
+        var pieces = new List<BidiPiece>();
+        foreach (var r in runs.OrderBy(r => r.Left))
+        {
+            // The run's characters of the text, in stretches of consecutive places.
+            var segments = new List<(int Start, int Length)>();
+            for (var k = r.Start; k < r.Start + r.Length && k < map.Count; k++)
+            {
+                if (k < 0 || map[k] < 0) continue;
+                if (segments.Count > 0 && segments[^1].Start + segments[^1].Length == map[k])
+                    segments[^1] = (segments[^1].Start, segments[^1].Length + 1);
+                else segments.Add((map[k], 1));
+            }
+            if (r.Rtl) segments.Reverse();
+            foreach (var (start, length) in segments) AddFaceRuns(pieces, text, start, length, primary, r.Rtl);
+        }
+        return pieces;
+    }
+
+    /// <summary>
+    /// The pieces by the app's direction rule alone, when Avalonia's text system is not running.
+    /// The line reads the way of its first letter. A right-to-left stretch reads from the right
+    /// (its face runs reversed), its numbers left to right inside it. In a right-to-left line the
+    /// stretches go from the right, and the spaces and punctuation at a left-to-right stretch's
+    /// ends read with the line (one piece each, brackets mirrored).
+    /// </summary>
+    private static List<BidiPiece> RulePieces(string text, SKTypeface primary)
+    {
+        var rtlLine = Noctis.Helpers.RightToLeftScript.StartsRightToLeft(text);
+        var groups = new List<List<BidiPiece>>();
+        foreach (var (start, length, rtl) in Noctis.Helpers.RightToLeftScript.Stretches(text))
+        {
+            var group = new List<BidiPiece>();
+            var end = start + length;
+            if (rtl)
+            {
+                var subs = new List<(int Start, int Length, bool Digits)>();
+                for (int i = start; i < end;)
+                {
+                    var digits = char.IsDigit(text[i]);
+                    var j = i + 1;
+                    // One separator between two digits stays in the number ("3:42", "1,234", "۱۳۹۹/۰۱/۰۱").
+                    while (j < end && (char.IsDigit(text[j]) == digits
+                        || (digits && text[j] is ',' or '.' or '/' or ':' or '٫' or '٬' && j + 1 < end && char.IsDigit(text[j + 1]))))
+                        j++;
+                    subs.Add((i, j - i, digits));
+                    i = j;
+                }
+                for (var k = subs.Count - 1; k >= 0; k--)
+                    AddFaceRuns(group, text, subs[k].Start, subs[k].Length, primary, rightToLeft: !subs[k].Digits);
+            }
+            else if (rtlLine)
+            {
+                int coreStart = start, coreEnd = end;
+                while (coreStart < coreEnd && !char.IsLetterOrDigit(text[coreStart])) coreStart++;
+                while (coreEnd > coreStart && !char.IsLetterOrDigit(text[coreEnd - 1])) coreEnd--;
+                for (var i = end - 1; i >= coreEnd; i--) group.Add(Neutral(text, i, primary));
+                if (coreEnd > coreStart) AddFaceRuns(group, text, coreStart, coreEnd - coreStart, primary, rightToLeft: false);
+                for (var i = coreStart - 1; i >= start; i--) group.Add(Neutral(text, i, primary));
+            }
+            else AddFaceRuns(group, text, start, length, primary, rightToLeft: false);
+            groups.Add(group);
+        }
+        if (rtlLine) groups.Reverse();
+        return groups.SelectMany(g => g).ToList();
+    }
+
+    private static BidiPiece Neutral(string text, int i, SKTypeface primary)
+    {
+        var c = text[i] switch
+        {
+            '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{',
+            '<' => '>', '>' => '<', '«' => '»', '»' => '«', var other => other,
+        };
+        var s = c.ToString();
+        return new BidiPiece(s, i, 1, SplitFallbackRuns(s, primary) is [var only] ? only.Face : primary, false);
+    }
+
+    private static void AddFaceRuns(List<BidiPiece> into, string text, int start, int length, SKTypeface primary, bool rightToLeft)
+    {
+        var runs = SplitFallbackRuns(text.Substring(start, length), primary);
+        var pieces = new List<BidiPiece>(runs.Count);
+        var at = start;
+        foreach (var (run, face) in runs)
+        {
+            pieces.Add(new BidiPiece(run, at, run.Length, face, rightToLeft));
+            at += run.Length;
+        }
+        if (rightToLeft) pieces.Reverse();
+        into.AddRange(pieces);
+    }
+
+    /// <summary>A right-to-left piece shaped: glyphs in drawing order, each one's drawing offset and
+    /// pen position from the piece's left, its advance and its cluster (index in the piece's text);
+    /// lengths in em.</summary>
+    private sealed record ShapedPiece(ushort[] Glyphs, float[] X, float[] Y, float[] Pen, float[] Advance, int[] Clusters, float Width);
+
+    private const int ShapeScale = 1 << 12;
+
+    private static readonly ConcurrentDictionary<(string Text, string Face), ShapedPiece> _shapeCache = new();
+    private static readonly Dictionary<string, HarfBuzzSharp.Font?> _hbFonts = new();
+    private static readonly object _hbLock = new();
+
+    private static string FaceKey(SKTypeface face) =>
+        $"{face.FamilyName}|{face.FontWeight}|{face.FontWidth}|{(int)face.FontSlant}";
+
+    /// <summary>HarfBuzz's font for a face, read from the face's own file once per family and
+    /// style (cached for the process; null when the face has no readable file). Under _hbLock.</summary>
+    private static HarfBuzzSharp.Font? HarfBuzzFont(SKTypeface face, string key)
+    {
+        if (_hbFonts.TryGetValue(key, out var font)) return font;
+        try
+        {
+            using var stream = face.OpenStream(out var index);
+            if (stream is null || stream.Length <= 0) return _hbFonts[key] = null;
+            var data = new byte[stream.Length];
+            if (stream.Read(data, data.Length) != data.Length) return _hbFonts[key] = null;
+            // HarfBuzz keeps reading the font's bytes for as long as it lives: they go to memory
+            // the GC never moves, freed by HarfBuzz when the blob goes (never, the font is cached).
+            var native = System.Runtime.InteropServices.Marshal.AllocHGlobal(data.Length);
+            System.Runtime.InteropServices.Marshal.Copy(data, 0, native, data.Length);
+            var blob = new HarfBuzzSharp.Blob(native, data.Length, HarfBuzzSharp.MemoryMode.ReadOnly,
+                () => System.Runtime.InteropServices.Marshal.FreeHGlobal(native));
+            var hbFace = new HarfBuzzSharp.Face(blob, index) { Index = index, UnitsPerEm = face.UnitsPerEm };
+            font = new HarfBuzzSharp.Font(hbFace);
+            font.SetScale(ShapeScale, ShapeScale);
+            font.SetFunctionsOpenType();
+        }
+        catch (Exception)
+        {
+            font = null;
+        }
+        return _hbFonts[key] = font;
+    }
+
+    private static ShapedPiece? Shape(string text, SKTypeface face)
+    {
+        var key = FaceKey(face);
+        if (_shapeCache.TryGetValue((text, key), out var cached)) return cached;
+        ShapedPiece shaped;
+        lock (_hbLock)
+        {
+            if (HarfBuzzFont(face, key) is not { } font) return null;
+            using var buffer = new HarfBuzzSharp.Buffer();
+            buffer.AddUtf16(text);
+            buffer.Direction = HarfBuzzSharp.Direction.RightToLeft;
+            buffer.GuessSegmentProperties();
+            font.Shape(buffer);
+            var infos = buffer.GetGlyphInfoSpan();
+            var positions = buffer.GetGlyphPositionSpan();
+            var n = infos.Length;
+            var glyphs = new ushort[n];
+            var xs = new float[n];
+            var ys = new float[n];
+            var advances = new float[n];
+            var pens = new float[n];
+            var clusters = new int[n];
+            float pen = 0;
+            for (var i = 0; i < n; i++)
+            {
+                glyphs[i] = (ushort)infos[i].Codepoint;
+                clusters[i] = (int)infos[i].Cluster;
+                pens[i] = pen;
+                xs[i] = pen + positions[i].XOffset / (float)ShapeScale;
+                ys[i] = -positions[i].YOffset / (float)ShapeScale;
+                advances[i] = positions[i].XAdvance / (float)ShapeScale;
+                pen += advances[i];
+            }
+            shaped = new ShapedPiece(glyphs, xs, ys, pens, advances, clusters, pen);
+        }
+        if (_shapeCache.Count >= RunCacheMax) _shapeCache.Clear();
+        _shapeCache.TryAdd((text, key), shaped);
+        return shaped;
+    }
+
+    /// <summary>A piece's width under <paramref name="paint"/> (its face set on the paint by the caller).</summary>
+    private static float PieceWidth(SKPaint paint, BidiPiece piece) =>
+        piece.RightToLeft && Shape(piece.Text, piece.Face) is { } shaped
+            ? shaped.Width * paint.TextSize * paint.TextScaleX
+            : paint.MeasureText(piece.Text);
+
+    /// <summary>The pieces of a line as drawn under <paramref name="paint"/>, left to right: text,
+    /// direction, left edge from the line's start, width. Measuring and drawing both walk this.</summary>
+    internal static List<(string Text, int Start, int Length, bool RightToLeft, float X, float Width)> LayoutRuns(SKPaint paint, string text)
+    {
+        var result = new List<(string, int, int, bool, float, float)>();
+        var saved = paint.Typeface;
+        float x = 0;
+        foreach (var piece in BidiPieces(text, saved!))
+        {
+            paint.Typeface = piece.Face;
+            var w = PieceWidth(paint, piece);
+            result.Add((piece.Text, piece.Start, piece.Length, piece.RightToLeft, x, w));
+            x += w;
+        }
+        paint.Typeface = saved;
+        return result;
+    }
+
+    /// <summary>Where the characters <paramref name="start"/>..+<paramref name="length"/> of a line
+    /// are drawn: the left edge from the line's start and the width they cover (a word of a
+    /// right-to-left line sits right of the words after it).</summary>
+    internal static (float X, float Width) CharSpan(SKPaint paint, string text, int start, int length)
+    {
+        if (!HasRightToLeft(text))
+        {
+            var left = start > 0 ? MeasureTextFallback(paint, text[..start]) : 0f;
+            return (left, MeasureTextFallback(paint, text.Substring(start, length)));
+        }
+        float lo = float.MaxValue, hi = float.MinValue;
+        var end = start + length;
+        var saved = paint.Typeface;
+        float x = 0;
+        foreach (var piece in BidiPieces(text, saved!))
+        {
+            paint.Typeface = piece.Face;
+            var pieceEnd = piece.Start + piece.Length;
+            var shaped = piece.RightToLeft ? Shape(piece.Text, piece.Face) : null;
+            var scale = paint.TextSize * paint.TextScaleX;
+            if (piece.Start < end && pieceEnd > start)
+            {
+                if (shaped is not null)
+                {
+                    for (var i = 0; i < shaped.Glyphs.Length; i++)
+                    {
+                        var at = piece.Start + shaped.Clusters[i];
+                        if (at < start || at >= end) continue;
+                        var gx = x + shaped.Pen[i] * scale;
+                        lo = Math.Min(lo, gx);
+                        hi = Math.Max(hi, gx + shaped.Advance[i] * scale);
+                    }
+                }
+                else
+                {
+                    var from = Math.Max(start, piece.Start) - piece.Start;
+                    var to = Math.Min(end, pieceEnd) - piece.Start;
+                    var a = x + (from > 0 ? paint.MeasureText(piece.Text[..from]) : 0f);
+                    var b = x + paint.MeasureText(piece.Text[..to]);
+                    lo = Math.Min(lo, a);
+                    hi = Math.Max(hi, b);
+                }
+            }
+            x += shaped is not null ? shaped.Width * scale : paint.MeasureText(piece.Text);
+        }
+        paint.Typeface = saved;
+        return lo == float.MaxValue ? (0f, 0f) : (lo, hi - lo);
+    }
+
+    private static void DrawBidi(SKCanvas canvas, string text, float x, float y, SKPaint paint)
+    {
+        var saved = paint.Typeface;
+        foreach (var piece in BidiPieces(text, saved!))
+        {
+            paint.Typeface = piece.Face;
+            if (piece.RightToLeft && Shape(piece.Text, piece.Face) is { } shaped)
+            {
+                var scale = paint.TextSize * paint.TextScaleX;
+                using var font = new SKFont(piece.Face, paint.TextSize, paint.TextScaleX, paint.TextSkewX)
+                {
+                    Edging = paint.IsAntialias ? SKFontEdging.Antialias : SKFontEdging.Alias,
+                    Embolden = paint.FakeBoldText,
+                    Subpixel = paint.SubpixelText,
+                };
+                using var builder = new SKTextBlobBuilder();
+                var run = builder.AllocatePositionedRun(font, shaped.Glyphs.Length);
+                run.SetGlyphs(shaped.Glyphs);
+                var points = new SKPoint[shaped.Glyphs.Length];
+                for (var i = 0; i < points.Length; i++)
+                    points[i] = new SKPoint(shaped.X[i] * scale, shaped.Y[i] * paint.TextSize);
+                run.SetPositions(points);
+                using var blob = builder.Build();
+                if (blob is not null) canvas.DrawText(blob, x, y, paint);
+                x += shaped.Width * scale;
+            }
+            else
+            {
+                canvas.DrawText(piece.Text, x, y, paint);
+                x += paint.MeasureText(piece.Text);
+            }
         }
         paint.Typeface = saved;
     }
@@ -1525,8 +1815,17 @@ public static class ShareCardRenderer
         var sb = new StringBuilder(text.Length);
         bool wroteNonSpace = false;
         bool pendingSpace = false;
-        foreach (var ch in text)
+        for (var i = 0; i < text.Length; i++)
         {
+            var ch = text[i];
+            // A joiner inside a Persian or Arabic word ("می‌خواهم") is part of the word: the card
+            // shapes it (DrawTextFallback). Folded to a space it made two words, wrapped apart.
+            if (Noctis.Helpers.RightToLeftScript.IsJoiner(ch) && !pendingSpace && sb.Length > 0
+                && IsRightToLeftLetterOrMark(sb[^1]) && i + 1 < text.Length && IsRightToLeftLetterOrMark(text[i + 1]))
+            {
+                sb.Append(ch);
+                continue;
+            }
             bool isSeparator = ch == ' ' || CharUnicodeInfo.GetUnicodeCategory(ch) is
                 UnicodeCategory.SpaceSeparator       // NBSP, narrow/thin/ideographic spaces, …
                 or UnicodeCategory.LineSeparator
@@ -1554,6 +1853,10 @@ public static class ShareCardRenderer
         }
         return sb.ToString();
     }
+
+    private static bool IsRightToLeftLetterOrMark(char c) =>
+        Noctis.Helpers.RightToLeftScript.IsLetter(c)
+        && (char.IsLetter(c) || CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark);
 
     /// <summary>Whether a background color is light enough to need dark text.</summary>
     public static bool UseDarkText(byte r, byte g, byte b) =>
@@ -1587,7 +1890,7 @@ public static class ShareCardRenderer
     private static SKTypeface ResolveTypeface(bool bold) =>
         ResolveTypeface(bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal);
 
-    private static SKTypeface ResolveTypeface(SKFontStyleWeight weight)
+    internal static SKTypeface ResolveTypeface(SKFontStyleWeight weight)
     {
         var style = new SKFontStyle(weight, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
         foreach (var family in new[] { "Inter", "Segoe UI", "Helvetica Neue", "Noto Sans" })
@@ -1599,32 +1902,8 @@ public static class ShareCardRenderer
         return SKTypeface.CreateDefault();
     }
 
-    /// <summary>Largest source dimension we will decode at full size (see LoadArtwork).</summary>
-    private const int MaxDecodeDimension = 8192;
-
-    private static SKBitmap? LoadArtwork(string? path)
-    {
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            return null;
-        try
-        {
-            // Read the header first and subsample absurd images on the way in. A plain
-            // SKBitmap.Decode allocates the file's *native* resolution before the resize
-            // below ever runs, so a 20000×20000 cover next to a track — or embedded in a
-            // downloaded one — meant a ~1.6 GB allocation and an OOM kill, on a path that
-            // runs at every track change.
-            using var raw = Helpers.SkiaArtworkDecoder.DecodeSubsampled(path, MaxDecodeDimension);
-            if (raw == null) return null;
-
-            // Downscale once so the color passes and card drawing stay cheap. 1024px keeps
-            // the artwork sharp on the 2× supersampled export (poster art draws at ~920px).
-            return Helpers.SkiaArtworkDecoder.Downscale(raw, new SKImageInfo(1024, 1024));
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    /// <summary>The cover, subsampled and downscaled to at most 1024 px (<see cref="ArtworkVibrantColor.LoadArtwork"/>).</summary>
+    private static SKBitmap? LoadArtwork(string? path) => ArtworkVibrantColor.LoadArtwork(path);
 
     /// <summary>
     /// Average artwork color with lightness clamped so the card never goes

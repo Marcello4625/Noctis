@@ -30,7 +30,8 @@ namespace Noctis.Services;
 ///     when an exclusive open fails (device busy / format unsupported).
 ///   - <see cref="TryCreateExclusive"/> — WASAPI exclusive mode at the SOURCE
 ///     sample rate for bit-perfect output (Settings > Audio > Exclusive Mode).
-///     Negotiates the device's native bit depth (24 → 16 → float32).
+///     Opens only a format the driver takes as is (24-in-32 → 16 → packed 24 → float32 at the
+///     source rate, else at a rate the device takes, which LibVLC then converts to).
 ///
 /// Input is S16N PCM: VLC 3.x's amem output delivers ONLY 16-bit native-endian
 /// samples — the dynamic setup callback hard-rejects other formats (strcmp in
@@ -46,8 +47,6 @@ namespace Noctis.Services;
 [SupportedOSPlatform("windows")]
 internal sealed class WasapiGainOutput : IDisposable
 {
-    private const int BytesPerSample = 2; // S16N from LibVLC's amem output
-
     // AUDCLNT_E_DEVICE_IN_USE: another client holds the endpoint exclusively.
     private const int HrDeviceInUse = unchecked((int)0x8889000A);
 
@@ -58,8 +57,17 @@ internal sealed class WasapiGainOutput : IDisposable
     public int SampleRate { get; }
     public int Channels { get; }
     public bool IsExclusive { get; }
-    /// <summary>Bit depth handed to the device (16/24 PCM or 32 float).</summary>
+    /// <summary>Bit depth handed to the device (16/24 PCM or 32 float; 24 also for 24-in-32).</summary>
     public int BitsPerSample { get; }
+    /// <summary>The rate the caller asked for (the source's). Differs from
+    /// <see cref="SampleRate"/> when the exclusive device does not take it and LibVLC converts.</summary>
+    public int RequestedSampleRate { get; internal set; }
+    /// <summary>True when the stream runs at another rate than the source's (see RequestedSampleRate).</summary>
+    public bool RateConverted => SampleRate != RequestedSampleRate;
+    /// <summary>Exclusive: the device-side sample format opened.</summary>
+    internal ExclusiveSampleFormat SampleFormat { get; } = ExclusiveSampleFormat.Float32;
+    /// <summary>"16-bit", "24-bit", "32-bit float" — what the device receives.</summary>
+    public string FormatLabel => BitsPerSample == 32 ? "32-bit float" : $"{BitsPerSample}-bit";
     /// <summary>The MMDevice endpoint id this sink was opened against. Null when it
     /// follows the Windows default device.</summary>
     public string? DeviceId { get; }
@@ -105,12 +113,14 @@ internal sealed class WasapiGainOutput : IDisposable
         };
     }
 
-    public static WasapiGainOutput? TryCreate(string? deviceId = null)
+    /// <param name="multichannel">Settings → Audio → Multichannel output (off while Headphone
+    /// surround is on): render at a 4–8 channel device's own channel count instead of stereo.</param>
+    public static WasapiGainOutput? TryCreate(string? deviceId = null, bool multichannel = false)
     {
         if (!OperatingSystem.IsWindows()) return null;
         // Silent test mode (NOCTIS_AOUT=dummy) opens no device: callers take their fallbacks.
         if (NullWavePlayer.SilentMode) return null;
-        try { return new WasapiGainOutput(deviceId); }
+        try { return new WasapiGainOutput(deviceId, multichannel); }
         catch (Exception ex)
         {
             Diag($"TryCreate FAILED (device={deviceId ?? "default"}): {ex.GetType().Name}: {ex.Message}");
@@ -118,7 +128,7 @@ internal sealed class WasapiGainOutput : IDisposable
             // fallback: retry once on the Windows default device.
             if (!string.IsNullOrEmpty(deviceId))
             {
-                try { return new WasapiGainOutput(null); }
+                try { return new WasapiGainOutput(null, multichannel); }
                 catch { }
             }
             return null;
@@ -158,17 +168,19 @@ internal sealed class WasapiGainOutput : IDisposable
         {
             failureReason = (ex as System.Runtime.InteropServices.COMException)?.HResult == HrDeviceInUse
                 ? "audio device is in use by another app"
-                : $"device rejected {sampleRate / 1000.0:0.#} kHz exclusive output";
+                : channels > 2
+                    ? $"device rejected {channels}-channel {sampleRate / 1000.0:0.#} kHz exclusive output"
+                    : $"device rejected {sampleRate / 1000.0:0.#} kHz exclusive output";
             Diag($"TryCreateExclusive FAILED: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }
 
-    private WasapiGainOutput(string? deviceId)
+    private WasapiGainOutput(string? deviceId, bool multichannel)
     {
         Diag($"=== WasapiGainOutput init (shared, device={(deviceId ?? "default")}) ===");
 
-        int rate = 48000, channels = 2;
+        int rate = 48000, channels = 2, mask = 0;
         MMDevice device;
         try
         {
@@ -190,7 +202,10 @@ internal sealed class WasapiGainOutput : IDisposable
             Diag($"device mix format: {mix.Encoding} {mix.SampleRate}Hz {mix.Channels}ch {mix.BitsPerSample}bit");
             // Shared mode converts to the mix rate itself; LibVLC can't deliver above AmemRate.Max.
             rate = AmemRate.Fit(mix.SampleRate);
-            channels = mix.Channels >= 2 ? 2 : 1; // render stereo (or mono); LibVLC downmixes
+            // Stereo (or mono), LibVLC downmixing; with Multichannel output on, a 4–8 channel
+            // device's own count (5.1/7.1 discrete, stereo on FL/FR, see MultichannelLayout).
+            channels = MultichannelLayout.SharedChannels(mix.Channels, multichannel, headphoneSurround: false);
+            if (channels > 2) mask = MultichannelLayout.MaskFor(channels, MultichannelLayout.MaskOf(mix));
         }
         catch (Exception ex)
         {
@@ -198,6 +213,7 @@ internal sealed class WasapiGainOutput : IDisposable
         }
 
         SampleRate = rate;
+        RequestedSampleRate = rate;
         Channels = channels;
         IsExclusive = false;
         BitsPerSample = 32;
@@ -206,9 +222,15 @@ internal sealed class WasapiGainOutput : IDisposable
         (_buffer, _gain) = CreateInputChain(SampleRate, Channels);
         _device = device;
         _out = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 50);
+        // The engine's session (see SessionVolumeReset): this sink applies the volume itself too.
+        SessionVolumeReset.Shared.ApplyTo(device);
         // Post-gain beat tap for the flowing-artwork lyrics background (see BeatMeter).
         // Mono Audio / Balance / sleep fade, like the engine sink (see ChannelMixProvider).
-        _out.Init(new BeatTapProvider(new ChannelMixProvider(_gain, ChannelMixSettings.Shared), 50));
+        ISampleProvider chain = new BeatTapProvider(new ChannelMixProvider(_gain, ChannelMixSettings.Shared), 50);
+        // Above stereo the stream names its speakers (WAVEFORMATEXTENSIBLE mask) instead of
+        // leaving the mapping of a bare WAVEFORMATEX to the driver.
+        if (channels > 2) _out.Init(new MultichannelLayout.MaskedWaveProvider(chain, 32, mask));
+        else _out.Init(chain);
         HookPlaybackStopped();
         _out.Play();
         Diag($"input S16N {SampleRate}Hz {Channels}ch | WasapiOut state={_out.PlaybackState}");
@@ -222,45 +244,62 @@ internal sealed class WasapiGainOutput : IDisposable
         _device = ResolveTarget(enumerator, deviceId);
         enumerator.Dispose();
         DeviceId = string.IsNullOrEmpty(deviceId) ? null : deviceId;
-
+        RequestedSampleRate = sampleRate;
         SampleRate = sampleRate;
         Channels = channels;
         IsExclusive = true;
+        (_buffer, _gain) = CreateInputChain(sampleRate, channels);
 
-        (_buffer, _gain) = CreateInputChain(SampleRate, Channels);
-
-        // Exclusive mode requires a device-native format. Prefer 24-bit, then
-        // 16-bit, then float32; first Init that the driver accepts wins. The
-        // gain stage stays in float upstream — at unity gain the S16 input maps
-        // bit-exactly onto the 16/24-bit device formats.
+        // Only a format the driver says it takes AS IS. NAudio's WasapiOut.Init does not fail
+        // on an unsupported exclusive format: it opens the device's closest format and hides a
+        // DMO resampler behind it (harness 11-29, "25G2S" HDMI, which takes only 48 kHz:
+        // 44.1 and 96 kHz requests ran as 48 kHz 16-bit with dmoResamplerNeeded = true while
+        // this sink reported "44.1 kHz / 24-bit"). A source rate the device does not take is
+        // opened at a rate it does take, and LibVLC converts to it (the caller pins that rate);
+        // RateConverted says so, and the status text with it.
+        var device = _device;
         Exception? lastError = null;
-        foreach (var bits in new[] { 24, 16, 32 })
+        foreach (var choice in ExclusiveFormatCandidates(sampleRate, channels,
+                     (rate, format) => ExclusiveMasks(channels).Any(mask => IsExclusiveFormatSupported(device, ExclusiveWaveFormat(rate, channels, format, mask)))))
         {
+            var mask = ExclusiveMasks(channels).First(m => IsExclusiveFormatSupported(device, ExclusiveWaveFormat(choice.Rate, channels, choice.Format, m)));
+            (_buffer, _gain) = CreateInputChain(choice.Rate, channels);
             // Post-gain beat tap for the flowing-artwork lyrics background (see BeatMeter).
             // Bit-perfect: mono/balance are bypassed here (allowChannelMix: false); only the
             // sleep timer's fade applies, and it is a pass-through at unity.
             var tapped = new BeatTapProvider(new ChannelMixProvider(_gain, ChannelMixSettings.Shared, allowChannelMix: false), 100);
-            IWaveProvider rendered = bits switch
-            {
-                24 => new SampleToWaveProvider24(tapped),
-                16 => new SampleToWaveProvider16(tapped),
-                _ => new SampleToWaveProvider(tapped),
-            };
-
+            var rendered = new ExclusivePcmProvider(tapped, ExclusiveWaveFormat(choice.Rate, channels, choice.Format, mask), choice.Format);
             var attempt = new WasapiOut(_device, AudioClientShareMode.Exclusive, useEventSync: true, latency: 100);
             try
             {
                 attempt.Init(rendered);
+                // Belt and braces: had NAudio still swapped the format, it is not this one.
+                var opened = attempt.OutputWaveFormat;
+                if (opened.SampleRate != choice.Rate || opened.BitsPerSample != rendered.WaveFormat.BitsPerSample ||
+                    opened.BlockAlign != rendered.WaveFormat.BlockAlign || opened.Channels != channels)
+                {
+                    Diag($"exclusive {choice.Format} {choice.Rate}Hz: NAudio opened {opened.SampleRate}Hz {opened.BitsPerSample}-bit instead — rejected");
+                    try { attempt.Dispose(); } catch { }
+                    lastError ??= new NotSupportedException($"device swapped the format for {choice.Rate} Hz");
+                    continue;
+                }
                 _out = attempt;
+                SampleRate = choice.Rate;
+                SampleFormat = choice.Format;
+                BitsPerSample = choice.Format switch
+                {
+                    ExclusiveSampleFormat.Int16 => 16,
+                    ExclusiveSampleFormat.Float32 => 32,
+                    _ => 24,
+                };
                 HookPlaybackStopped();
                 attempt.Play();
-                BitsPerSample = bits;
-                Diag($"exclusive open OK: {bits}-bit {SampleRate}Hz {Channels}ch | state={attempt.PlaybackState}");
+                Diag($"exclusive open OK: {choice.Format} {SampleRate}Hz {Channels}ch (requested {sampleRate}Hz) | state={attempt.PlaybackState}");
                 return;
             }
             catch (Exception ex)
             {
-                Diag($"exclusive {bits}-bit init failed: {ex.GetType().Name}: {ex.Message}");
+                Diag($"exclusive {choice.Format} {choice.Rate}Hz init failed: {ex.GetType().Name}: {ex.Message}");
                 try { attempt.Dispose(); } catch { }
                 lastError = ex;
                 // Device held exclusively elsewhere — no format will succeed.
@@ -270,7 +309,174 @@ internal sealed class WasapiGainOutput : IDisposable
         }
 
         try { _device.Dispose(); } catch { }
-        throw lastError ?? new InvalidOperationException("exclusive WASAPI init failed");
+        throw lastError ?? new NotSupportedException($"device takes no {channels}-channel PCM format exclusively");
+    }
+
+    /// <summary>The device-side sample format of an exclusive stream.</summary>
+    internal enum ExclusiveSampleFormat
+    {
+        /// <summary>24 valid bits in a 32-bit container (WAVEFORMATEXTENSIBLE).</summary>
+        Int24In32,
+        Int16,
+        /// <summary>Packed 3-byte samples. Last of the integer formats: the "25G2S" HDMI
+        /// endpoint accepted it and then played 4800-frame buffers in 75 ms (x1.33, the
+        /// 8/6 byte ratio: frames read as 32-bit), audio skipped and sped up (harness 11-29).</summary>
+        Int24Packed,
+        Float32,
+    }
+
+    internal readonly record struct ExclusiveFormatChoice(int Rate, ExclusiveSampleFormat Format);
+
+    /// <summary>Formats in order of preference at one rate. LibVLC delivers 16-bit PCM, so
+    /// 16-bit is bit-exact at unity; 24-in-32 keeps the sub-LSB detail of a gain below unity.</summary>
+    private static readonly ExclusiveSampleFormat[] FormatPreference =
+        { ExclusiveSampleFormat.Int24In32, ExclusiveSampleFormat.Int16, ExclusiveSampleFormat.Int24Packed, ExclusiveSampleFormat.Float32 };
+
+    /// <summary>
+    /// Every (rate, format) to try for a source rate, in order, keeping only what
+    /// <paramref name="supported"/> says the device takes as is: the source rate first (any
+    /// format), then its own family's multiples (44.1 → 88.2 → 176.4, 48 → 96 → 192), then
+    /// the other family from 48 kHz up. Never above <see cref="AmemRate.Max"/>. Pure;
+    /// internal for tests.
+    /// </summary>
+    internal static IEnumerable<ExclusiveFormatChoice> ExclusiveFormatCandidates(
+        int sourceRate, int channels, Func<int, ExclusiveSampleFormat, bool> supported)
+    {
+        var rates = new List<int> { sourceRate };
+        for (var r = sourceRate * 2; r <= AmemRate.Max; r *= 2) rates.Add(r);
+        foreach (var r in new[] { 48000, 96000, 192000, 44100, 88200, 176400 })
+            if (!rates.Contains(r) && r <= AmemRate.Max) rates.Add(r);
+        foreach (var rate in rates)
+            foreach (var format in FormatPreference)
+                if (supported(rate, format))
+                    yield return new ExclusiveFormatChoice(rate, format);
+    }
+
+    /// <summary>The wave format handed to the driver for a choice: extensible (with the speaker
+    /// mask above stereo), the container and valid bits named exactly.</summary>
+    internal static WaveFormat ExclusiveWaveFormat(int rate, int channels, ExclusiveSampleFormat format, int mask) =>
+        format switch
+        {
+            ExclusiveSampleFormat.Int16 when channels <= 2 => new WaveFormat(rate, 16, channels),
+            ExclusiveSampleFormat.Int24Packed when channels <= 2 => new WaveFormat(rate, 24, channels),
+            ExclusiveSampleFormat.Float32 when channels <= 2 => WaveFormat.CreateIeeeFloatWaveFormat(rate, channels),
+            ExclusiveSampleFormat.Int16 => new ExtensibleFormat(rate, channels, 16, 16, mask, isFloat: false),
+            ExclusiveSampleFormat.Int24Packed => new ExtensibleFormat(rate, channels, 24, 24, mask, isFloat: false),
+            ExclusiveSampleFormat.Float32 => new ExtensibleFormat(rate, channels, 32, 32, mask, isFloat: true),
+            _ => new ExtensibleFormat(rate, channels, 32, 24, mask == 0 ? MultichannelLayout.StandardMask(channels) : mask, isFloat: false),
+        };
+
+    /// <summary>WAVEFORMATEXTENSIBLE with an explicit valid-bit count (NAudio's own sets valid =
+    /// container bits, so it cannot say "24 in 32"). Layout as NAudio marshals it.</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 2)]
+    internal sealed class ExtensibleFormat : WaveFormat
+    {
+        private readonly short _validBitsPerSample;
+        private readonly int _channelMask;
+        private readonly Guid _subFormat;
+
+        public ExtensibleFormat(int rate, int channels, int containerBits, int validBits, int mask, bool isFloat)
+        {
+            waveFormatTag = WaveFormatEncoding.Extensible;
+            this.channels = (short)channels;
+            sampleRate = rate;
+            bitsPerSample = (short)containerBits;
+            blockAlign = (short)(channels * containerBits / 8);
+            averageBytesPerSecond = rate * blockAlign;
+            extraSize = 22;
+            _validBitsPerSample = (short)validBits;
+            _channelMask = mask == 0 ? MultichannelLayout.StandardMask(channels) : mask;
+            _subFormat = isFloat
+                ? new Guid("00000003-0000-0010-8000-00aa00389b71")  // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                : new Guid("00000001-0000-0010-8000-00aa00389b71"); // KSDATAFORMAT_SUBTYPE_PCM
+        }
+
+        public int ValidBitsPerSample => _validBitsPerSample;
+    }
+
+    /// <summary>
+    /// The render chain's floats (LibVLC's S16 / 32768) to the device format, exactly: x 32768
+    /// (or x 8388608 for 24 bits) and round, so at unity gain every S16 sample comes out as
+    /// itself (shifted left 8 for 24 bits). The NAudio converters scaled by 32767 / 8388607 and
+    /// truncated, which moved nearly every sample by one LSB under a "bit-perfect" label.
+    /// </summary>
+    internal sealed class ExclusivePcmProvider : IWaveProvider
+    {
+        private readonly ISampleProvider _source;
+        private readonly ExclusiveSampleFormat _format;
+        private readonly int _bytesPerSample;
+        private float[] _scratch = Array.Empty<float>();
+
+        public ExclusivePcmProvider(ISampleProvider source, WaveFormat format, ExclusiveSampleFormat sampleFormat)
+        {
+            _source = source;
+            WaveFormat = format;
+            _format = sampleFormat;
+            _bytesPerSample = format.BitsPerSample / 8;
+        }
+
+        public WaveFormat WaveFormat { get; }
+
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            var samples = count / _bytesPerSample;
+            if (_scratch.Length < samples) _scratch = new float[samples];
+            var read = _source.Read(_scratch, 0, samples);
+            Convert(_scratch.AsSpan(0, read), buffer.AsSpan(offset), _format);
+            return read * _bytesPerSample;
+        }
+
+        /// <summary>Pure; internal for tests.</summary>
+        internal static void Convert(ReadOnlySpan<float> src, Span<byte> dst, ExclusiveSampleFormat format)
+        {
+            switch (format)
+            {
+                case ExclusiveSampleFormat.Float32:
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(src).CopyTo(dst);
+                    break;
+                case ExclusiveSampleFormat.Int16:
+                    for (int i = 0, o = 0; i < src.Length; i++, o += 2)
+                    {
+                        var v = (int)Math.Clamp(MathF.Round(src[i] * 32768f), -32768f, 32767f);
+                        dst[o] = (byte)v;
+                        dst[o + 1] = (byte)(v >> 8);
+                    }
+                    break;
+                case ExclusiveSampleFormat.Int24Packed:
+                    for (int i = 0, o = 0; i < src.Length; i++, o += 3)
+                    {
+                        var v = (int)Math.Clamp(Math.Round(src[i] * 8388608.0), -8388608.0, 8388607.0);
+                        dst[o] = (byte)v;
+                        dst[o + 1] = (byte)(v >> 8);
+                        dst[o + 2] = (byte)(v >> 16);
+                    }
+                    break;
+                default: // 24 valid bits, left-justified in 32
+                    for (int i = 0, o = 0; i < src.Length; i++, o += 4)
+                    {
+                        var v = (int)Math.Clamp(Math.Round(src[i] * 8388608.0), -8388608.0, 8388607.0) << 8;
+                        dst[o] = (byte)v;
+                        dst[o + 1] = (byte)(v >> 8);
+                        dst[o + 2] = (byte)(v >> 16);
+                        dst[o + 3] = (byte)(v >> 24);
+                    }
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Speaker masks tried for an exclusive multichannel open: Windows' default layout,
+    /// then 5.1 with side instead of rear surrounds (VLC fills the same two slots either way).</summary>
+    private static IEnumerable<int> ExclusiveMasks(int channels)
+    {
+        yield return MultichannelLayout.StandardMask(channels);
+        if (channels == 6) yield return 0x60F;
+    }
+
+    private static bool IsExclusiveFormatSupported(MMDevice device, WaveFormat format)
+    {
+        try { return device.AudioClient.IsFormatSupported(AudioClientShareMode.Exclusive, format); }
+        catch { return false; }
     }
 
     /// <summary>The endpoint to open: the pinned device id, or the Windows default.
@@ -496,10 +702,15 @@ internal sealed class WasapiGainOutput : IDisposable
         private int _fadeLeft;                  // fade-in frames still to apply
         private bool _fadePending;              // fade in the next source audio
 
-        public GainSampleProvider(ISampleProvider src, int channels, int sampleRate)
+        /// <param name="initialGain">The applied gain before any audio flowed. 1 for the main
+        /// player's sinks; a recap clip passes 0: the applied gain only moves while frames are
+        /// read, so a clip that starts mid-song at 1 let its first milliseconds out at full
+        /// level whenever LibVLC's start-up flush had dropped the silence queued ahead of it.</param>
+        public GainSampleProvider(ISampleProvider src, int channels, int sampleRate, float initialGain = 1f)
         {
             _src = src;
             _channels = channels;
+            _current = _target = Math.Clamp(initialGain, 0f, 1f);
             _step = 1f / (sampleRate * 0.015f);
             _rampFrames = Math.Max(1, sampleRate / 200);
             _lastFrame = new float[channels];

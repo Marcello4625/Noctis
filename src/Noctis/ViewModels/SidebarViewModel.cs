@@ -23,6 +23,10 @@ public partial class SidebarViewModel : ViewModelBase
 
     [ObservableProperty] private NavItem? _selectedNavItem;
     [ObservableProperty] private bool _isExpanded;
+
+    /// <summary>The Settings sheet is open (MainWindowViewModel): the Settings row holds its
+    /// hover look meanwhile (the row never takes the selection, see <see cref="OpensSheet"/>).</summary>
+    [ObservableProperty] private bool _isSettingsSheetOpen;
     [ObservableProperty] private int _favoritesCount;
 
     /// <summary>Top-bar state mirrored by the rail's Back/Search actions.
@@ -32,6 +36,56 @@ public partial class SidebarViewModel : ViewModelBase
     /// <summary>Folders the user has collapsed this session (default expanded).</summary>
     private readonly HashSet<string> _collapsedFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _foldingFolders = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Folders made with New Folder… (playlist_folders.json). A folder is otherwise
+    /// only the Folder name on its playlists; these show even with no playlist in them, until
+    /// Remove Folder. Local only: the playlist sync carries no folders at all.</summary>
+    private readonly List<string> _savedFolders = new();
+    /// <summary>Sidebar place of each saved folder while it is empty (playlist_folder_order.json):
+    /// a folder's place is otherwise carried by its playlists' SidebarOrder.</summary>
+    private readonly Dictionary<string, int> _savedFolderOrder = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The saved folders or their places changed: the next playlist save writes them too.</summary>
+    private bool _foldersDirty;
+
+    /// <summary>Settings › Sidebar › New Playlist and Folder Position (Discord 11-24, sina): new
+    /// playlists and folders go first in the list instead of last. Mirrored by MainWindowViewModel.</summary>
+    public bool NewPlaylistsAtTop { get; set; }
+
+    /// <summary>Settings › Sidebar › Remove Empty Folders (Discord 11-24, sina): a folder whose last
+    /// playlist is moved out or deleted goes too, a New Folder… one included. A new folder that
+    /// has not held a playlist yet stays, so it can still be filled. Mirrored by MainWindowViewModel.</summary>
+    public bool RemoveEmptyFolders { get; set; }
+
+    /// <summary>GitHub #285: the playlists' order (PlaylistOrder: "default" = the user's own
+    /// order). The sidebar sorts inside its groups (pinned, the folders and loose playlists, each
+    /// folder's playlists); the Playlists page and the Add to Playlist dialog follow it, and the
+    /// dialog's Sort menu and the PLAYLISTS header's Sort Playlists set it. Mirrored to
+    /// Settings by MainWindowViewModel.</summary>
+    [ObservableProperty] private string _playlistsSortMode = PlaylistOrder.Default;
+
+    partial void OnPlaylistsSortModeChanged(string value)
+    {
+        var mode = PlaylistOrder.Normalize(value);
+        if (mode != value) { PlaylistsSortMode = mode; return; }
+        RebuildSidebarRows();
+    }
+
+    [RelayCommand]
+    private void SetPlaylistsSort(string? mode) => PlaylistsSortMode = PlaylistOrder.Normalize(mode);
+
+    /// <summary>A sorted sidebar takes a new place for a playlist whose name, songs or dates
+    /// just changed; the user's own order never moves by itself.</summary>
+    private void ResortIfSorted()
+    {
+        if (PlaylistsSortMode != PlaylistOrder.Default) RebuildSidebarRows();
+        else PlaylistRowsChanged?.Invoke(this, EventArgs.Empty); // a renamed tile may leave a search
+    }
+
+    /// <summary>Asks for a line of text (title, initial text, hint, confirm label); null = cancelled.
+    /// The text prompt pop-up; tests answer it.</summary>
+    internal Func<string, string?, string?, string?, Task<string?>> PromptText { get; set; } = Views.TextPromptDialog.ShowAsync;
+
+    /// <summary>Yes/no confirmation pop-up; tests answer it.</summary>
+    internal Func<string, Task<bool>> ConfirmAction { get; set; } = Views.ConfirmationDialog.ShowAsync;
 
     /// <summary>Set by the view: eases a folder's rows shut; the collapse removes them once
     /// the task ends. Null (tests) collapses at once.</summary>
@@ -46,13 +100,14 @@ public partial class SidebarViewModel : ViewModelBase
     /// </summary>
     public ObservableCollection<PlaylistNavItem> SidebarRows { get; } = new();
 
-    /// <summary>Main navigation items (Home, Songs, Albums, Artists, Folders, Playlists, Visualizer, Settings).</summary>
+    /// <summary>Main navigation items (Home, Songs, Albums, Artists, Genres, Folders, Playlists, Visualizer, Settings).</summary>
     public ObservableCollection<NavItem> NavItems { get; } = new()
     {
         new NavItem { Key = "home", Label = Loc.T("Nav.Home"), IconGlyph = "HomeIcon" },
         new NavItem { Key = "songs", Label = Loc.T("Nav.Songs"), IconGlyph = "SongsIcon" },
         new NavItem { Key = "albums", Label = Loc.T("Nav.Albums"), IconGlyph = "AlbumsIcon" },
         new NavItem { Key = "artists", Label = Loc.T("Nav.Artists"), IconGlyph = "ArtistsIcon" },
+        new NavItem { Key = "genres", Label = Loc.T("Nav.Genres"), IconGlyph = "TagIcon" },
         new NavItem { Key = "folders", Label = Loc.T("Nav.Folders"), IconGlyph = "FoldersIcon" },
         new NavItem { Key = "playlists", Label = Loc.T("Nav.Playlists"), IconGlyph = "PlaylistsIcon" },
         new NavItem { Key = "visualizer", Label = Loc.T("Nav.Visualizer"), IconGlyph = "SidebarVisualizerIcon" },
@@ -70,16 +125,16 @@ public partial class SidebarViewModel : ViewModelBase
     public static string LabelKey(string navKey) => navKey switch
     {
         "home" => "Nav.Home", "songs" => "Nav.Songs", "albums" => "Nav.Albums", "artists" => "Nav.Artists",
-        "folders" => "Nav.Folders", "playlists" => "Nav.Playlists", "visualizer" => "Nav.Visualizer", "lyricsstudio" => "Nav.LyricsStudio",
+        "genres" => "Nav.Genres", "folders" => "Nav.Folders", "playlists" => "Nav.Playlists", "visualizer" => "Nav.Visualizer", "lyricsstudio" => "Nav.LyricsStudio",
         "settings" => "Nav.Settings", "favorites" => "Nav.Favorites", "server" => "Nav.Server", "cd" => "Nav.AudioCd",
-        "inbox" => "Nav.Inbox",
+        "inbox" => "Nav.Inbox", "wishlist" => "Nav.Wishlist",
         _ => navKey,
     };
 
     /// <summary>Re-labels the section items after a language switch (labels are plain strings, not bindings).</summary>
     private void RelabelSections()
     {
-        foreach (var item in NavItems.Concat(FavoritesItems))
+        foreach (var item in NavItems.Concat(FavoritesItems).Concat(_pageItems.Values).Distinct())
             item.Label = Loc.T(LabelKey(item.Key));
     }
 
@@ -103,10 +158,11 @@ public partial class SidebarViewModel : ViewModelBase
         _persistence = persistence;
         _library = library;
         _library.LibraryUpdated += (_, _) => RefreshFavoritesCount();
-        _library.LibraryUpdated += (_, _) => Dispatcher.UIThread.Post(RefreshPlaylistCounts);
+        _library.LibraryUpdated += (_, _) => Dispatcher.UIThread.Post(() => UiStallWatchdog.Time("SidebarPlaylistCounts", RefreshPlaylistCounts));
         _library.FavoritesChanged += (_, _) => RefreshFavoritesCount();
-        _library.LibraryUpdated += (_, _) => Dispatcher.UIThread.Post(RefreshInbox);
-        Loc.Instance.CultureChanged += (_, _) => RelabelSections();
+        _library.LibraryUpdated += (_, _) => Dispatcher.UIThread.Post(() => UiStallWatchdog.Time("SidebarInbox", RefreshInbox));
+        // The playlist rows' "31 songs · 1 hr 47 min" (MetaText) is built text too.
+        Loc.Instance.CultureChanged += (_, _) => { RelabelSections(); RefreshPlaylistCounts(); };
     }
 
     /// <summary>Settings › Library › Inbox for New Music, mirrored by MainWindowViewModel.</summary>
@@ -126,17 +182,37 @@ public partial class SidebarViewModel : ViewModelBase
     public void RefreshInbox()
     {
         var count = _library.InboxTracks.Count;
-        SetOptionalSectionVisible(_inboxEnabled || count > 0, "inbox", Loc.T("Nav.Inbox"), "SidebarInboxIcon",
-            after: "folders", before: "playlists");
-        if (NavItems.FirstOrDefault(i => i.Key == "inbox") is { } item)
-        {
-            item.Count = count;
-            item.ShowBadge = count > 0;
-        }
+        SetOptionalSectionVisible(_inboxEnabled || count > 0, "inbox");
+        // The row is kept while hidden (GitHub #199), so its count stays current for when it returns.
+        var item = GetPageItem("inbox");
+        item.Count = count;
+        item.ShowBadge = count > 0;
     }
 
-    /// <summary>True while the sidebar has an Inbox entry.</summary>
-    public bool IsInboxSectionVisible => NavItems.Any(i => i.Key == "inbox");
+    /// <summary>True while the Inbox page exists (setting on or songs waiting), even when the
+    /// user hid its entry: a hidden page is still reachable.</summary>
+    public bool IsInboxSectionVisible => IsPagePresent("inbox");
+
+    /// <summary>
+    /// GitHub #279: the "Wishlist" entry (after Playlists) shows while the Wishlist holds a
+    /// release, so nobody who never adds one sees an empty page; it follows each add and remove
+    /// (an artist page's Not in Library tab, the Wishlist page itself, Reset Everything).
+    /// The service raises Changed on the caller's thread: the rail moves on the UI thread.
+    /// </summary>
+    public void AttachWishlist(WishlistService wishlist)
+    {
+        wishlist.Changed += (_, _) =>
+        {
+            if (Dispatcher.UIThread.CheckAccess()) RefreshWishlist(wishlist);
+            else Dispatcher.UIThread.Post(() => RefreshWishlist(wishlist));
+        };
+        RefreshWishlist(wishlist);
+    }
+
+    private void RefreshWishlist(WishlistService wishlist) => SetOptionalSectionVisible(wishlist.Count > 0, "wishlist");
+
+    /// <summary>True while the Wishlist holds a release (whether or not the user hid its entry).</summary>
+    public bool IsWishlistSectionVisible => IsPagePresent("wishlist");
 
     /// <summary>
     /// Shows or hides the "Server" entry (between Playlists and Settings). The item
@@ -144,43 +220,29 @@ public partial class SidebarViewModel : ViewModelBase
     /// container doesn't leave a dead gap in the rail.
     /// </summary>
     public void SetServerSectionVisible(bool visible)
-        => SetOptionalSectionVisible(visible, "server", Loc.T("Nav.Server"), "ServerIcon", after: null, before: "cd");
+        => SetOptionalSectionVisible(visible, "server");
 
     /// <summary>
     /// Shows or hides the "Visualizer" entry (Settings › Plugins › Built-in Features › Audio
     /// Visualizer). It goes back to its place after Playlists.
     /// </summary>
     public void SetVisualizerSectionVisible(bool visible)
-        => SetOptionalSectionVisible(visible, "visualizer", Loc.T("Nav.Visualizer"), "SidebarVisualizerIcon", after: "playlists", before: "lyricsstudio");
+        => SetOptionalSectionVisible(visible, "visualizer");
 
-    /// <summary>True while the sidebar has a Visualizer entry.</summary>
-    public bool IsVisualizerSectionVisible => NavItems.Any(i => i.Key == "visualizer");
+    /// <summary>True while the Visualizer page exists (Built-in Features), even when hidden.</summary>
+    public bool IsVisualizerSectionVisible => IsPagePresent("visualizer");
 
     /// <summary>
     /// Shows or hides the "Audio CD" entry. It sits after Server (when present),
     /// otherwise directly above Settings, and only exists while an optical drive does.
     /// </summary>
     public void SetAudioCdSectionVisible(bool visible)
-        => SetOptionalSectionVisible(visible, "cd", Loc.T("Nav.AudioCd"), "CdIcon", after: "server", before: null);
+        => SetOptionalSectionVisible(visible, "cd");
 
-    /// <summary>Insert order: right after <paramref name="after"/> if present, else right before
-    /// <paramref name="before"/> if present, else above Settings.</summary>
-    private void SetOptionalSectionVisible(bool visible, string key, string label, string icon, string? after, string? before)
-    {
-        var existing = NavItems.FirstOrDefault(i => i.Key == key);
-        if (visible == (existing != null)) return;
-        if (!visible) { NavItems.Remove(existing!); return; }
-
-        var indexed = NavItems.Select((item, index) => (item, index)).ToList();
-        var afterIndex = after == null ? -1 : indexed.FirstOrDefault(x => x.item.Key == after, (null!, -1)).index;
-        var beforeIndex = before == null ? -1 : indexed.FirstOrDefault(x => x.item.Key == before, (null!, -1)).index;
-        var settingsIndex = indexed.FirstOrDefault(x => x.item.Key == "settings", (null!, -1)).index;
-        var insertAt = afterIndex >= 0 ? afterIndex + 1
-            : beforeIndex >= 0 ? beforeIndex
-            : settingsIndex >= 0 ? settingsIndex
-            : NavItems.Count;
-        NavItems.Insert(insertAt, new NavItem { Key = key, Label = label, IconGlyph = icon });
-    }
+    /// <summary>The page comes or goes with its feature; where it sits and whether it shows
+    /// follow the user's layout (see SidebarViewModel.Layout.cs). The item is inserted/removed
+    /// rather than IsVisible-toggled so a collapsed ListBoxItem never leaves a dead gap.</summary>
+    private void SetOptionalSectionVisible(bool visible, string key) => SetPagePresent(key, visible);
 
     private bool _suppressNavigationRequest;
 
@@ -277,6 +339,10 @@ public partial class SidebarViewModel : ViewModelBase
     public async Task LoadPlaylistsAsync()
     {
         var loadedPlaylists = await _persistence.LoadPlaylistsAsync();
+        SetSavedFolders(await _persistence.LoadPlaylistFoldersAsync());
+        SetSavedFolderOrder(await _persistence.LoadPlaylistFolderOrderAsync());
+        // The highlighted playlist keeps its highlight: its row is rebuilt below.
+        var selectedPlaylist = SelectedNavItem?.PlaylistId;
         Playlists.Clear();
         PlaylistItems.Clear();
 
@@ -287,7 +353,18 @@ public partial class SidebarViewModel : ViewModelBase
         }
 
         RebuildSidebarRows();
+        if (selectedPlaylist is { } selected && PlaylistItems.FirstOrDefault(n => n.PlaylistId == selected) is { } again)
+            SetSelectedNavItemSilently(again);
+        PlaylistsReloaded?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>
+    /// <see cref="LoadPlaylistsAsync"/> read the playlists again (a sync from a phone or another
+    /// computer, an import, a reset): every <see cref="Playlist"/> in <see cref="Playlists"/> is a
+    /// new object, so a page holding one must take the new one (same id) or it shows and edits
+    /// a copy nothing saves.
+    /// </summary>
+    public event EventHandler? PlaylistsReloaded;
 
     /// <summary>
     /// Rebuilds the flattened sidebar rows: pinned playlists, then the folders (with
@@ -301,7 +378,10 @@ public partial class SidebarViewModel : ViewModelBase
     /// </summary>
     public void RebuildSidebarRows()
     {
-        var desired = BuildRows(PlaylistItems, _collapsedFolders, FolderOrders(), SidebarOrders());
+        var customKeys = new List<string>();
+        var desired = BuildRows(PlaylistItems, _collapsedFolders, FolderOrders(), SidebarOrders(), _savedFolders,
+            PlaylistsSortMode, PlaylistOrder.Lookup(Playlists), customKeys);
+        _customTopLevelKeys = customKeys;
 
         // Folder headers are synthesized fresh by BuildRows; swap in the live
         // instances (matched by key) so their ListBox containers survive.
@@ -337,7 +417,12 @@ public partial class SidebarViewModel : ViewModelBase
         }
         while (SidebarRows.Count > desired.Count)
             SidebarRows.RemoveAt(SidebarRows.Count - 1);
+        PlaylistRowsChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>The rows were rebuilt, or a playlist's name, songs or dates changed in place:
+    /// the Playlists page sorts and filters its tiles again (it only saw adds and removes).</summary>
+    public event EventHandler? PlaylistRowsChanged;
 
     /// <summary>
     /// Pure row-ordering logic, kept static for unit tests. Mutates IsInFolder and
@@ -346,16 +431,32 @@ public partial class SidebarViewModel : ViewModelBase
     /// <paramref name="sidebarOrder"/> maps top-level entries (row keys: "folder:Name",
     /// "playlist:id") the user placed among each other to their position (see
     /// SidebarOrders); the rest follow them in the old layout, folders then loose playlists.
+    /// <paramref name="emptyFolders"/> are folders shown even with no playlist in them (New
+    /// Folder…); one that has playlists is just that folder.
+    /// <paramref name="sortMode"/> (GitHub #285, PlaylistOrder) sorts inside each group: the
+    /// pinned playlists, the folders and loose playlists (a folder by its name, its newest
+    /// playlist's dates or all its songs), and each folder's playlists; "default" or null keeps
+    /// the order above. <paramref name="playlistOf"/> gives a row's playlist for the dates.
+    /// <paramref name="customTopLevelKeys"/>, when given, receives the folders and loose
+    /// playlists in the user's own order (the drags place entries in that order, not the sorted one).
     /// </summary>
     public static List<PlaylistNavItem> BuildRows(
         IEnumerable<PlaylistNavItem> items, ISet<string> collapsedFolders,
         IReadOnlyDictionary<string, int>? folderOrder = null,
-        IReadOnlyDictionary<string, int>? sidebarOrder = null)
+        IReadOnlyDictionary<string, int>? sidebarOrder = null,
+        IEnumerable<string>? emptyFolders = null,
+        string? sortMode = null,
+        Func<PlaylistNavItem, Playlist?>? playlistOf = null,
+        List<string>? customTopLevelKeys = null)
     {
         var rows = new List<PlaylistNavItem>();
         var all = items.ToList();
+        var sorted = PlaylistOrder.Normalize(sortMode) != PlaylistOrder.Default;
+        playlistOf ??= _ => null;
+        List<PlaylistNavItem> Sorted(IEnumerable<PlaylistNavItem> group)
+            => sorted ? PlaylistOrder.Sort(group, sortMode, playlistOf) : group.ToList();
 
-        foreach (var item in all.Where(i => i.IsPinned))
+        foreach (var item in Sorted(all.Where(i => i.IsPinned)))
         {
             item.IsInFolder = false;
             item.GroupPosition = SidebarGroupPosition.None;
@@ -366,17 +467,44 @@ public partial class SidebarViewModel : ViewModelBase
 
         // The old layout (folders, then loose playlists), then the placed entries moved to
         // the front in their order. OrderBy is stable, so unplaced ones keep the old layout.
-        var entries = unpinned
+        var folders = unpinned
             .Where(i => !string.IsNullOrWhiteSpace(i.Folder))
             .GroupBy(i => i.Folder.Trim(), StringComparer.OrdinalIgnoreCase)
-            .OrderBy(g => FolderRank(folderOrder, g.Key))
-            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(g => (Key: $"folder:{g.Key}", Folder: (string?)g.Key, Items: g.ToList()))
+            .Select(g => (Name: g.Key, Items: g.ToList()))
+            .ToList();
+        if (emptyFolders != null)
+        {
+            // A pinned playlist leaves its folder's rows, not the folder: it still holds it.
+            var held = new HashSet<string>(all.Select(i => i.Folder.Trim()).Where(f => f.Length > 0), StringComparer.OrdinalIgnoreCase);
+            foreach (var name in emptyFolders)
+            {
+                var folder = name.Trim();
+                if (folder.Length > 0 && held.Add(folder)) folders.Add((folder, new List<PlaylistNavItem>()));
+            }
+        }
+
+        var entries = folders
+            .OrderBy(g => FolderRank(folderOrder, g.Name))
+            .ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Key: $"folder:{g.Name}", Folder: (string?)g.Name, g.Items))
             .Concat(unpinned
                 .Where(i => string.IsNullOrWhiteSpace(i.Folder))
                 .Select(i => (i.Key, Folder: (string?)null, Items: new List<PlaylistNavItem> { i })))
             .OrderBy(e => FolderRank(sidebarOrder, e.Key))
             .ToList();
+        customTopLevelKeys?.AddRange(entries.Select(e => e.Key));
+
+        if (sorted)
+        {
+            DateTime Newest(List<PlaylistNavItem> members, Func<Playlist, DateTime> date)
+                => members.Select(playlistOf).OfType<Playlist>().Select(date).DefaultIfEmpty(DateTime.MinValue).Max();
+            entries = PlaylistOrder.Sort(entries, sortMode,
+                e => e.Folder ?? e.Items[0].Label,
+                e => Newest(e.Items, p => p.CreatedAt),
+                e => Newest(e.Items, p => p.ModifiedAt),
+                e => e.Items.Sum(i => i.TrackCount));
+            entries = entries.Select(e => e.Folder == null ? e : (e.Key, e.Folder, Sorted(e.Items))).ToList();
+        }
 
         foreach (var (key, folder, members) in entries)
         {
@@ -396,7 +524,8 @@ public partial class SidebarViewModel : ViewModelBase
                 IsFolder = true,
                 IsExpanded = expanded,
                 TrackCount = members.Count,
-                GroupPosition = expanded ? SidebarGroupPosition.Header : SidebarGroupPosition.None,
+                // An empty folder draws no open tray (nothing under it to hold).
+                GroupPosition = expanded && members.Count > 0 ? SidebarGroupPosition.Header : SidebarGroupPosition.None,
             });
 
             if (!expanded)
@@ -449,8 +578,14 @@ public partial class SidebarViewModel : ViewModelBase
             var key = EntryKey(pl);
             orders[key] = Math.Max(pl.SidebarOrder, orders.GetValueOrDefault(key));
         }
+        // An empty saved folder has no playlist to carry its place: it keeps its own.
+        foreach (var (folder, place) in _savedFolderOrder)
+            if (place > 0 && !HasPlaylistsIn(folder)) orders[$"folder:{folder}"] = place;
         return orders;
     }
+
+    private bool HasPlaylistsIn(string folder)
+        => Playlists.Any(p => string.Equals(p.Folder.Trim(), folder.Trim(), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Row key of the top-level entry a playlist sits in: its folder, or itself.</summary>
     private static string EntryKey(Playlist pl)
@@ -465,20 +600,104 @@ public partial class SidebarViewModel : ViewModelBase
     private void FileIntoFolder(Playlist playlist, string folder)
     {
         folder = folder.Trim();
+        var left = playlist.Folder.Trim();
+        var leftPlace = playlist.SidebarOrder;
         var members = folder.Length == 0 ? new List<Playlist>() : Playlists
             .Where(p => p != playlist && string.Equals(p.Folder.Trim(), folder, StringComparison.OrdinalIgnoreCase))
             .ToList();
         playlist.FolderOrder = FolderOrderOf(folder);
         if (members.Count > 0) playlist.SidebarOrder = members.Max(p => p.SidebarOrder);
+        // An empty saved folder that has a place (put at the top, or dragged) keeps it.
+        else if (folder.Length > 0 && _savedFolderOrder.TryGetValue(folder, out var place) && place > 0)
+            playlist.SidebarOrder = place;
         playlist.Folder = folder;
+        if (left.Length > 0 && !string.Equals(left, folder, StringComparison.OrdinalIgnoreCase))
+            LeftFolder(left, leftPlace);
+    }
+
+    /// <summary>
+    /// A playlist left <paramref name="folder"/> (moved out or deleted). When it was the last one:
+    /// with Remove Empty Folders on, the folder goes (Discord 11-24, sina); otherwise a saved
+    /// (New Folder…) folder stays, empty, at the place it had (<paramref name="place"/>). A folder
+    /// that only existed through its playlists disappears either way, as before.
+    /// </summary>
+    private void LeftFolder(string folder, int place)
+    {
+        if (HasPlaylistsIn(folder)) return;
+        if (RemoveEmptyFolders)
+        {
+            if (ForgetSavedFolder(folder)) _foldersDirty = true;
+            _collapsedFolders.Remove(folder);
+        }
+        else if (place > 0 && _savedFolders.Contains(folder, StringComparer.OrdinalIgnoreCase))
+        {
+            _savedFolderOrder[folder] = place;
+            _foldersDirty = true;
+        }
+    }
+
+    /// <summary>Saves the playlists, and the saved folders when they changed with them.</summary>
+    private async Task SavePlaylistsAndFoldersAsync()
+    {
+        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        if (!_foldersDirty) return;
+        _foldersDirty = false;
+        await SaveFoldersAsync();
+    }
+
+    /// <summary>
+    /// A new playlist goes into the list: last, or with New Playlist and Folder Position = Top
+    /// (Discord 11-24, sina) first: first in its folder, or first among the folders and loose
+    /// playlists (below the pinned ones), saved as SidebarOrder like a drag.
+    /// </summary>
+    private void AddNewPlaylist(Playlist playlist)
+    {
+        if (!NewPlaylistsAtTop)
+        {
+            Playlists.Add(playlist);
+            PlaylistItems.Add(BuildPlaylistNavItem(playlist));
+        }
+        else
+        {
+            Playlists.Insert(0, playlist);
+            PlaylistItems.Insert(0, BuildPlaylistNavItem(playlist));
+            if (!playlist.IsPinned && playlist.Folder.Trim().Length == 0) PlaceFirst($"playlist:{playlist.Id}");
+        }
+        RebuildSidebarRows();
+    }
+
+    /// <summary>
+    /// A playlist the importer wrote straight to playlists.json (Import Playlist, a link) came
+    /// back from the reload last: with New Playlist and Folder Position = Top it moves first,
+    /// like one made here.
+    /// </summary>
+    public async Task PlaceImportedPlaylistAsync(Guid id)
+    {
+        if (!NewPlaylistsAtTop) return;
+        var playlist = Playlists.FirstOrDefault(p => p.Id == id);
+        if (playlist == null) return;
+        Playlists.Remove(playlist);
+        var item = PlaylistItems.FirstOrDefault(i => i.PlaylistId == id);
+        if (item != null) PlaylistItems.Remove(item);
+        AddNewPlaylist(playlist);
+        await SavePlaylistsAndFoldersAsync();
+    }
+
+    /// <summary>Puts the top-level entry <paramref name="key"/> first and saves the order.</summary>
+    private void PlaceFirst(string key)
+    {
+        var keys = TopLevelKeys();
+        keys.RemoveAll(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+        keys.Insert(0, key);
+        ApplyTopLevelOrder(keys);
     }
 
     /// <summary>Keys of the top-level sidebar entries (folders and loose playlists, not the
-    /// pinned ones) in the order they are shown.</summary>
-    private List<string> TopLevelKeys()
-        => SidebarRows.Where(r => r.IsFolder || (!r.IsPinned && !r.IsInFolder && r.PlaylistId != null))
-            .Select(r => r.Key)
-            .ToList();
+    /// pinned ones) in the user's own order, as the last rebuild laid them out: the order shown
+    /// unless a sort (GitHub #285) is on, which must not be saved over the user's order.</summary>
+    private List<string> TopLevelKeys() => _customTopLevelKeys.ToList();
+
+    private List<string> _customTopLevelKeys = new();
 
     /// <summary>
     /// Saves <paramref name="keys"/> as the top-level order: every entry's position goes to
@@ -499,6 +718,13 @@ public partial class SidebarViewModel : ViewModelBase
                 {
                     pl.SidebarOrder = i + 1;
                     pl.FolderOrder = folderRank;
+                }
+                // An empty saved folder keeps its place itself (no playlist to carry it).
+                if (!HasPlaylistsIn(folder) && _savedFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)
+                    && _savedFolderOrder.GetValueOrDefault(folder) != i + 1)
+                {
+                    _savedFolderOrder[folder] = i + 1;
+                    _foldersDirty = true;
                 }
             }
             else if (keys[i].StartsWith("playlist:", StringComparison.Ordinal)
@@ -528,6 +754,7 @@ public partial class SidebarViewModel : ViewModelBase
     public IReadOnlyList<string> GetFolderNames() =>
         Playlists
             .Select(p => p.Folder.Trim())
+            .Concat(_savedFolders)
             .Where(f => f.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
@@ -560,7 +787,7 @@ public partial class SidebarViewModel : ViewModelBase
         if (pl.IsSmartPlaylist) return SmartPlaylistEvaluator.Evaluate(pl, _library.Tracks).Count;
         var shown = 0;
         foreach (var id in pl.TrackIds)
-            if (_library.GetTrackById(id) != null) shown++;
+            if (_library.GetTrackById(id) != null && !_library.IsOffline(id)) shown++;
         return shown;
     }
 
@@ -574,6 +801,17 @@ public partial class SidebarViewModel : ViewModelBase
             var playlist = Playlists.FirstOrDefault(p => p.Id == id);
             if (playlist != null) ApplyRebuilt(navItem, BuildPlaylistNavItem(playlist));
         }
+        ResortIfSorted();
+    }
+
+    /// <summary>The playlist page removed or reordered songs: the playlist's row (the sidebar's and
+    /// the Playlists tile's) takes its new count, length and cover collage, as an add does.</summary>
+    public void RefreshPlaylistRow(Guid playlistId)
+    {
+        var playlist = Playlists.FirstOrDefault(p => p.Id == playlistId);
+        var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistId);
+        if (playlist != null && navItem != null) ApplyRebuilt(navItem, BuildPlaylistNavItem(playlist));
+        ResortIfSorted();
     }
 
     private static void ApplyRebuilt(PlaylistNavItem navItem, PlaylistNavItem rebuilt)
@@ -603,11 +841,12 @@ public partial class SidebarViewModel : ViewModelBase
             Folder = pl.Folder,
         };
 
-        // "16 tracks · 54 min" meta line for the Playlists grid tiles
+        // "16 songs · 54 min" meta line for the Playlists grid tiles
         var totalDuration = TimeSpan.Zero;
-        if (pl.IsSmartPlaylist)
+        var smartTracks = pl.IsSmartPlaylist ? SmartPlaylistEvaluator.Evaluate(pl, _library.Tracks) : null;
+        if (smartTracks != null)
         {
-            foreach (var t in SmartPlaylistEvaluator.Evaluate(pl, _library.Tracks))
+            foreach (var t in smartTracks)
                 totalDuration += t.Duration;
         }
         else
@@ -615,24 +854,22 @@ public partial class SidebarViewModel : ViewModelBase
             foreach (var trackId in pl.TrackIds)
             {
                 var t = _library.GetTrackById(trackId);
-                if (t != null) totalDuration += t.Duration;
+                if (t != null && !_library.IsOffline(trackId)) totalDuration += t.Duration;
             }
         }
-        var tracksLabel = Loc.Plural("Count.Tracks", item.TrackCount);
-        var durationLabel = totalDuration.TotalHours >= 1
-            ? Loc.T("Count.HoursMinutes", (int)totalDuration.TotalHours, totalDuration.Minutes)
-            : Loc.T("Count.MinutesShort", (int)Math.Round(totalDuration.TotalMinutes));
-        item.MetaText = $"{tracksLabel} · {durationLabel}";
+        item.MetaText = $"{Loc.Plural("Count.Songs", item.TrackCount)} · {DurationText.PlaylistLength(totalDuration)}";
 
         // Resolve up to 4 unique album arts for collage thumbnail
         if (string.IsNullOrEmpty(pl.CoverArtPath))
         {
             var uniqueArts = new List<string>();
             var seenAlbums = new HashSet<Guid>();
-            foreach (var trackId in pl.TrackIds)
+            // A smart playlist keeps rules, not ids: its covers are the songs the rules pick
+            // (as its page's header shows), not the empty id list's plain icon.
+            IEnumerable<Track?> tracks = smartTracks != null ? smartTracks : pl.TrackIds.Select(_library.GetTrackById);
+            foreach (var track in tracks)
             {
                 if (uniqueArts.Count >= 4) break;
-                var track = _library.GetTrackById(trackId);
                 if (track?.AlbumArtworkPath != null && seenAlbums.Add(track.AlbumId))
                     uniqueArts.Add(track.AlbumArtworkPath);
             }
@@ -703,18 +940,16 @@ public partial class SidebarViewModel : ViewModelBase
             Color = Playlist.GetRandomColor(),
         };
         FileIntoFolder(playlist, folder ?? string.Empty);
-        Playlists.Add(playlist);
-        PlaylistItems.Add(BuildPlaylistNavItem(playlist));
-        RebuildSidebarRows();
+        AddNewPlaylist(playlist);
 
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     // ── Sidebar context menu + drag-and-drop ──
     // Right-click on a playlist row / folder header, and drops onto the list, come
-    // through here. Folders are just the Folder string on each playlist, so "create a
-    // folder" means "put a playlist in a folder with a new name" and a folder with no
-    // playlists left in it simply disappears.
+    // through here. Folders are just the Folder string on each playlist, so a folder with no
+    // playlists left in it disappears, except one made with New Folder…, which is saved
+    // beside the playlists (_savedFolders) and stays until Remove Folder.
 
     [RelayCommand]
     private async Task EditPlaylistItem(PlaylistNavItem? item)
@@ -736,21 +971,96 @@ public partial class SidebarViewModel : ViewModelBase
         if (item?.PlaylistId is { } id) await DeletePlaylist(id);
     }
 
-    /// <summary>Prompts for a folder name (existing or new) and moves the playlist there.</summary>
-    [RelayCommand]
-    private async Task MoveToFolder(PlaylistNavItem? item)
+    /// <summary>The "Move to Folder" submenu of a playlist row: every folder (the empty ones
+    /// made with New Folder… too), alphabetical, the one it is in marked; then No Folder, then
+    /// New Folder… (the only one that asks for a name).</summary>
+    internal IReadOnlyList<FolderMenuChoice> FolderChoicesFor(PlaylistNavItem item)
     {
-        var playlist = ResolveNavPlaylist(item);
-        if (playlist == null) return;
+        var current = (ResolveNavPlaylist(item)?.Folder ?? item.Folder).Trim();
+        var choices = GetFolderNames()
+            .Select(f => new FolderMenuChoice(item, f, f, IsNew: false,
+                IsCurrent: string.Equals(f, current, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        choices.Add(new FolderMenuChoice(item, null, Loc.T("Sidebar.NoFolder"), IsNew: false, IsCurrent: current.Length == 0));
+        choices.Add(new FolderMenuChoice(item, null, Loc.T("Sidebar.NewFolder"), IsNew: true, IsCurrent: false));
+        return choices;
+    }
 
-        var existing = GetFolderNames();
-        var hint = existing.Count > 0
-            ? Loc.T("Sidebar.FolderHintExisting", string.Join(", ", existing))
-            : Loc.T("Sidebar.FolderHint");
-        var name = await Views.TextPromptDialog.ShowAsync(Loc.T("Sidebar.MoveToFolderTitle"), playlist.Folder, hint, Loc.T("SendTo.Move"));
-        if (name == null) return;
+    /// <summary>A pick in the "Move to Folder" submenu: into that folder, out of any, or into a
+    /// new one named in the prompt.</summary>
+    [RelayCommand]
+    private async Task MoveToFolderChoice(FolderMenuChoice? choice)
+    {
+        var playlist = ResolveNavPlaylist(choice?.Item);
+        if (choice == null || playlist == null) return;
+        var folder = choice.Folder ?? string.Empty;
+        if (choice.IsNew)
+        {
+            var name = await PromptText(Loc.T("Sidebar.NewFolderTitle"), null, null, Loc.T("Sidebar.CreateFolder"));
+            if (string.IsNullOrWhiteSpace(name)) return;
+            folder = name.Trim();
+        }
+        if (string.Equals(playlist.Folder.Trim(), folder, StringComparison.Ordinal)) return;
+        await SetPlaylistFolderAsync(playlist, folder);
+    }
 
-        await SetPlaylistFolderAsync(playlist, name);
+    /// <summary>"New Folder…" (the PLAYLISTS header and the empty part of the list): a folder
+    /// that shows while it is still empty, saved beside the playlists until it is removed.</summary>
+    [RelayCommand]
+    private async Task NewFolder()
+    {
+        var name = (await PromptText(Loc.T("Sidebar.NewFolderTitle"), null, null, Loc.T("Sidebar.CreateFolder")))?.Trim();
+        if (string.IsNullOrEmpty(name)) return;
+        if (GetFolderNames().Contains(name, StringComparer.OrdinalIgnoreCase)) return;
+        _savedFolders.Add(name);
+        _collapsedFolders.Remove(name);
+        // Top (Discord 11-24, sina): first among the folders and loose playlists, kept there.
+        if (NewPlaylistsAtTop) PlaceFirst($"folder:{name}");
+        RebuildSidebarRows();
+        if (NewPlaylistsAtTop) await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        _foldersDirty = false;
+        await SaveFoldersAsync();
+    }
+
+    /// <summary>Takes <paramref name="folders"/> as the saved empty folders (trimmed, once each).</summary>
+    private void SetSavedFolders(IEnumerable<string> folders)
+    {
+        _savedFolders.Clear();
+        foreach (var f in folders)
+        {
+            var name = f?.Trim() ?? string.Empty;
+            if (name.Length > 0 && !_savedFolders.Contains(name, StringComparer.OrdinalIgnoreCase))
+                _savedFolders.Add(name);
+        }
+    }
+
+    /// <summary>Uses <paramref name="folders"/> as the saved folders and shows them (tests).</summary>
+    internal void UseSavedFolders(IEnumerable<string> folders)
+    {
+        SetSavedFolders(folders);
+        RebuildSidebarRows();
+    }
+
+    /// <summary>Takes <paramref name="order"/> as the empty saved folders' places (saved folders only).</summary>
+    private void SetSavedFolderOrder(IReadOnlyDictionary<string, int> order)
+    {
+        _savedFolderOrder.Clear();
+        foreach (var (folder, place) in order)
+            if (place > 0 && _savedFolders.Contains(folder.Trim(), StringComparer.OrdinalIgnoreCase))
+                _savedFolderOrder[folder.Trim()] = place;
+    }
+
+    private async Task SaveFoldersAsync()
+    {
+        await _persistence.SavePlaylistFoldersAsync(_savedFolders.ToList());
+        await _persistence.SavePlaylistFolderOrderAsync(new Dictionary<string, int>(_savedFolderOrder));
+    }
+
+    /// <summary>Drops <paramref name="folder"/> from the saved folders; true when it was there.</summary>
+    private bool ForgetSavedFolder(string folder)
+    {
+        _savedFolderOrder.Remove(folder.Trim());
+        return _savedFolders.RemoveAll(f => string.Equals(f, folder.Trim(), StringComparison.OrdinalIgnoreCase)) > 0;
     }
 
     [RelayCommand]
@@ -766,7 +1076,7 @@ public partial class SidebarViewModel : ViewModelBase
     private async Task RenameFolder(PlaylistNavItem? item)
     {
         if (item is not { IsFolder: true }) return;
-        var newName = await Views.TextPromptDialog.ShowAsync(Loc.T("Sidebar.RenameFolderTitle"), item.Label, null, Loc.T("Mobile.Rename"));
+        var newName = await PromptText(Loc.T("Sidebar.RenameFolderTitle"), item.Label, null, Loc.T("Mobile.Rename"));
         if (string.IsNullOrWhiteSpace(newName) || string.Equals(newName, item.Label, StringComparison.Ordinal)) return;
 
         var wasCollapsed = _collapsedFolders.Remove(item.Label);
@@ -786,8 +1096,19 @@ public partial class SidebarViewModel : ViewModelBase
             var nav = PlaylistItems.FirstOrDefault(n => n.PlaylistId == pl.Id);
             if (nav != null) nav.Folder = newName;
         }
+        // A saved (New Folder…) folder keeps showing under its new name; renamed onto another
+        // folder, it is that folder now.
+        var emptyPlace = _savedFolderOrder.GetValueOrDefault(item.Label.Trim());
+        var savedRenamed = ForgetSavedFolder(item.Label);
+        // (GetFolderNames would always hold the new name once the folder's own playlists moved.)
+        if (savedRenamed && !merged && !_savedFolders.Contains(newName.Trim(), StringComparer.OrdinalIgnoreCase))
+        {
+            _savedFolders.Add(newName.Trim());
+            if (emptyPlace > 0) _savedFolderOrder[newName.Trim()] = emptyPlace;
+        }
         RebuildSidebarRows();
         await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        if (savedRenamed) await SaveFoldersAsync();
     }
 
     /// <summary>Folder header: the playlists stay, the folder goes.</summary>
@@ -795,20 +1116,22 @@ public partial class SidebarViewModel : ViewModelBase
     private async Task DissolveFolder(PlaylistNavItem? item)
     {
         if (item is not { IsFolder: true }) return;
-        var confirmed = await Views.ConfirmationDialog.ShowAsync(
-            Loc.T("Sidebar.RemoveFolderConfirm", item.Label));
-        if (!confirmed) return;
+        var members = Playlists.Where(p => string.Equals(p.Folder.Trim(), item.Label, StringComparison.OrdinalIgnoreCase)).ToList();
+        // An empty folder has nothing to keep: it just goes.
+        if (members.Count > 0 && !await ConfirmAction(Loc.T("Sidebar.RemoveFolderConfirm", item.Label))) return;
 
         _collapsedFolders.Remove(item.Label);
-        foreach (var pl in Playlists.Where(p => string.Equals(p.Folder.Trim(), item.Label, StringComparison.OrdinalIgnoreCase)))
+        foreach (var pl in members)
         {
             pl.Folder = string.Empty;
             pl.ModifiedAt = DateTime.UtcNow;
             var nav = PlaylistItems.FirstOrDefault(n => n.PlaylistId == pl.Id);
             if (nav != null) nav.Folder = string.Empty;
         }
+        var wasSaved = ForgetSavedFolder(item.Label);
         RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        if (members.Count > 0) await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        if (wasSaved) await SaveFoldersAsync();
     }
 
     /// <summary>
@@ -852,7 +1175,7 @@ public partial class SidebarViewModel : ViewModelBase
         dragged.ModifiedAt = DateTime.UtcNow;
         SyncPlaylistItemsWithPlaylists();
         RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     /// <summary>
@@ -879,7 +1202,7 @@ public partial class SidebarViewModel : ViewModelBase
         dragged.ModifiedAt = DateTime.UtcNow;
         SyncPlaylistItemsWithPlaylists();
         RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     /// <summary>
@@ -896,7 +1219,7 @@ public partial class SidebarViewModel : ViewModelBase
         if (!PlaceTopLevel(key, target.Key, placeAfter)) return;
 
         RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     private Playlist? ResolveNavPlaylist(PlaylistNavItem? item)
@@ -909,7 +1232,7 @@ public partial class SidebarViewModel : ViewModelBase
         var nav = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlist.Id);
         if (nav != null) nav.Folder = playlist.Folder;
         RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     /// <summary>Re-orders PlaylistItems to match Playlists and copies pin/folder state across.</summary>
@@ -944,12 +1267,13 @@ public partial class SidebarViewModel : ViewModelBase
         if (playlist == null) return;
 
         Playlists.Remove(playlist);
+        if (playlist.Folder.Trim().Length > 0) LeftFolder(playlist.Folder.Trim(), playlist.SidebarOrder);
 
         var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistId);
         if (navItem != null) PlaylistItems.Remove(navItem);
         RebuildSidebarRows();
 
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 
     /// <summary>Renames a playlist and persists the change.</summary>
@@ -963,6 +1287,7 @@ public partial class SidebarViewModel : ViewModelBase
 
         var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistId);
         if (navItem != null) navItem.Label = newName;
+        ResortIfSorted();
 
         await _persistence.SavePlaylistsAsync(Playlists.ToList());
     }
@@ -970,45 +1295,69 @@ public partial class SidebarViewModel : ViewModelBase
     /// <summary>Adds tracks to a manual playlist and persists. Smart playlists are
     /// filled by their rules, so added ids would never show and are ignored.</summary>
     public async Task AddTracksToPlaylist(Guid playlistId, IEnumerable<Track> tracks)
+        => await AddTracksToPlaylistsAsync(new[] { playlistId }, tracks);
+
+    /// <summary>
+    /// Adds tracks to each of the manual playlists (Add to Playlist with several ticked) and
+    /// saves once. Each playlist takes only the songs it lacks, as a single add does; smart
+    /// playlists and unknown ids are skipped. Returns the playlists that were written to.
+    /// </summary>
+    public async Task<IReadOnlyList<Playlist>> AddTracksToPlaylistsAsync(IEnumerable<Guid> playlistIds, IEnumerable<Track> tracks)
     {
-        var playlist = Playlists.FirstOrDefault(p => p.Id == playlistId);
-        if (playlist == null || playlist.IsSmartPlaylist) return;
-
-        // Only add tracks that aren't already in the playlist to prevent duplicates
-        var existingIds = new HashSet<Guid>(playlist.TrackIds);
+        var songs = tracks as IList<Track> ?? tracks.ToList();
+        var touched = new List<Playlist>();
         var now = DateTime.UtcNow;
-        foreach (var track in tracks)
+        foreach (var playlistId in playlistIds.Distinct())
         {
-            if (existingIds.Add(track.Id))
+            var playlist = Playlists.FirstOrDefault(p => p.Id == playlistId);
+            if (playlist == null || playlist.IsSmartPlaylist) continue;
+
+            // Only add tracks that aren't already in the playlist to prevent duplicates
+            var existingIds = new HashSet<Guid>(playlist.TrackIds);
+            foreach (var track in songs)
             {
-                playlist.TrackIds.Add(track.Id);
-                playlist.TrackAddedAt[track.Id] = now; // drives the row's NEW badge and "Added" date
+                if (existingIds.Add(track.Id))
+                {
+                    playlist.TrackIds.Add(track.Id);
+                    playlist.TrackAddedAt[track.Id] = now; // drives the row's NEW badge and "Added" date
+                }
             }
-        }
-        playlist.ModifiedAt = now;
+            playlist.ModifiedAt = now;
 
-        // Update the sidebar item's track count and artwork
-        var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistId);
-        if (navItem != null)
-        {
-            var rebuilt = BuildPlaylistNavItem(playlist);
-            navItem.TrackCount = rebuilt.TrackCount;
-            navItem.MetaText = rebuilt.MetaText;
-            navItem.Art1 = rebuilt.Art1;
-            navItem.Art2 = rebuilt.Art2;
-            navItem.Art3 = rebuilt.Art3;
-            navItem.Art4 = rebuilt.Art4;
+            // Update the sidebar item's track count and artwork
+            var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistId);
+            if (navItem != null)
+            {
+                var rebuilt = BuildPlaylistNavItem(playlist);
+                navItem.TrackCount = rebuilt.TrackCount;
+                navItem.MetaText = rebuilt.MetaText;
+                navItem.Art1 = rebuilt.Art1;
+                navItem.Art2 = rebuilt.Art2;
+                navItem.Art3 = rebuilt.Art3;
+                navItem.Art4 = rebuilt.Art4;
+            }
+            touched.Add(playlist);
         }
 
+        if (touched.Count == 0) return touched;
+        ResortIfSorted();
         await _persistence.SavePlaylistsAsync(Playlists.ToList());
-        PlaylistTracksChanged?.Invoke(this, playlistId);
+        foreach (var playlist in touched)
+            PlaylistTracksChanged?.Invoke(this, playlist.Id);
+        return touched;
     }
 
     /// <summary>
     /// Points playlist entries at the new ids of moved tracks (a track's id is derived
     /// from its path, so Organize Files changes it). Rewrites the live playlists in place
     /// and persists them: remapping a separate copy of playlists.json left these stale,
-    /// and the next playlist save wrote the old ids back over the remap.
+    /// and the next playlist save wrote the old ids back over the remap. An entry whose new
+    /// id the playlist already listed is dropped instead (a deleted duplicate whose kept copy
+    /// is in the same playlist): rewritten, the song showed twice; left, a dead id stayed.
+    /// Two removed copies of one song (Link &amp; Save Space: a song on three releases) both
+    /// listed become the kept copy once, at the first one's place; an id listed twice on purpose
+    /// stays twice. Each entry's "date added" follows it (the earliest when two meet; the kept
+    /// copy's own when the playlist listed it already).
     /// </summary>
     public async Task ApplyTrackIdRemapAsync(IReadOnlyDictionary<Guid, Guid> remap)
     {
@@ -1018,13 +1367,32 @@ public partial class SidebarViewModel : ViewModelBase
         foreach (var pl in Playlists)
         {
             var changed = false;
-            for (var i = 0; i < pl.TrackIds.Count; i++)
+            var held = new HashSet<Guid>(pl.TrackIds.Where(id => !remap.ContainsKey(id)));
+            var takenBy = new Dictionary<Guid, Guid>();
+            var next = new List<Guid>(pl.TrackIds.Count);
+            foreach (var id in pl.TrackIds)
             {
-                if (remap.TryGetValue(pl.TrackIds[i], out var newId))
-                {
-                    pl.TrackIds[i] = newId;
-                    changed = true;
-                }
+                if (!remap.TryGetValue(id, out var newId)) { next.Add(id); continue; }
+                changed = true;
+                if (held.Contains(newId)) continue;
+                if (takenBy.TryGetValue(newId, out var first) && first != id) continue;
+                takenBy[newId] = id;
+                next.Add(newId);
+            }
+            if (changed)
+            {
+                pl.TrackIds.Clear();
+                pl.TrackIds.AddRange(next);
+            }
+            foreach (var old in pl.TrackAddedAt.Keys.Where(remap.ContainsKey).ToList())
+            {
+                var at = pl.TrackAddedAt[old];
+                pl.TrackAddedAt.Remove(old);
+                changed = true;
+                var newId = remap[old];
+                if (held.Contains(newId) || !takenBy.ContainsKey(newId)) continue;
+                if (pl.TrackAddedAt.TryGetValue(newId, out var had) && had <= at) continue;
+                pl.TrackAddedAt[newId] = at;
             }
             if (changed) { pl.ModifiedAt = DateTime.UtcNow; changedIds.Add(pl.Id); }
         }
@@ -1079,11 +1447,9 @@ public partial class SidebarViewModel : ViewModelBase
         foreach (var t in tracks)
             playlist.TrackIds.Add(t.Id);
 
-        Playlists.Add(playlist);
-        PlaylistItems.Add(BuildPlaylistNavItem(playlist));
-        RebuildSidebarRows();
+        AddNewPlaylist(playlist);
 
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
         return playlist;
     }
 
@@ -1107,8 +1473,12 @@ public partial class SidebarViewModel : ViewModelBase
     {
         var trackIdsOf = new Dictionary<Guid, List<Guid>>();
         foreach (var p in Playlists) trackIdsOf.TryAdd(p.Id, p.TrackIds);
-        return new AddToPlaylistDialogViewModel(PlaylistItems, tracks.Count,
-            tracks.Select(t => t.Id), id => trackIdsOf.GetValueOrDefault(id));
+        // GitHub #285: in the playlists' order, and its Sort menu sets that order everywhere.
+        var vm = new AddToPlaylistDialogViewModel(PlaylistItems, tracks.Count,
+            tracks.Select(t => t.Id), id => trackIdsOf.GetValueOrDefault(id),
+            PlaylistsSortMode, PlaylistOrder.Lookup(Playlists));
+        vm.SortModeChanged += (_, mode) => PlaylistsSortMode = mode;
+        return vm;
     }
 
     /// <summary>
@@ -1123,12 +1493,13 @@ public partial class SidebarViewModel : ViewModelBase
         var dialogVm = CreateAddToPlaylistViewModel(tracks);
         var dialog = new AddToPlaylistDialog { DataContext = dialogVm };
 
-        Guid? selectedExistingId = null;
+        IReadOnlyList<Guid> selectedIds = Array.Empty<Guid>();
         bool createRequested = false;
         string newName = string.Empty;
         string newDescription = string.Empty;
 
-        dialogVm.PlaylistSelected += (_, navItem) => selectedExistingId = navItem.PlaylistId;
+        dialogVm.PlaylistsSelected += (_, picked) =>
+            selectedIds = picked.Select(p => p.PlaylistId).OfType<Guid>().ToList();
         dialogVm.NewPlaylistRequested += (_, args) =>
         {
             createRequested = true;
@@ -1149,9 +1520,9 @@ public partial class SidebarViewModel : ViewModelBase
             return;
         }
 
-        if (selectedExistingId is Guid id)
+        if (selectedIds.Count > 0)
         {
-            await AddTracksToPlaylist(id, tracks);
+            await AddPickedPlaylistsAsync(selectedIds, tracks);
             return;
         }
 
@@ -1166,12 +1537,28 @@ public partial class SidebarViewModel : ViewModelBase
         foreach (var t in tracks)
             playlist.TrackIds.Add(t.Id);
 
-        Playlists.Add(playlist);
-        PlaylistItems.Add(BuildPlaylistNavItem(playlist));
-        RebuildSidebarRows();
+        AddNewPlaylist(playlist);
 
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
+
+    /// <summary>The Add to Playlist dialog's picks: the songs go in each playlist, then the pill
+    /// above the island says where ("Added to Gym" / "Added to 3 playlists"). Internal for tests.</summary>
+    internal async Task AddPickedPlaylistsAsync(IReadOnlyList<Guid> playlistIds, IList<Track> tracks)
+    {
+        var added = await AddTracksToPlaylistsAsync(playlistIds, tracks);
+        if (added.Count == 0) return;
+        var headline = added.Count == 1
+            ? Loc.T("PlaybackBar.AddedToPlaylist", added[0].Name)
+            : Loc.T("AddToPlaylist.AddedToPlaylists", added.Count);
+        var detail = tracks.Count == 1
+            ? (string.IsNullOrWhiteSpace(tracks[0].Title) ? Loc.T("QueueToast.OneSong") : tracks[0].Title)
+            : Loc.T("QueueToast.SongCount", tracks.Count);
+        ToastRequested?.Invoke(this, (headline, detail));
+    }
+
+    /// <summary>A one-line confirmation for the pill above the playback island (headline, detail).</summary>
+    public event EventHandler<(string Headline, string Detail)>? ToastRequested;
 
     /// <summary>Opens the edit playlist dialog pre-filled with existing data and saves changes.</summary>
     public async Task EditPlaylistAsync(Playlist playlist)
@@ -1231,38 +1618,67 @@ public partial class SidebarViewModel : ViewModelBase
         }
         else if (!string.IsNullOrEmpty(dialogVm.PendingCoverArtFile))
         {
-            var coversDir = Path.Combine(Helpers.AppPaths.DataRoot, "playlist_covers");
-            Directory.CreateDirectory(coversDir);
-
-            var ext = Path.GetExtension(dialogVm.PendingCoverArtFile);
-            var destPath = Path.Combine(coversDir, $"{playlist.Id}{ext}");
-
-            // Drop a previous cover with a different extension: replacing a .png with a
-            // .jpg left the .png behind forever, since RemoveCoverArt only deletes the
-            // path currently recorded.
-            foreach (var stale in Directory.EnumerateFiles(coversDir, $"{playlist.Id}.*"))
-            {
-                if (!string.Equals(stale, destPath, StringComparison.OrdinalIgnoreCase))
-                    try { File.Delete(stale); } catch { }
-            }
-
-            // The picked file can be the cover already in place (the picker opened in
-            // playlist_covers): copying a file onto itself threw, and the rest of the edit
-            // (name, star, folder) was never saved.
-            if (!string.Equals(Path.GetFullPath(dialogVm.PendingCoverArtFile), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
-                File.Copy(dialogVm.PendingCoverArtFile, destPath, overwrite: true);
-            playlist.CoverArtPath = destPath;
-            // A new picture of the same type lands on the same path (<id>.jpg): drop the
-            // decode of the old one, or every CachedImage on that path keeps drawing it.
-            ArtworkCache.Invalidate(destPath);
+            CopyCoverIn(playlist, dialogVm.PendingCoverArtFile);
         }
 
-        // Rebuild the sidebar nav item with updated info
+        RefreshNavItem(playlist);
+        RebuildSidebarRows();
+        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        PlaylistEdited?.Invoke(this, playlist.Id);
+    }
+
+    /// <summary>
+    /// The playlist page's Change Cover…: <paramref name="file"/> becomes the playlist's custom
+    /// cover (copied into playlist_covers as the Edit Playlist dialog's Save does), and the
+    /// sidebar row, the page and disk follow.
+    /// </summary>
+    public async Task SetPlaylistCoverAsync(Playlist playlist, string file)
+    {
+        CopyCoverIn(playlist, file);
+        playlist.ModifiedAt = DateTime.UtcNow;
+        RefreshNavItem(playlist);
+        ResortIfSorted();
+        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        PlaylistEdited?.Invoke(this, playlist.Id);
+    }
+
+    /// <summary>Copies <paramref name="file"/> in as the playlist's cover (playlist_covers/&lt;id&gt;.ext).</summary>
+    private static void CopyCoverIn(Playlist playlist, string file)
+    {
+        var coversDir = Path.Combine(Helpers.AppPaths.DataRoot, "playlist_covers");
+        Directory.CreateDirectory(coversDir);
+
+        var ext = Path.GetExtension(file);
+        var destPath = Path.Combine(coversDir, $"{playlist.Id}{ext}");
+
+        // Drop a previous cover with a different extension: replacing a .png with a
+        // .jpg left the .png behind forever, since RemoveCoverArt only deletes the
+        // path currently recorded.
+        foreach (var stale in Directory.EnumerateFiles(coversDir, $"{playlist.Id}*"))
+        {
+            if (!string.Equals(stale, destPath, StringComparison.OrdinalIgnoreCase))
+                try { File.Delete(stale); } catch { }
+        }
+
+        // The picked file can be the cover already in place (the picker opened in
+        // playlist_covers): copying a file onto itself threw, and the rest of the edit
+        // (name, star, folder) was never saved.
+        if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+            File.Copy(file, destPath, overwrite: true);
+        playlist.CoverArtPath = destPath;
+        // A new picture of the same type lands on the same path (<id>.jpg): drop the
+        // decode of the old one, or every CachedImage on that path keeps drawing it.
+        ArtworkCache.Invalidate(destPath);
+    }
+
+    /// <summary>Rebuilds the playlist's sidebar row from the playlist (name, size, art, star, folder).</summary>
+    private void RefreshNavItem(Playlist playlist)
+    {
         var navItem = PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlist.Id);
         if (navItem != null)
         {
             var rebuilt = BuildPlaylistNavItem(playlist);
-            navItem.Label = newName;
+            navItem.Label = playlist.Name;
             navItem.TrackCount = rebuilt.TrackCount;
             navItem.MetaText = rebuilt.MetaText;
             navItem.CoverArtPath = rebuilt.CoverArtPath;
@@ -1273,10 +1689,6 @@ public partial class SidebarViewModel : ViewModelBase
             navItem.IsPinned = rebuilt.IsPinned;
             navItem.Folder = rebuilt.Folder;
         }
-
-        RebuildSidebarRows();
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
-        PlaylistEdited?.Invoke(this, playlist.Id);
     }
 
     /// <summary>Gets a playlist by its ID.</summary>
@@ -1311,10 +1723,12 @@ public partial class SidebarViewModel : ViewModelBase
 
         if (createdPlaylist == null) return;
 
-        Playlists.Add(createdPlaylist);
-        PlaylistItems.Add(BuildPlaylistNavItem(createdPlaylist));
-        RebuildSidebarRows();
+        AddNewPlaylist(createdPlaylist);
 
-        await _persistence.SavePlaylistsAsync(Playlists.ToList());
+        await SavePlaylistsAndFoldersAsync();
     }
 }
+
+/// <summary>One entry of a playlist row's "Move to Folder" submenu: a folder (<see cref="Folder"/>),
+/// No Folder (null), or New Folder… (<see cref="IsNew"/>).</summary>
+public sealed record FolderMenuChoice(PlaylistNavItem Item, string? Folder, string Label, bool IsNew, bool IsCurrent);

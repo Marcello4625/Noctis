@@ -50,7 +50,9 @@ public sealed class SimilarArtistsService
         var path = Path.Combine(_cacheDir, $"{artistId}.similar.json");
         var cached = ReadCache(path);
         var sameAccount = cached != null && cached.PinnedDeezerId == pinnedDeezerId;
-        if (cached != null && sameAccount && !IsStale(cached))
+        // A portrait downloaded before and gone now (Settings › Clear Artwork Cache empties
+        // artwork/similar) is fetched again, instead of a month of empty circles.
+        if (cached != null && sameAccount && !IsStale(cached) && !LostAPortrait(cached))
             return cached.Artists;
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
@@ -78,11 +80,53 @@ public sealed class SimilarArtistsService
 
     /// <summary>Bumped when the way the Deezer account is picked changes, so lists built
     /// for the wrong same-name account are re-fetched. 1: names folded without diacritics.</summary>
+    // ── Hidden for one artist (12-13) ──
+    // Deezer can merge two bands of one name into one account ("Amen Corner": the 60s band and a
+    // metal band share artist 93246, and its related list is the 60s band's). Nothing in the data
+    // tells the two apart, so the user turns the wrong list off for that artist from the artist
+    // page's menu. A marker beside the cached list: Reset Everything clears artist_info/ (and
+    // with it the choice); Clear Artwork Cache does not.
+
+    private string HiddenMarkerPath(Guid artistId) => Path.Combine(_cacheDir, $"{artistId}.similar-hidden");
+
+    /// <summary>Whether the user hid the similar artists of this artist.</summary>
+    public bool IsHidden(Guid artistId)
+    {
+        try { return File.Exists(HiddenMarkerPath(artistId)); }
+        catch { return false; }
+    }
+
+    /// <summary>Hides (or shows again) the similar artists of this artist; kept until undone or
+    /// Reset Everything. Never throws.</summary>
+    public void SetHidden(Guid artistId, bool hidden)
+    {
+        try
+        {
+            var path = HiddenMarkerPath(artistId);
+            if (hidden)
+            {
+                Directory.CreateDirectory(_cacheDir);
+                File.WriteAllText(path, string.Empty);
+            }
+            else if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLogger.Warn(DebugLogger.Category.UI, "Artist.SimilarHidden", ex.Message);
+        }
+    }
+
     internal const int PickerVersion = 1;
 
     private static bool IsStale(SimilarArtistsCache c)
         => c.Picker != PickerVersion
            || DateTime.UtcNow - c.FetchedAtUtc > (c.Artists.Count > 0 ? HitTtl : MissTtl);
+
+    private static bool LostAPortrait(SimilarArtistsCache c)
+        => c.Artists.Any(a => !string.IsNullOrEmpty(a.ImagePath) &&!File.Exists(a.ImagePath));
 
     private static SimilarArtistsCache? ReadCache(string path)
     {

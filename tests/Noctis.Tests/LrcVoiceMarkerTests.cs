@@ -99,9 +99,9 @@ public class LrcVoiceMarkerTests
         Assert.Equal(LyricVoice.Voice2, main.Voice);
         Assert.True(main.HasBackgroundWords);
         var bg = main.BackgroundWords!;
-        Assert.Equal("(Ah, ", bg[0].Text);
+        Assert.Equal("Ah, ", bg[0].Text); // shown without brackets (12-10)
         Assert.Equal(TimeSpan.FromMilliseconds(36_938), bg[0].Start);
-        Assert.Equal("yeah)", bg[^1].Text);
+        Assert.Equal("yeah", bg[^1].Text);
         Assert.Equal(TimeSpan.FromMilliseconds(38_783), bg[^1].End);
         Assert.Equal(TimeSpan.FromMilliseconds(38_783), main.BackgroundEndTimestamp);
         Assert.DoesNotContain(lines, l => l.Text.Contains("bg:"));
@@ -114,7 +114,7 @@ public class LrcVoiceMarkerTests
         // Thousands of "[bg: …]" lines never became LyricLines, so they slipped past the
         // line cap and all piled onto one main line's background row.
         var lrc = new List<string> { "[00:01.00]<00:01.00>Hey<00:01.50>" };
-        lrc.AddRange(Enumerable.Repeat("[bg: <00:01.00>(ooh)<00:01.50>]", 5000));
+        lrc.AddRange(Enumerable.Repeat("[bg: <00:01.00>(ooh)<00:01.50>]", Noctis.Services.LrcParser.MaxLines));
         lrc.Add("[00:09.00]Past the cap");
 
         var lines = LyricsViewModel.ParseLrcContent(string.Join("\n", lrc));
@@ -144,7 +144,7 @@ public class LrcVoiceMarkerTests
 
         var line = Assert.Single(lines);
         var bg = Assert.Single(line.BackgroundWords!);
-        Assert.Equal("(Ooh)", bg.Text);
+        Assert.Equal("Ooh", bg.Text); // shown without brackets (12-10)
         Assert.Equal(TimeSpan.FromSeconds(3), bg.Start);
     }
 

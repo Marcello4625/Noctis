@@ -18,6 +18,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 {
 
     private TaskbarIntegrationService? _taskbar;
+    private Helpers.VolumeChangeHook? _volumeHook;
     private SmtcService? _smtc;
     private MprisService? _mpris;
     private LinuxResumeWatcher? _resumeWatcher;
@@ -124,6 +125,54 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// the accent-link names in song lists (Styles.axaml) to the plain text colour.</summary>
     private void ApplyTrackLinkAccent(bool accent) => Classes.Set("plain-track-links", !accent);
 
+    /// <summary>Discord 12-19: Settings › Highlight Clicked Song off (quiet-click-select: a row picked
+    /// by a plain click shows no mark) and Playing Song Highlight "Title Only" (playing-title-only:
+    /// no fill on the playing row, its title in the accent). Styles.axaml and each list's styles.</summary>
+    internal static void ApplySongRowMarks(StyledElement window, SettingsViewModel settings)
+    {
+        window.Classes.Set("quiet-click-select", !settings.HighlightClickedSong);
+        window.Classes.Set("playing-title-only", settings.PlayingSongHighlight == SettingsViewModel.PlayingHighlightTitleOnly);
+    }
+
+    private EventHandler? _accentWindowTintGlassHandler;
+    private EventHandler? _themeResourcesApplyingHandler;
+
+    /// <summary>A theme switch has its new surfaces in place but has not told the tree yet: the
+    /// glass overlay follows them inside that one notification (the switch's own refresh after it
+    /// then finds nothing to do), instead of a second walk of the whole window.</summary>
+    private void FollowThemeWithLiquidGlass()
+    {
+        if (!_liquidGlassActive || _liquidGlassLayer == null) return;
+        _liquidGlassLayer.BeginUpdate();
+        try
+        {
+            ApplyLiquidGlass(true);
+        }
+        finally
+        {
+            _liquidGlassLayer.EndUpdateCovered();
+        }
+    }
+
+    /// <summary>GitHub #240: "Tint window with accent colour" on or off. App re-applies the
+    /// accent with (or without) the shaded backgrounds; Liquid Glass then re-reads them.</summary>
+    private void ApplyAccentWindowTint(bool on)
+    {
+        if (Avalonia.Application.Current is not App app || app.TintWindowWithAccent == on) return;
+        app.SetTintWindowWithAccent(on);
+        // On: the accent re-apply already refreshed the glass (RefreshLiquidGlassForAccentTint).
+        if (!on && _liquidGlassActive) ApplyLiquidGlass(true);
+    }
+
+    /// <summary>With the accent window tint on, every accent change (picker, "Accent follows
+    /// album art", a theme switch) reshades the backgrounds; Liquid Glass tints its backdrop and
+    /// translucent surfaces from them, so it re-reads them. Nothing to do with the tint off.</summary>
+    private void RefreshLiquidGlassForAccentTint()
+    {
+        if (_liquidGlassActive && Avalonia.Application.Current is App { TintWindowWithAccent: true })
+            ApplyLiquidGlass(true);
+    }
+
     /// <summary>
     /// "Accent follows album art": recolours the accent from the playing cover's vibrant
     /// colour (path-cached; first decode runs off the UI thread), and restores the user's
@@ -139,14 +188,20 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             app.SetAccent(vm.Settings.ActiveAccentHex);
             return;
         }
-        Task.Run(() => ShareCardRenderer.GetVibrantColorHex(path)).ContinueWith(t =>
+        // The cover's colour (ArtworkVibrantColor, shared with the phone): null for an
+        // unreadable cover, which keeps the user's own accent. A black-and-white cover gives
+        // the neutral accent (GitHub #255); it used to fall back to the user's accent too.
+        Task.Run(() => ArtworkVibrantColor.GetAccentSourceHex(path)).ContinueWith(t =>
         {
             if (!t.IsCompletedSuccessfully) return;
-            var hex = Noctis.Helpers.ArtworkAccent.TameForAccent(t.Result);
+            var source = t.Result;
             Dispatcher.UIThread.Post(() =>
             {
                 // A later track may have won the race; only the newest path paints.
                 if (!ReferenceEquals(_artworkAccentPath, path) || !vm.Settings.AccentFollowsArtwork) return;
+                // Read here, on the UI thread: a grey cover's accent depends on the theme.
+                var lightTheme = app.RequestedThemeVariant == Avalonia.Styling.ThemeVariant.Light;
+                var hex = ArtworkAccent.ForCover(source, lightTheme);
                 app.SetAccent(hex ?? vm.Settings.ActiveAccentHex);
             });
         });
@@ -156,8 +211,10 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private EventHandler<bool>? _liquidGlassChangedHandler;
     private System.ComponentModel.PropertyChangedEventHandler? _settingsBackdropRefreshHandler;
     private EventHandler<bool>? _sidebarAlwaysExpandedHandler;
-    private EventHandler<Avalonia.Platform.PlatformColorValues>? _platformColorsChangedHandler;
+    private System.ComponentModel.PropertyChangedEventHandler? _sidebarAutoHideHandler;
     private ResourceDictionary? _liquidGlassOverlay;
+    private ResourceLayer? _liquidGlassLayer;
+    private (Color Main, Color Sidebar)? _liquidGlassTints;
     private bool _liquidGlassActive;
     private System.ComponentModel.PropertyChangedEventHandler? _playerPropertyChangedHandler;
     private System.ComponentModel.PropertyChangedEventHandler? _queuePopupStateHandler;
@@ -166,6 +223,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private Track? _trackedFavoriteTrack;
     private Border? _sidebarWrapper;
     private SidebarEdgePeek? _sidebarPeek;
+    private SidebarResizeGrip? _sidebarGrip;
+    private SidebarMotion? _sidebarMotion;
+    private int _sidebarHoverEpoch;
+    /// <summary>Set while the saved sidebar state is applied at start-up: it lands at once.</summary>
+    private bool _sidebarRestoring;
     private Border? _lyricsPanelWrapper;
     private DockPanel? _contentDockPanel;
     private DockPanel? _rootPanel;
@@ -187,17 +249,79 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private int _settingsSheetEpoch;
     private Controls.GlassPanel? _settingsGlass;
     private Border? _settingsCard;
+    // Artist About pop-up (owner 11-30): a second sheet on the Settings scrim.
+    private Border? _aboutOverlay;
+    private Panel? _aboutSheet;
+    private Border? _aboutCard;
+    private Controls.GlassPanel? _aboutGlass;
+    private ArtistAboutSheetView? _aboutView;
+    private int _aboutSheetEpoch;
+    /// <summary>What had the keyboard before the About pop-up opened; it gets it back on close.</summary>
+    private IInputElement? _aboutFocusReturn;
     private Border? _queuePopupPanel;
     private Controls.GlassPanel? _queueGlass;
     private MiniPlayerWindow? _miniPlayer;
+
+    /// <summary>How long the window stays minimized or hidden before the trim runs. Internal for tests.</summary>
+    internal static TimeSpan BackgroundTrimDelay { get; set; } = TimeSpan.FromSeconds(60);
+    private int _backgroundTrimGeneration;
+    private bool IsInBackground => !IsVisible || WindowState == WindowState.Minimized;
+
+    /// <summary>
+    /// A music player spends hours minimized or in the tray. Meanwhile the artwork cache stays at
+    /// its byte budget (128 MB of decoded covers, native memory) with covers of pages that are not
+    /// even shown. Once the window has been in the background for <see cref="BackgroundTrimDelay"/>,
+    /// the covers no control holds are dropped (<see cref="ArtworkCache.TrimUnheld"/>; what is on
+    /// screen stays) and the managed heap is trimmed after it (<see cref="MemoryTrim"/>: a
+    /// background collection, then the working set once playback has been idle a while, #139).
+    /// Coming back and quick minimize/restore cycles cancel it.
+    /// </summary>
+    private void ScheduleBackgroundTrim()
+    {
+        // Behind the mini player the app is still in use (its play button is right there),
+        // so only a hidden or minimized window with no mini player lets the working set go.
+        MemoryTrim.SetAppInBackground(IsInBackground && _miniPlayer == null);
+        var generation = ++_backgroundTrimGeneration;
+        if (!IsInBackground) return;
+        DispatcherTimer.RunOnce(() =>
+        {
+            if (generation != _backgroundTrimGeneration || !IsInBackground) return;
+            var (count, bytes) = ArtworkCache.TrimUnheld();
+            DebugLog.Write("Memory", $"window in the background: dropped {count} covers not on screen ({bytes / 1048576} MB)");
+            MemoryTrim.RequestAfterIdle("window in the background");
+        }, BackgroundTrimDelay);
+    }
+
     private Action<IReadOnlyList<string>>? _singleInstanceActivationHandler;
     private Action? _detachFileActivation;
     private Action? _detachReopenActivation;
 
     /// <summary>
+    /// A click on the player island's artwork (GitHub #183): the mini player (default, the
+    /// behaviour before), the lyrics page (the lyrics button's command) or the lyrics page in
+    /// full screen, as Settings → Player → Clicking the artwork picked.
+    /// </summary>
+    public void HandleIslandArtworkClick(IslandArtworkClick action)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+        IslandArtworkClickRouter.Route(action,
+            ToggleMiniPlayer,
+            () => vm.ToggleLyricsCommand.Execute(null),
+            () =>
+            {
+                // The F11 full screen with the lyrics page up is the immersive lyrics view
+                // (UpdateImmersiveLyricsState hides the sidebar); Esc / F11 leaves it.
+                vm.ShowLyricsPage();
+                if (WindowState != WindowState.FullScreen)
+                    ToggleFullScreen();
+            });
+    }
+
+    /// <summary>
     /// Opens the compact always-on-top mini player (hiding the main window), or closes
     /// it if it's already open. Closing the mini player restores the main window.
-    /// Triggered by clicking the album art in the bottom player bar.
+    /// Triggered by clicking the album art in the bottom player bar (the default of
+    /// Settings → Player → Clicking the artwork) or the island's mini player button.
     /// </summary>
     public void ToggleMiniPlayer()
     {
@@ -270,18 +394,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
         var scale = screen?.Scaling ?? 1.0;
 
+        // Placement is judged at the size the window will actually show at: a fixed design
+        // swaps to its own size on Opened (GitHub #251, see OpeningSize).
+        var (openW, openH) = MiniPlayerPlacement.OpeningSize(
+            miniVm.IsStyleLocked ? miniVm.Form : null, width, height);
+
         if (settings.MiniPlayerX is { } savedX && settings.MiniPlayerY is { } savedY
             && double.IsFinite(savedX) && double.IsFinite(savedY))
         {
             var restored = new PixelPoint((int)Math.Round(savedX), (int)Math.Round(savedY));
-            if (IsPositionOnAScreen(restored, width * scale, height * scale))
+            if (IsPositionOnAScreen(restored, openW * scale, openH * scale))
             {
                 // Pull it fully inside the work area of the screen it lands on (#75): a
                 // placement saved half off an edge (or under a taskbar) opens whole.
-                var size = MiniPlayerPlacement.ToPixels(width, height, scale);
+                var size = MiniPlayerPlacement.ToPixels(openW, openH, scale);
                 if (Screens.ScreenFromBounds(new PixelRect(restored, size)) is { } landed)
                     restored = MiniPlayerPlacement.Clamp(restored,
-                        MiniPlayerPlacement.ToPixels(width, height, landed.Scaling), landed.WorkingArea);
+                        MiniPlayerPlacement.ToPixels(openW, openH, landed.Scaling), landed.WorkingArea);
                 mini.Position = restored;
                 return;
             }
@@ -291,19 +420,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
         var area = screen.WorkingArea;
         mini.Position = new PixelPoint(
-            area.X + area.Width - (int)(width * scale) - (int)(24 * scale),
+            area.X + area.Width - (int)(openW * scale) - (int)(24 * scale),
             area.Y + (int)(24 * scale));
     }
 
     private void OnMiniPlayerClosed(object? sender, System.EventArgs e)
     {
         if (sender is MiniPlayerWindow mini)
+        {
             mini.Closed -= OnMiniPlayerClosed;
+            // One VM per open: release its handlers on the shared player/settings/lyrics.
+            (mini.DataContext as MiniPlayerViewModel)?.Dispose();
+        }
         _miniPlayer = null;
 
         Show();
         if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
+            WindowState = _stateBeforeMinimized;
         Activate();
 
         // Opened from fullscreen on macOS (see ToggleMiniPlayer): go back to it, as the
@@ -353,6 +486,32 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         }, TimeSpan.FromMilliseconds(MacFullScreenExitMs));
     }
 
+    /// <summary>
+    /// macOS only: leaving native fullscreen sometimes leaves the window's render surface at
+    /// the fullscreen size. Avalonia lays the page out at the new window size, but the frame
+    /// is drawn into the old, larger surface and AppKit scales that down into the window, so
+    /// the whole UI sits shrunk (to about 78% on a 1100-wide window) in the top-left corner,
+    /// the rest of the window empty, and clicks land on whatever is under the full-size
+    /// layout instead of what the user sees (GitHub #248 on Linux reads the same: nothing
+    /// responds after F11). It stays that way until the window is resized, so once the exit
+    /// transition is over, resize it by one DIP and back: the native resize brings the surface
+    /// to the window's size. Seen in about one exit in four from ⌃⌘F on an M-series MacBook.
+    /// </summary>
+    private void ResyncMacSurfaceAfterFullScreen()
+    {
+        DispatcherTimer.RunOnce(() =>
+        {
+            // Only a plain window: a zoomed (Maximized) frame would come out of zoom.
+            if (WindowState != WindowState.Normal || !IsVisible) return;
+            var width = double.IsFinite(Width) ? Width : ClientSize.Width;
+            Width = width + 1;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (WindowState == WindowState.Normal) Width = width;
+            }, DispatcherPriority.Background);
+        }, TimeSpan.FromMilliseconds(MacFullScreenExitMs));
+    }
+
     // Parameterless overload kept for the XAML previewer/designer; the app always
     // passes the view model.
     public MainWindow() : this(null) { }
@@ -368,6 +527,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
         InitializeComponent();
         Services.StartupTrace.Mark("mainwindow-xaml-initialized");
+        WireTopBarTitleInset();
         // Menus, submenus and tooltips frost in this window's overlay layer while Liquid Glass
         // is on (GitHub #169); other windows' frost in their own popups.
         GlassMenus.SetHost(this, true);
@@ -402,6 +562,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         };
 
         WireWindowLevelHandlers();
+        // Settings › Appearance › Title Bar: the system bar or the page up to the top edge.
+        InitializeTitleBar();
     }
 
     /// <summary>Shows a non-fatal "couldn't finish starting" notice. Never throws.</summary>
@@ -445,18 +607,37 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // (IsLiquidGlassSupported); this gate also covers a settings file that
         // already carries LiquidGlassEnabled=true.
         if (OperatingSystem.IsLinux()) on = false;
-        _liquidGlassActive = on;
 
-        if (_liquidGlassOverlay != null)
+        // Resolve the active theme's surface colors from Application-level resources
+        // (the window-scoped glass overlay never shadows those), so every theme —
+        // built-in or custom — keeps its own tint behind the glass.
+        var main = on ? ResolveThemeColor("AppMainBackground", Color.Parse("#252525")) : default;
+        var sidebar = on ? ResolveThemeColor("AppSidebarBackground", Color.Parse("#141414")) : default;
+
+        // Already on with these colours: a theme switch that kept them, or the switch's own
+        // refresh after the accent tint's (11-27: each one swapped the window's overlay out and
+        // in, two walks of the whole window, and re-tinted every glass surface for nothing).
+        if (on && _liquidGlassActive && _liquidGlassOverlay != null && _liquidGlassTints == (main, sidebar))
         {
-            Resources.MergedDictionaries.Remove(_liquidGlassOverlay);
-            _liquidGlassOverlay = null;
+            QueueDrawerGlass.Apply(_queuePopupPanel, _queueGlass, glassActive: true);
+            return;
+        }
+
+        _liquidGlassActive = on;
+        _liquidGlassOverlay = null;
+        _liquidGlassTints = null;
+        // One merged entry of this window's resources; swapping its part is one notification.
+        if (_liquidGlassLayer == null)
+        {
+            _liquidGlassLayer = new ResourceLayer(1);
+            Resources.MergedDictionaries.Add(_liquidGlassLayer);
         }
 
         var acrylic = this.FindControl<ExperimentalAcrylicBorder>("LiquidGlassAcrylic");
 
         if (!on)
         {
+            _liquidGlassLayer[0] = null;
             ClearValue(TransparencyLevelHintProperty);
             if (acrylic != null) acrylic.IsVisible = false;
             // Every GlassPanel (sidebar, Settings sheet, island) drops back to its plain fill.
@@ -464,12 +645,6 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             QueueDrawerGlass.Apply(_queuePopupPanel, _queueGlass, glassActive: false);
             return;
         }
-
-        // Resolve the active theme's surface colors from Application-level resources
-        // (the window-scoped glass overlay never shadows those), so every theme —
-        // built-in or custom — keeps its own tint behind the glass.
-        var main = ResolveThemeColor("AppMainBackground", Color.Parse("#252525"));
-        var sidebar = ResolveThemeColor("AppSidebarBackground", Color.Parse("#141414"));
 
         // One shared array: a new, equal array on every glass refresh is re-applied by
         // Avalonia, and macOS drops a repeated level to Opaque (see MiniPlayerWindow).
@@ -505,7 +680,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             // Accent action buttons deliberately keep their solid accent fill: frosting
             // them (2026-08-06) read as washed-out, muddy buttons and was reverted 09-07.
         };
-        Resources.MergedDictionaries.Add(_liquidGlassOverlay);
+        _liquidGlassLayer[0] = _liquidGlassOverlay;
+        _liquidGlassTints = (main, sidebar);
 
         // In-app frost: GlassPanel hosts (sidebar, Settings sheet, playback island) blur the
         // app content beneath them. Dialog windows are left alone: an AcrylicBlur hint on a
@@ -588,8 +764,18 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         && !name.EndsWith("StatusIsError", StringComparison.Ordinal)
         && !(name.StartsWith("Is", StringComparison.Ordinal)
              && (name.EndsWith("TabSelected", StringComparison.Ordinal) || name.EndsWith("TabVisible", StringComparison.Ordinal)))
+        // Disk Usage: its sizes and loading circles live on the sheet alone (12-16).
+        && !name.StartsWith("Storage", StringComparison.Ordinal) && !name.StartsWith("IsStorage", StringComparison.Ordinal)
+        // Statistics: its figures live on the sheet alone, and a play logged while the tab is
+        // shown refreshes them (owner 12-20).
+        && !name.StartsWith("Stats", StringComparison.Ordinal)
+        && name is not (nameof(SettingsViewModel.TotalPlays) or nameof(SettingsViewModel.TimeListened)
+            or nameof(SettingsViewModel.HasPlays) or nameof(SettingsViewModel.LibrarySummary)
+            or nameof(SettingsViewModel.AvgTrackLength))
         && name is not (nameof(SettingsViewModel.SelectedSettingsTab) or nameof(SettingsViewModel.SelectedTabTitle)
             or nameof(SettingsViewModel.SelectedTabDescription) or nameof(SettingsViewModel.SearchQuery)
+            or nameof(SettingsViewModel.SelectedTabSubTabs) or nameof(SettingsViewModel.SelectedSubTabKey)
+            or nameof(SettingsViewModel.IsSubTabStripVisible) or nameof(SettingsViewModel.IsSearchActive)
             or nameof(SettingsViewModel.DevLogText) or nameof(SettingsViewModel.DevLogsCopied));
 
     /// <summary>Reads a theme surface color from Application resources for the active
@@ -617,6 +803,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                     // so a theme switch while glass is on re-resolves them.
                     if (_liquidGlassActive)
                         ApplyLiquidGlass(true);
+                    // A black-and-white cover's accent is white on a dark theme, near black on a light one.
+                    if (vm.Settings.AccentFollowsArtwork)
+                        ApplyArtworkAccent();
                 };
                 vm.Settings.ThemeChanged += _themeChangedHandler;
 
@@ -646,9 +835,22 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                         ApplyArtworkAccent();
                     else if (e.PropertyName == nameof(SettingsViewModel.AccentTrackLinks))
                         ApplyTrackLinkAccent(vm.Settings.AccentTrackLinks);
+                    else if (e.PropertyName is nameof(SettingsViewModel.HighlightClickedSong) or nameof(SettingsViewModel.PlayingSongHighlight))
+                        ApplySongRowMarks(this, vm.Settings);
+                    else if (e.PropertyName == nameof(SettingsViewModel.TintWindowWithAccent))
+                        ApplyAccentWindowTint(vm.Settings.TintWindowWithAccent);
+                    else if (e.PropertyName == nameof(SettingsViewModel.Borders))
+                        (Avalonia.Application.Current as App)?.SetBorders(vm.Settings.Borders);
                 };
                 vm.Settings.PropertyChanged += _artworkAccentSettingsHandler;
                 ApplyTrackLinkAccent(vm.Settings.AccentTrackLinks);
+                ApplySongRowMarks(this, vm.Settings);
+                ApplyAccentWindowTint(vm.Settings.TintWindowWithAccent);
+                (Avalonia.Application.Current as App)?.SetBorders(vm.Settings.Borders);
+                _accentWindowTintGlassHandler = (_, _) => RefreshLiquidGlassForAccentTint();
+                App.AccentApplied += _accentWindowTintGlassHandler;
+                _themeResourcesApplyingHandler = (_, _) => FollowThemeWithLiquidGlass();
+                App.ThemeResourcesApplying += _themeResourcesApplyingHandler;
 
                 _liquidGlassChangedHandler = (_, on) => ApplyLiquidGlass(on);
                 vm.Settings.LiquidGlassChanged += _liquidGlassChangedHandler;
@@ -665,17 +867,6 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                         _settingsScrim?.RefreshSoon();
                 };
                 vm.Settings.PropertyChanged += _settingsBackdropRefreshHandler;
-
-                // The 'System' theme tile resolved the OS light/dark mode once and
-                // never tracked later switches. The VM no-ops unless System is the
-                // active theme; Post guards against a non-UI-thread raise (SetTheme
-                // touches Application.Resources, which is UI-thread-only).
-                if (this.GetPlatformSettings() is { } platformSettings)
-                {
-                    _platformColorsChangedHandler = (_, _) =>
-                        Dispatcher.UIThread.Post(() => vm.Settings.NotifySystemColorsChanged());
-                    platformSettings.ColorValuesChanged += _platformColorsChangedHandler;
-                }
 
                 // Load settings first so window placement is restored before the
                 // rest of init runs (avoids a visible resize jump on startup).
@@ -699,16 +890,30 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 _settingsOverlay = this.FindControl<Border>("SettingsOverlay");
                 _settingsScrim = this.FindControl<Controls.BlurredBackdrop>("SettingsScrim");
                 if (_settingsScrim != null)
+                {
                     _settingsScrim.Target = this.FindControl<Panel>("AppContentLayer");
+                    // Owner 11-14/15 (choppy Settings over the live blur): the scrim stands in for
+                    // the live blur once the sheet is up, drawn around the card only, and hides
+                    // the app under it; see BlurredBackdrop.TargetHost / Hole.
+                    _settingsScrim.TargetHost = this.FindControl<Panel>("AppContentHost");
+                    _settingsScrim.Hole = this.FindControl<Controls.GlassPanel>("SettingsGlass");
+                    // Owner 11-29: scrolling Settings with a song playing retook the blur ~21 times
+                    // a second, a missed frame each; retakes now wait for the scroll to settle.
+                    if (this.FindControl<Border>("SettingsCard") is { } card)
+                        _settingsScrim.HoldRetakesWhileScrolling(card);
+                }
                 _settingsGlass = this.FindControl<Controls.GlassPanel>("SettingsGlass");
                 _settingsCard = this.FindControl<Border>("SettingsCard");
+                InitializeArtistAboutSheet();
                 _queuePopupPanel = this.FindControl<Border>("QueuePopupPanel");
                 _queueGlass = this.FindControl<Controls.GlassPanel>("QueueGlass");
                 QueueDrawerGlass.Apply(_queuePopupPanel, _queueGlass, AppGlass.IsActive);
 
                 InitializeQueuePopupBinding(vm);
-                InitializeSearchCapsuleInset(vm);
                 InitializeTaskbarButtons(vm);
+                // Discord (jfoifs): a card or drive arriving / leaving, for the drive check.
+                if (Helpers.PlatformHelper.IsWindows)
+                    _volumeHook = new Helpers.VolumeChangeHook(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, vm.NotifyVolumesChanged);
                 InitializeTrayIcon(vm);
                 _trayHost = LinuxTrayHost.TryStart();
                 _smtc = new SmtcService(vm.Player, TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
@@ -725,6 +930,13 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 // is no tray to get it back from.
                 if (App.StartMinimizedAtLogin)
                     _ = SettleStartMinimizedAsync();
+
+                // Owner 12-08: the rail in the player bar's colours, on every theme; the idle
+                // "Nothing playing" pill in readable colours too. Before the library load, not
+                // after it: both show from the first frame, and the pill (its setting loads first
+                // thing in InitializeAsync) read in the theme's uncorrected colours until the
+                // load finished (12-13, a test that read its surface early found none).
+                InitializeSidebarSurface(vm);
 
                 await vm.InitializeAsync();
                 Services.StartupTrace.Mark("initialize-async-done");
@@ -766,38 +978,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 _mainVmPropertyChangedHandler = (s, e) =>
                 {
                     var mainVm2 = (MainWindowViewModel)s!;
-                    if (e.PropertyName == nameof(MainWindowViewModel.IsLyricsPanelOpen))
-                    {
-                        if (_lyricsPanelWrapper != null)
-                        {
-                            if (mainVm2.IsLyricsPanelOpen)
-                            {
-                                EnsureLyricsPanelLoaded(mainVm2);
-                                _lyricsPanelWrapper.IsVisible = true;
-                                _lyricsPanelWrapper.Width = 356;
-                                GetLyricsPanelView()?.SetShown(true);
-                            }
-                            else
-                            {
-                                // Slide shut, then drop the subtree out of layout/render —
-                                // a hidden-but-visible panel re-laid-out its word cells on
-                                // every lyrics load (the track-start UI stall).
-                                _lyricsPanelWrapper.Width = 0;
-                                Avalonia.Threading.DispatcherTimer.RunOnce(() =>
-                                {
-                                    if (_lyricsPanelWrapper != null &&
-                                        DataContext is MainWindowViewModel m && !m.IsLyricsPanelOpen)
-                                    {
-                                        _lyricsPanelWrapper.IsVisible = false;
-                                        // Hiding does not detach the view, so un-register it
-                                        // as a lyrics surface explicitly (parks the sync
-                                        // timer, word clock and flowing backdrop).
-                                        GetLyricsPanelView()?.SetShown(false);
-                                    }
-                                }, TimeSpan.FromMilliseconds(240));
-                            }
-                        }
-                    }
+                    // The lyrics side panel: shown / hidden, width, the page's room (MainWindow.LyricsPanel.cs).
+                    OnLyricsPanelPropertyChanged(mainVm2, e);
                     if (e.PropertyName == nameof(MainWindowViewModel.IsLyricsViewActive))
                     {
                         if (_contentDockPanel != null)
@@ -813,12 +995,24 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                     if (e.PropertyName == nameof(MainWindowViewModel.IsSettingsModalOpen))
                     {
                         if (mainVm2.IsSettingsModalOpen)
+                        {
                             EnsureSettingsViewLoaded();
+                            // Builds the pages not visited yet in small idle slices while it is open.
+                            (this.FindControl<ContentControl>("SettingsViewHost")?.Content as SettingsView)?.OnSheetOpened();
+                        }
+                        else
+                        {
+                            // A few minutes closed, the pages its visits built go back to their start-up state.
+                            (this.FindControl<ContentControl>("SettingsViewHost")?.Content as SettingsView)?.OnSheetClosed();
+                        }
 
                         if (_settingsOverlay != null && _settingsCard != null)
                         {
                             if (mainVm2.IsSettingsModalOpen)
                             {
+                                // The scrim leaves the Settings frost alone (the About pop-up may
+                                // have had it last).
+                                if (_settingsScrim != null) _settingsScrim.Hole = _settingsGlass;
                                 if (mainVm2.SkipNextSettingsOpenAnimation)
                                 {
                                     // Stats back-arrow reopen: the page underneath was just
@@ -862,39 +1056,62 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                                         DataContext is MainWindowViewModel m && !m.IsSettingsModalOpen)
                                     {
                                         _settingsOverlay.IsVisible = false;
-                                        SetSettingsScrim(visible: false, opacity: null);
-                                        _settingsScrim?.Release();
+                                        // The card's frost holds a GPU copy of the page under it
+                                        // until let go; the next open takes a new one.
+                                        _settingsGlass?.ReleaseBackdropCopy();
+                                        // Not from under an About pop-up opened meanwhile.
+                                        if (!m.IsArtistAboutOpen)
+                                        {
+                                            SetSettingsScrim(visible: false, opacity: null);
+                                            _settingsScrim?.Release();
+                                        }
                                     }
                                 }, TimeSpan.FromMilliseconds(150));
                             }
                         }
                     }
+                    if (e.PropertyName == nameof(MainWindowViewModel.ArtistAboutPage))
+                        OnArtistAboutPageChanged(mainVm2);
                     if (e.PropertyName == nameof(MainWindowViewModel.IsSidebarHidden))
                     {
                         // Un-hiding restores the pinned layout when "Keep sidebar expanded" is on.
                         var pinned = !mainVm2.IsSidebarHidden && mainVm2.Settings.SidebarAlwaysExpanded;
                         _sidebarPeek?.SyncHidden();
+                        _sidebarGrip?.Sync();
                         if (!mainVm2.IsSidebarHidden)
                             mainVm2.Sidebar.IsExpanded = pinned; // a peek may have left it expanded
+                        var railWidth = mainVm2.IsSidebarHidden ? 0
+                            : pinned ? SidebarOpenWidth(mainVm2) : SidebarEdgePeek.RailWidth;
                         if (_sidebarWrapper != null)
                         {
-                            _sidebarWrapper.Width = mainVm2.IsSidebarHidden ? 0 : (pinned ? 220 : 60);
+                            if (_sidebarMotion != null) _sidebarMotion.Snap(railWidth);
+                            else _sidebarWrapper.Width = railWidth;
+                            _sidebarWrapper.Background = null;
                             _sidebarWrapper.IsVisible = !mainVm2.IsSidebarHidden;
                         }
+                        // Drops an in-flight pin slide too.
                         if (_rootPanel != null)
-                        {
-                            _rootPanel.Margin = new Avalonia.Thickness(
-                                mainVm2.IsSidebarHidden ? 0 : (pinned ? 236 : 76), 0, 0, 0);
-                            if (_rootPanel.RenderTransform is TranslateTransform t)
-                                t.X = 0;
-                        }
+                            SidebarMotion.PlacePage(_rootPanel, mainVm2.IsSidebarHidden ? 0 : railWidth + SidebarPageInset);
                     }
                 };
                 vm.PropertyChanged += _mainVmPropertyChangedHandler;
+                // GitHub #252: the handler above is wired only after InitializeAsync, so a click
+                // on Settings while the library was still loading set the flag with nobody
+                // listening. The sheet never showed, and since the flag stayed true no later
+                // click or Ctrl+, changed it again: Settings was dead until a restart. Catch up.
+                if (vm.IsSettingsModalOpen)
+                    _mainVmPropertyChangedHandler(vm, new System.ComponentModel.PropertyChangedEventArgs(nameof(MainWindowViewModel.IsSettingsModalOpen)));
+                // Discord 12-08: the lyrics panel's place, edge grip and a kept-open panel restored
+                // at start (the same catch-up: it may have opened during InitializeAsync).
+                InitializeLyricsPanelLayout(vm);
+
+                // 12-13: the "Playing Next" pill rides above a page's selection bar.
+                InitializeToastLane(vm);
 
                 // Sidebar hover expand/collapse
                 if (_sidebarWrapper != null)
                 {
+                    _sidebarMotion = new SidebarMotion(_sidebarWrapper, SidebarPane);
                     _sidebarWrapper.PropertyChanged += (_, e) =>
                     {
                         if (e.Property == Border.IsPointerOverProperty && !vm.IsSidebarHidden
@@ -904,34 +1121,71 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                             // rail stays icon-only and never expands (no slide animation).
                             // While "Keep sidebar expanded" is on the pin handler owns the
                             // layout and hovering must not touch it.
-                            var expanded = _sidebarWrapper.IsPointerOver
-                                           && vm.Settings.SidebarHoverExpand;
-                            _sidebarWrapper.Width = expanded ? 220 : 60;
-                            if (_rootPanel?.RenderTransform is TranslateTransform translate)
-                                translate.X = expanded ? 160 : 0;
-                            vm.Sidebar.IsExpanded = expanded;
+                            // The expanded rail slides OVER the page (it is overlaid, ZIndex 10).
+                            // It used to also translate the page 160 px right, which pushed the
+                            // page's right edge off-screen while hovering: the Albums grid's last
+                            // column and the top-right buttons were cut off (live check 11-23).
+                            // Owner 11-26 (choppy): it opened the moment the pointer crossed the
+                            // rail and shut the moment it left, so passing over it or jitter on
+                            // its edge started and reversed the slide. A short intent delay each
+                            // way; the latest pointer state wins.
+                            var want = _sidebarWrapper.IsPointerOver && vm.Settings.SidebarHoverExpand;
+                            var hoverEpoch = ++_sidebarHoverEpoch;
+                            Avalonia.Threading.DispatcherTimer.RunOnce(() =>
+                            {
+                                if (hoverEpoch != _sidebarHoverEpoch || _sidebarWrapper == null
+                                    || vm.IsSidebarHidden || vm.Settings.SidebarAlwaysExpanded) return;
+                                MoveSidebar(vm, _sidebarWrapper.IsPointerOver && vm.Settings.SidebarHoverExpand,
+                                    overPage: true);
+                            }, want ? SidebarMotion.HoverOpenDelay : SidebarMotion.HoverCloseDelay);
                         }
                     };
 
                     // Pin/unpin immediately when the setting flips (and on startup once the
                     // persisted value lands) — no pointer event will fire to do it for us.
-                    // Unlike the transient hover slide (a translate that pushes the right
-                    // edge off-screen), pinning reflows the content into the remaining
-                    // width via a real left margin so nothing gets cut off.
+                    // Unlike the transient hover slide (the rail over the page), pinning
+                    // reflows the content into the remaining width via a real left margin.
+                    // Discord (Luwi 11-25): drag the rail's right edge to pin / unpin it.
+                    if (this.FindControl<Border>("SidebarResizeGrip") is { } grip)
+                    {
+                        // Discord 11-27: and to resize the expanded sidebar, live, saved on release.
+                        _sidebarGrip = new SidebarResizeGrip(grip,
+                            () => vm.IsSidebarHidden,
+                            () => vm.Settings.SidebarAlwaysExpanded,
+                            pinned => !vm.IsSidebarHidden && vm.Settings.TrySetSidebarPinned(pinned),
+                            () => vm.Settings.SidebarExpandedWidth,
+                            width =>
+                            {
+                                // Follows the pointer directly: no animation to lag behind it.
+                                _sidebarMotion?.Snap(width);
+                                if (_rootPanel != null) SidebarMotion.PlacePage(_rootPanel, width + SidebarPageInset);
+                            },
+                            width => vm.Settings.SetSidebarExpandedWidth(width));
+                        _sidebarGrip.Sync();
+                    }
+
                     _sidebarAlwaysExpandedHandler = (_, pinned) =>
                     {
+                        _sidebarGrip?.Sync();
                         if (_sidebarWrapper == null || vm.IsSidebarHidden) return;
                         var expanded = pinned
                                        || (_sidebarWrapper.IsPointerOver
                                            && vm.Settings.SidebarHoverExpand);
-                        _sidebarWrapper.Width = expanded ? 220 : 60;
-                        if (_rootPanel != null)
+                        ++_sidebarHoverEpoch; // a pending hover move must not undo this
+                        var pageLeft = (pinned ? SidebarOpenWidth(vm) : SidebarEdgePeek.RailWidth) + SidebarPageInset;
+                        // Owner 12-17: the saved state restored at start-up (the settings load, or
+                        // this catch-up call) lands at once; only a toggle afterwards moves.
+                        if (_sidebarRestoring || !vm.Settings.IsSettingsLoaded)
                         {
-                            _rootPanel.Margin = new Avalonia.Thickness(pinned ? 236 : 76, 0, 0, 0);
-                            if (_rootPanel.RenderTransform is TranslateTransform translate)
-                                translate.X = !pinned && expanded ? 160 : 0;
+                            RestoreSidebar(vm, expanded, overPage: !pinned);
+                            if (_rootPanel != null) SidebarMotion.PlacePage(_rootPanel, pageLeft);
+                            return;
                         }
-                        vm.Sidebar.IsExpanded = expanded;
+                        MoveSidebar(vm, expanded, overPage: !pinned);
+                        // The page takes its new margin in one layout and slides there with
+                        // the rail's edge (render transform), instead of jumping at once.
+                        if (_rootPanel != null)
+                            SidebarMotion.SlidePage(_rootPanel, pageLeft);
                     };
                     vm.Settings.SidebarAlwaysExpandedChanged += _sidebarAlwaysExpandedHandler;
 
@@ -942,16 +1196,131 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                             () => vm.IsSidebarHidden,
                             () => vm.Settings.SidebarHoverExpand,
                             () => vm.Settings.SidebarAlwaysExpanded,
-                            expanded => vm.Sidebar.IsExpanded = expanded);
+                            expanded =>
+                            {
+                                vm.Sidebar.IsExpanded = expanded;
+                                // The peeking rail always slides over the page: the same opaque
+                                // backing as the hover-expanded rail when it is wide.
+                                _sidebarWrapper.Background = expanded ? SidebarOverPageBacking(vm) : null;
+                            })
+                        {
+                            // A short grace before tucking away, so overshooting the rail by a
+                            // few pixels does not snap it shut (GitHub #233 auto-hide).
+                            CloseDelay = TimeSpan.FromMilliseconds(300),
+                            Motion = _sidebarMotion,
+                            ExpandedWidthSource = () => SidebarOpenWidth(vm),
+                        };
                         _sidebarPeek.SyncHidden();
                     }
+                    // GitHub #233: "Hide sidebar until hover" hides the sidebar the way fullscreen
+                    // lyrics do (the edge strip above brings it back), on every page.
+                    _sidebarAutoHideHandler = (_, e) =>
+                    {
+                        if (e.PropertyName == nameof(SettingsViewModel.SidebarAutoHide))
+                            UpdateImmersiveLyricsState();
+                        else if (e.PropertyName == nameof(SettingsViewModel.SidebarExpandedWidth))
+                            ApplySidebarWidth(vm);
+                    };
+                    vm.Settings.PropertyChanged += _sidebarAutoHideHandler;
+                    // Discord (Mapletic 12-05) "Sidebar gap": a window state restored during
+                    // start-up (a window closed maximized) runs UpdateImmersiveLyricsState from
+                    // the WindowState observer, after the settings load and before the handler
+                    // above listens. The flag was then already set here, nothing laid the hidden
+                    // sidebar out, and the edge strip later tucked the visible rail away while
+                    // the page kept the rail's margin. Lay it out now (same catch-up as #252).
+                    var hiddenBeforeWiring = vm.IsSidebarHidden;
+                    UpdateImmersiveLyricsState();
+                    if (hiddenBeforeWiring && vm.IsSidebarHidden)
+                        _mainVmPropertyChangedHandler(vm, new System.ComponentModel.PropertyChangedEventArgs(nameof(MainWindowViewModel.IsSidebarHidden)));
                     // The settings load may have finished before this subscription existed,
-                    // so apply the current value once now (idempotent).
-                    _sidebarAlwaysExpandedHandler(vm.Settings, vm.Settings.SidebarAlwaysExpanded);
+                    // so apply the current value once now (idempotent, without a motion).
+                    _sidebarRestoring = true;
+                    try { _sidebarAlwaysExpandedHandler(vm.Settings, vm.Settings.SidebarAlwaysExpanded); }
+                    finally { _sidebarRestoring = false; }
                 }
 
             }
         }
+    }
+
+    /// <summary>
+    /// Expand or collapse the shown rail with <see cref="SidebarMotion"/>. Expanding lays the
+    /// labels out first and the growing rail uncovers them; collapsing keeps them (and the
+    /// backing under them) until the rail is narrow, so the icons never jump to the middle of
+    /// a still-wide rail. <paramref name="overPage"/>: the rail covers the page (not pinned).
+    /// </summary>
+    private void MoveSidebar(MainWindowViewModel vm, bool expanded, bool overPage)
+    {
+        if (_sidebarWrapper is not { } rail || _sidebarMotion == null) return;
+        if (expanded)
+        {
+            rail.Background = overPage ? SidebarOverPageBacking(vm) : null;
+            vm.Sidebar.IsExpanded = true;
+            _sidebarMotion.MoveTo(SidebarOpenWidth(vm));
+            return;
+        }
+        if (vm.Sidebar.IsExpanded) rail.Background = SidebarOverPageBacking(vm);
+        _sidebarMotion.MoveTo(SidebarEdgePeek.RailWidth, () =>
+        {
+            rail.Background = null;
+            vm.Sidebar.IsExpanded = false;
+        });
+    }
+
+    /// <summary>The state <see cref="MoveSidebar"/> ends in, at once (start-up restore).</summary>
+    private void RestoreSidebar(MainWindowViewModel vm, bool expanded, bool overPage)
+    {
+        if (_sidebarWrapper is not { } rail || _sidebarMotion == null) return;
+        vm.Sidebar.IsExpanded = expanded;
+        rail.Background = expanded && overPage ? SidebarOverPageBacking(vm) : null;
+        _sidebarMotion.Snap(expanded ? SidebarOpenWidth(vm) : SidebarEdgePeek.RailWidth);
+    }
+
+    /// <summary>The page's left margin past the rail's width: the rail's 8 px margin and the
+    /// 8 px gap the resize grip fills.</summary>
+    private const double SidebarPageInset = Noctis.Views.SidebarResizeGrip.RailLeft + 8;
+
+    /// <summary>The width the sidebar opens to: a drag's live width, else the saved one
+    /// (Discord 11-27), for pin, hover expand and the hidden sidebar's peek alike.</summary>
+    private double SidebarOpenWidth(MainWindowViewModel vm) =>
+        _sidebarGrip?.ExpandedWidth ?? SidebarWidthMetrics.Clamp(vm.Settings.SidebarExpandedWidth);
+
+    /// <summary>The saved width changed (a drag's release on the sidebar's edge, a
+    /// settings reset): an open sidebar moves to it on the sidebar's curve, and a pinned one
+    /// takes the page along. The rail keeps its width; it opens at the new one next time.</summary>
+    private void ApplySidebarWidth(MainWindowViewModel vm)
+    {
+        _sidebarGrip?.Sync();
+        if (_sidebarWrapper == null || _sidebarMotion == null || vm.IsSidebarHidden
+            || _sidebarGrip?.IsDragging == true) return;
+        var pinned = vm.Settings.SidebarAlwaysExpanded;
+        // Not a rail, nor one closing (its labels stay up until it is narrow).
+        if (!pinned && !(vm.Sidebar.IsExpanded && _sidebarMotion.TargetWidth > SidebarEdgePeek.RailWidth)) return;
+        var width = SidebarOpenWidth(vm);
+        if (!vm.Settings.IsSettingsLoaded)
+        {
+            RestoreSidebar(vm, expanded: true, overPage: !pinned);
+            if (pinned && _rootPanel != null) SidebarMotion.PlacePage(_rootPanel, width + SidebarPageInset);
+            return;
+        }
+        MoveSidebar(vm, expanded: true, overPage: !pinned);
+        if (pinned && _rootPanel != null)
+            SidebarMotion.SlidePage(_rootPanel, width + SidebarPageInset);
+    }
+
+    /// <summary>
+    /// The hover-expanded rail covers the page's left edge; nothing of the page may show
+    /// through behind the rail's labels. Without Liquid Glass an opaque copy of the rail's
+    /// colour goes under it (MainWindow.SidebarSurface.cs); with Liquid Glass the frost is
+    /// meant to show the page, so nothing is added.
+    /// </summary>
+    private IBrush? SidebarOverPageBacking(MainWindowViewModel vm)
+    {
+        if (vm.Settings.LiquidGlassEnabled) return null;
+        if (SidebarSurfaceColor is { } rail) return new SolidColorBrush(rail);
+        return this.TryFindResource("IslandBackground", ActualThemeVariant, out var r) && r is ISolidColorBrush b
+            ? new SolidColorBrush(Color.FromRgb(b.Color.R, b.Color.G, b.Color.B))
+            : null;
     }
 
     /// <summary>
@@ -973,7 +1342,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         var host = this.FindControl<ContentControl>("LyricsPanelHost");
         if (host is null || host.Content is not null) return;
 
-        host.Content = new LyricsPanelView { DataContext = vm.Lyrics };
+        var view = new LyricsPanelView { DataContext = vm.Lyrics };
+        // Discord 12-08: its lines follow the panel's dragged width; the plain background setting.
+        view.FollowPanelWidth();
+        view.SetPlainBackground(vm.Settings.LyricsPanelPlainBackground);
+        host.Content = view;
     }
 
     private LyricsPanelView? GetLyricsPanelView() =>
@@ -984,10 +1357,130 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         var host = this.FindControl<ContentControl>("SettingsViewHost");
         if (host is null || host.Content is not null) return;
 
-        var view = new SettingsView { Background = Avalonia.Media.Brushes.Transparent };
-        view.CardSizeRequested += SizeSettingsCard;
+        _settingsBuildAhead?.Stop(); // opened before the next view was built ahead: built now
+        var settingsVm = (DataContext as MainWindowViewModel)?.Settings;
+        var view = SettingsViewForSheet(settingsVm is null ? null : SettingsLocator?.Build(settingsVm));
+        WireSettingsView(view);
         host.Content = view;
     }
+
+    /// <summary>
+    /// The Settings view asked to be let go (closed for a few minutes, see SettingsView.Release):
+    /// it leaves the sheet, and with it what its page visits built (styles, templates, composition
+    /// visuals of every page). The view locator's cache holds the sheet's view too and forgets it,
+    /// or it would live on. The next view is built ahead at idle, as at start-up, and joins the
+    /// sheet when it next opens (EnsureSettingsViewLoaded). False when the sheet holds no view or
+    /// shows it.
+    /// </summary>
+    internal bool ReleaseSettingsView()
+    {
+        var host = this.FindControl<ContentControl>("SettingsViewHost");
+        if (host?.Content is not SettingsView old || old.IsEffectivelyVisible) return false;
+        old.CardSizeRequested -= SizeSettingsCard;
+        old.ReleaseRequested -= OnSettingsViewReleaseRequested;
+        old.IsQuietMoment = null;
+        old.StopReleaseTimer();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        host.Content = null;
+        DebugLog.Write("Settings",
+            $"view let go in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
+        if ((DataContext as MainWindowViewModel)?.Settings is { } settingsVm && SettingsLocator is { } locator)
+        {
+            locator.Forget(settingsVm.GetType());
+            ScheduleSettingsBuildAhead(host, locator, settingsVm);
+        }
+        // An idle app runs no full collection on its own: the old view sat in the heap for
+        // minutes (measured 12-01: private bytes unchanged 4 min after, -112 MB after a full
+        // collection). The idle trim collects it, and compacts only where no one can hear it.
+        MemoryTrim.RequestCompactAfterIdle("Settings released");
+        // GitHub #286: the layers and textures the sheet's pages drew stay in Skia's GPU cache
+        // (measured 12-14: 43 MB of cache, and 28 MB of private memory behind its atlases).
+        // GpuCacheTrim frees them once that trim's collection has dropped the old view.
+        return true;
+    }
+
+    private void OnSettingsViewReleaseRequested(object? sender, EventArgs e) => ReleaseSettingsView();
+
+    private Avalonia.Threading.DispatcherTimer? _settingsBuildAhead;
+
+    /// <summary>The view locator that holds the sheet's Settings view (the app's; tests give their own).</summary>
+    private Controls.CachedViewLocator? SettingsLocator => SettingsLocatorForTests ?? App.CachedLocator;
+
+    internal Controls.CachedViewLocator? SettingsLocatorForTests { get; set; }
+
+    /// <summary>How soon after the release the next view is first tried (then every
+    /// <see cref="SettingsView.ReleaseRetry"/>). Internal for tests.</summary>
+    internal static TimeSpan SettingsBuildAheadDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// The next Settings view, built ahead as at start-up, at a moment nobody can see its
+    /// construction (one block of the UI thread, the size of the view's XAML): under the same rule
+    /// as the release (<see cref="IsQuietMomentNow"/>), looking again every 30 s. Opening Settings
+    /// before then builds it on the open, as a first open of a session does.
+    /// </summary>
+    private void ScheduleSettingsBuildAhead(ContentControl host, Controls.CachedViewLocator locator, SettingsViewModel settingsVm)
+    {
+        _settingsBuildAhead?.Stop();
+        var timer = new Avalonia.Threading.DispatcherTimer(Avalonia.Threading.DispatcherPriority.Background) { Interval = SettingsBuildAheadDelay };
+        timer.Tick += (_, _) =>
+        {
+            if (host.Content is not null) { timer.Stop(); return; }
+            if (!IsQuietMomentNow()) { timer.Interval = SettingsView.ReleaseRetry; return; }
+            timer.Stop();
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            locator.Build(settingsVm);
+            DebugLog.Write("Settings",
+                $"next view built ahead in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
+        };
+        _settingsBuildAhead = timer;
+        timer.Start();
+    }
+
+    private void WireSettingsView(SettingsView view)
+    {
+        view.Background = Avalonia.Media.Brushes.Transparent;
+        view.CardSizeRequested += SizeSettingsCard;
+        view.ReleaseRequested += OnSettingsViewReleaseRequested;
+        view.IsQuietMoment = IsQuietMomentNow;
+    }
+
+    private long _lastInputTicks = Environment.TickCount64;
+
+    /// <summary>Test seam: what <see cref="IsQuietMomentNow"/> reads (null: the window's own state).</summary>
+    internal Func<QuietMoment.State>? QuietStateForTests { get; set; }
+
+    /// <summary>Now is a moment a short block of the UI thread cannot be seen (<see cref="QuietMoment"/>).</summary>
+    internal bool IsQuietMomentNow() => QuietMoment.IsQuiet(QuietStateForTests?.Invoke() ?? CurrentQuietState());
+
+    private QuietMoment.State CurrentQuietState()
+    {
+        var vm = DataContext as MainWindowViewModel;
+        var view = vm?.CurrentView;
+        var videoPlaying = false;
+        if (!IsInBackground)
+            foreach (var video in this.GetVisualDescendants().OfType<Controls.VideoBackdrop>())
+                if (video.IsActive && !video.IsPaused && video.IsEffectivelyVisible) { videoPlaying = true; break; }
+        return new QuietMoment.State(
+            WindowHidden: IsInBackground,
+            SinceInput: TimeSpan.FromMilliseconds(Environment.TickCount64 - _lastInputTicks),
+            Playing: vm?.Player.IsPlaying == true,
+            LyricsOnScreen: view is LyricsViewModel || vm?.IsLyricsPanelShown == true,
+            MiniPlayerLyricsOnScreen: _miniPlayer is { IsVisible: true, DataContext: MiniPlayerViewModel { IsLyricsForm: true } },
+            CoverFlowOnScreen: vm?.TopBar.IsCoverFlowMode == true || view is CoverFlowViewModel,
+            VisualizerOnScreen: view is VisualizerViewModel,
+            VideoPlaying: videoPlaying);
+    }
+
+    private void NoteInput(object? sender, RoutedEventArgs e) => _lastInputTicks = Environment.TickCount64;
+
+    /// <summary>
+    /// The sheet's Settings view: the one the startup warm-up built ahead (MainWindowViewModel posts
+    /// CachedLocator.Build for Settings) when it is free, so its construction stays off the first
+    /// open's click without a second Settings tree living next to the sheet's (8.6 MB managed and
+    /// ~10 MB private, measured 11-29). Internal for tests.
+    /// </summary>
+    internal static SettingsView SettingsViewForSheet(Control? prebuilt) =>
+        prebuilt is SettingsView { Parent: null } free ? free : new SettingsView();
 
     /// <summary>The Settings card's own MaxWidth/MaxHeight (MainWindow.axaml), read on first use.</summary>
     private Avalonia.Size? _settingsCardSize;
@@ -1019,6 +1512,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // Close queue popup on outside click (tunnel so it fires before button commands)
         AddHandler(PointerPressedEvent, OnGlobalPointerPressed, RoutingStrategies.Tunnel);
 
+        // Last pointer or key input, for QuietMoment (the Settings view is let go only when
+        // nobody touched the app for a while).
+        foreach (var routed in new RoutedEvent[] { PointerMovedEvent, PointerPressedEvent, PointerWheelChangedEvent, KeyDownEvent })
+            AddHandler(routed, NoteInput, RoutingStrategies.Tunnel, handledEventsToo: true);
+
         // Space = play/pause has to beat whatever currently holds focus. Avalonia's
         // Button treats Space as its keyboard "click" and marks KeyDown handled, so the
         // bubbling handler below never saw the key once the user had clicked anything:
@@ -1033,6 +1531,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // added later and so runs first (newest first); it stands aside through
         // IsOverlayCapturingKeys, so Ctrl+A / Escape inside the queue don't hit the page.
         AddHandler(KeyDownEvent, OnQueueKeyDown, RoutingStrategies.Tunnel);
+        // GitHub #207: a click anywhere in the queue panel (its header too) makes it the
+        // keyboard target, and a click on the island keeps it so; focus alone did not.
+        _queueKeys = new QueueKeyFocus(this, () => _queuePopupPanel,
+            () => this.FindControl<ContentControl>("PageHost"),
+            v => v.FindAncestorOfType<PlaybackBarView>(includeSelf: true) != null);
 
         // Volume control via mouse wheel and keyboard
         KeyDown += OnWindowKeyDown;
@@ -1081,11 +1584,69 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // Every WindowState change also re-evaluates the fullscreen-lyrics sidebar
         // rule here — F11, Escape and WM-initiated transitions all funnel through
         // this one observer.
+        // GitHub #289: the window's own buttons while it is full screen (Windows and Linux; macOS
+        // full screen keeps its title bar at the top edge).
+        if (!OperatingSystem.IsMacOS()
+            && this.FindControl<Border>("FullScreenRevealEdge") is { } fullScreenEdge
+            && this.FindControl<Border>("FullScreenCaption") is { } fullScreenBar)
+            _fullScreenCaption = new FullScreenCaption(fullScreenEdge, fullScreenBar,
+                () => WindowState == WindowState.FullScreen, this.FindControl<Control>("CornerActions"));
+
+        // Discord 12-08: in full screen the pointer hides when it rests on the lyrics page, in
+        // Cover Flow (the top bar's Cover Flow page) or on the Albums page in its Cover Flow
+        // (carousel) layout (Settings > Lyrics > Hide the Mouse Pointer in Full Screen), never over
+        // the Settings sheet. On the Albums page only the carousel strip counts as the page: the
+        // top bar's buttons above it keep the pointer. The artist page's carousel does not count:
+        // it is one section of a long page that is scrolled and clicked around. Full screen and
+        // the window's activity it follows itself.
+        _pointerIdle = new FullScreenPointerIdle(this,
+            () => DataContext is MainWindowViewModel { Settings.FullScreenHideIdlePointer: true, IsSettingsModalOpen: false } pvm
+                  && (pvm.IsLyricsViewActive || pvm.CurrentView is CoverFlowViewModel
+                      || pvm.CurrentView is LibraryAlbumsViewModel { IsCarouselView: true }),
+            v => v is LyricsView or CoverFlowView or Noctis.Controls.AlbumCarousel);
+        if (DataContext is MainWindowViewModel idleVm)
+        {
+            idleVm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName is nameof(MainWindowViewModel.CurrentView) or nameof(MainWindowViewModel.IsSettingsModalOpen))
+                    _pointerIdle?.Sync();
+            };
+            // Grid / carousel switched on the Albums page (the top bar mirrors the page's layout).
+            idleVm.TopBar.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(TopBarViewModel.IsAlbumCarouselView)) _pointerIdle?.Sync();
+            };
+            idleVm.Settings.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(SettingsViewModel.FullScreenHideIdlePointer)) _pointerIdle?.Sync();
+            };
+        }
+
         PropertyChanged += (_, e) =>
         {
+            if (e.Property == IsVisibleProperty)
+                _fullScreenCaption?.Sync(announce: IsVisible);
             if (e.Property != WindowStateProperty)
                 return;
+            // Minimized from full screen or maximized (taskbar button, Win+D; to the tray with
+            // "Minimize to tray"): the tray and the mini player bring it back that way, not as
+            // a normal window.
+            if (WindowState == WindowState.Minimized)
+                _stateBeforeMinimized = e.OldValue is WindowState.FullScreen or WindowState.Maximized
+                    ? (WindowState)e.OldValue
+                    : WindowState.Normal;
+            _fullScreenCaption?.Sync(announce: IsVisible && e.OldValue is not WindowState.FullScreen);
+            // "Open in full screen" with a start minimized to the tray: full screen when first
+            // shown (GitHub #289), from the tray, the taskbar or a second launch alike.
+            if (_fullScreenWhenShown && e.OldValue is WindowState.Minimized && WindowState == WindowState.Normal)
+            {
+                _fullScreenWhenShown = false;
+                WindowState = WindowState.FullScreen;
+                return;
+            }
             UpdateImmersiveLyricsState();
+            if (OperatingSystem.IsMacOS() && e.OldValue is WindowState.FullScreen)
+                ResyncMacSurfaceAfterFullScreen();
             if (WindowState != WindowState.Minimized)
                 return;
             if (IsTrayUsable
@@ -1096,6 +1657,19 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 Hide();
             }
         };
+
+        // Minimized, in the tray or behind the mini player for a while: let go of what only
+        // pages nobody is looking at hold (see ScheduleBackgroundTrim).
+        // From here on the desktop reports its windows, and the working-set trim waits for the
+        // app to be in the background (see MemoryTrim.MayTrimWorkingSet).
+        MemoryTrim.SetAppInBackground(false);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == WindowStateProperty || e.Property == IsVisibleProperty)
+                ScheduleBackgroundTrim();
+            if (e.Property == ClientSizeProperty) RememberNormalPlacement();
+        };
+        PositionChanged += (_, _) => RememberNormalPlacement();
 
         // If the main window goes down (OS shutdown, etc.) take the mini player with it
         // so it can't outlive the app shell as an orphaned topmost window.
@@ -1110,21 +1684,66 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         };
     }
 
+    // True once the saved placement was applied before the window was shown; the settings
+    // load then leaves the window where it is (the user may already have moved it).
+    private bool _placementRestoredAtLaunch;
+
+    /// <summary>
+    /// Puts the window where it was last closed BEFORE it is shown, from the launch readers
+    /// (no settings load yet). Restoring only after the settings load showed the window on
+    /// the main monitor at the default size for the whole first layout, then moved it to
+    /// its saved monitor (measured 11-29: 1.5 s). Nothing saved yet: left to the settings load.
+    /// </summary>
+    internal void RestoreWindowPlacementAtLaunch(string dataDirectory)
+    {
+        // The title bar before the size: the saved size is the client area's. Merged only by the
+        // settings load, the caption's 31 px joined a client area already restored, and the window
+        // came back that much taller at every start (live 12-16: 1000, 1031, 1062, 1093).
+        if (DataContext is MainWindowViewModel vm)
+            vm.Settings.TitleBarStyle = TitleBarStyleSettings.Parse(
+                PersistenceService.ReadStringSettingAtLaunch(dataDirectory, nameof(AppSettings.TitleBarStyle))).ToString();
+
+        var x = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowX), double.NaN);
+        var y = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowY), double.NaN);
+        var width = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowWidth), double.NaN);
+        var height = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowHeight), double.NaN);
+        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
+            return;
+
+        var state = PersistenceService.ReadStringSettingAtLaunch(dataDirectory, nameof(AppSettings.MainWindowState));
+        ApplyWindowPlacement(width, height, x, y, state,
+            PersistenceService.ReadBoolSettingAtLaunch(dataDirectory, nameof(AppSettings.OpenInFullScreen)));
+        _placementRestoredAtLaunch = true;
+    }
+
     private void RestoreWindowPlacement(AppSettings settings)
     {
-        var width = settings.WindowWidth;
-        var height = settings.WindowHeight;
-        if (double.IsFinite(width) && double.IsFinite(height)
-            && width >= MinWidth && height >= MinHeight)
-        {
-            Width = width;
-            Height = height;
-        }
+        if (_placementRestoredAtLaunch) return;
+        ApplyWindowPlacement(settings.WindowWidth, settings.WindowHeight,
+            settings.WindowX, settings.WindowY, settings.MainWindowState, settings.OpenInFullScreen);
+    }
 
-        if (double.IsFinite(settings.WindowX) && double.IsFinite(settings.WindowY))
+    /// <summary>The state a minimized window is brought back to by the tray or the mini player.</summary>
+    private WindowState _stateBeforeMinimized = WindowState.Normal;
+
+    /// <summary>"Open in full screen" with the window started minimized to the tray: it goes
+    /// full screen when it is first shown.</summary>
+    private bool _fullScreenWhenShown;
+
+    private void ApplyWindowPlacement(double width, double height, double x, double y, string? state,
+        bool openFullScreen = false)
+    {
+        var sizeIsValid = double.IsFinite(width) && double.IsFinite(height)
+            && width >= MinWidth && height >= MinHeight;
+
+        // The position before the size. Moving onto a monitor with another scale makes the
+        // platform report the window's size again, and that report writes Width and Height
+        // back: a size set first was lost, and the window opened at its default size on
+        // every start (measured 11-29: saved 1584x961 on a 100% monitor next to a 125% main
+        // monitor came back as 1280x800).
+        if (double.IsFinite(x) && double.IsFinite(y))
         {
-            var restored = new PixelPoint(
-                (int)Math.Round(settings.WindowX), (int)Math.Round(settings.WindowY));
+            var restored = new PixelPoint((int)Math.Round(x), (int)Math.Round(y));
 
             // Only restore a position that still lands on a connected screen. A window
             // last closed on a secondary monitor persists negative or large-offset
@@ -1132,20 +1751,45 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             // because close-to-tray keeps the process alive the user had no way back
             // short of editing settings.json.
             if (IsPositionOnAScreen(restored, width, height))
+            {
+                // Manual: a window not shown yet would otherwise be centred when it opens.
+                WindowStartupLocation = WindowStartupLocation.Manual;
                 Position = restored;
+                // What a window opened maximized restores to, and what closing it maximized
+                // saves (it was never seen Normal, so nothing else records it).
+                _normalPosition = restored;
+                if (sizeIsValid) _normalSize = new Size(width, height);
+            }
             else
                 WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+
+        if (sizeIsValid)
+        {
+            Width = width;
+            Height = height;
         }
 
         // Don't undo the pre-realize minimize when the app was launched to start hidden:
         // restoring the saved state here would flash the window open for the rest of
         // startup, which is the thing that minimize was for.
         if (!App.StartMinimizedAtLogin
-            && Enum.TryParse<WindowState>(settings.MainWindowState, out var savedState))
+            && Enum.TryParse<WindowState>(state, out var savedState))
         {
             WindowState = savedState is WindowState.Minimized or WindowState.FullScreen
                 ? WindowState.Normal
                 : savedState;
+        }
+
+        // GitHub #289 "Open in full screen": the state F11 gives, on the screen placed above.
+        // The saved state stays what leaving it returns to, and what closing it saves.
+        if (openFullScreen)
+        {
+            _preFullScreenState = Enum.TryParse<WindowState>(state, out var restoreTo) && restoreTo == WindowState.Maximized
+                ? WindowState.Maximized
+                : WindowState.Normal;
+            if (App.StartMinimizedAtLogin) _fullScreenWhenShown = true;
+            else WindowState = WindowState.FullScreen;
         }
     }
 
@@ -1305,7 +1949,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
             // The menu above opens in Avalonia's own transparent window; always frost it
             // (GitHub #150 — owner wants it frosted, not only with Liquid Glass), tinted with
-            // the theme's menu colour. Windows draws it solid when Transparency effects are off.
+            // the theme's menu colour. With Windows Transparency effects off it stays unfrosted
+            // (TrayMenuFrost.TransparencyEffectsOn): DWM drew the blur black at the corners.
             TrayMenuFrost.Register(() => true,
                 () => ResolveThemeColor("AppSidebarBackground", Color.Parse("#141414")));
 
@@ -1425,7 +2070,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         ShowInTaskbar = true;
         Show();
         if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
+            WindowState = _stateBeforeMinimized;
         Activate();
     }
 
@@ -1450,7 +2095,34 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             return;
         }
 
+        // GitHub #243: the window really closes and the app exits after it. Start the exit pause
+        // (with the user's fade) now: the window teardown and App's shutdown handler (background
+        // work stops, saves) all run before the shutdown save's own pause and took seconds.
+        if (!e.Cancel && DataContext is MainWindowViewModel closingVm)
+            closingVm.SilencePlaybackForExit();
+
         CaptureWindowPlacement();
+    }
+
+    // The window's last size and spot while it was Normal: what a maximized window restores to.
+    private PixelPoint? _normalPosition;
+    private Size? _normalSize;
+
+    private bool _normalPlacementQueued;
+
+    private void RememberNormalPlacement()
+    {
+        // A moment later: maximizing moves the window before WindowState says Maximized, and
+        // that move recorded the maximized corner as the spot to restore to (live 11-24).
+        if (_normalPlacementQueued) return;
+        _normalPlacementQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _normalPlacementQueued = false;
+            if (WindowState != WindowState.Normal || !IsVisible) return;
+            _normalPosition = Position;
+            _normalSize = Bounds.Size;
+        }, DispatcherPriority.Background);
     }
 
     private void CaptureWindowPlacement()
@@ -1464,6 +2136,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             settings.WindowHeight = Math.Max(MinHeight, Bounds.Height);
             settings.WindowX = Position.X;
             settings.WindowY = Position.Y;
+        }
+        else if (WindowState != WindowState.Minimized && _normalPosition is { } normalPosition)
+        {
+            // Closed maximized: the spot was never saved, so the window reopened (maximized)
+            // wherever it last closed un-maximized, the main monitor for someone who keeps it
+            // maximized on a second one (live 11-24). Save the spot it restores to, moved onto
+            // the monitor it is maximized on when it got there while maximized (Win+Shift+Arrow).
+            var position = normalPosition;
+            if (Screens?.ScreenFromWindow(this) is { } here && !here.WorkingArea.Contains(normalPosition))
+                position = new PixelPoint(here.WorkingArea.X + 40, here.WorkingArea.Y + 40);
+            settings.WindowX = position.X;
+            settings.WindowY = position.Y;
+            if (_normalSize is { } size)
+            {
+                settings.WindowWidth = Math.Max(MinWidth, size.Width);
+                settings.WindowHeight = Math.Max(MinHeight, size.Height);
+            }
         }
 
         // Never restore into Minimized; fullscreen (F11) is a transient view state,
@@ -1507,6 +2196,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         _detachReopenActivation = null;
 
         _taskbar?.Dispose();
+        _volumeHook?.Dispose();
+        _volumeHook = null;
         _smtc?.Dispose();
         _smtc = null;
         _mpris?.Dispose();
@@ -1529,9 +2220,6 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             _trayIcon = null;
         }
 
-        if (_platformColorsChangedHandler != null && this.GetPlatformSettings() is { } platformSettings)
-            platformSettings.ColorValuesChanged -= _platformColorsChangedHandler;
-
         // Unsubscribe from all event handlers to prevent memory leak
         if (DataContext is MainWindowViewModel vm)
         {
@@ -1546,6 +2234,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             if (_artworkAccentSettingsHandler != null)
                 vm.Settings.PropertyChanged -= _artworkAccentSettingsHandler;
 
+            if (_accentWindowTintGlassHandler != null)
+                App.AccentApplied -= _accentWindowTintGlassHandler;
+            if (_themeResourcesApplyingHandler != null)
+                App.ThemeResourcesApplying -= _themeResourcesApplyingHandler;
+
             if (_liquidGlassChangedHandler != null)
                 vm.Settings.LiquidGlassChanged -= _liquidGlassChangedHandler;
             if (_settingsBackdropRefreshHandler != null)
@@ -1553,6 +2246,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
             if (_sidebarAlwaysExpandedHandler != null)
                 vm.Settings.SidebarAlwaysExpandedChanged -= _sidebarAlwaysExpandedHandler;
+            if (_sidebarAutoHideHandler != null)
+                vm.Settings.PropertyChanged -= _sidebarAutoHideHandler;
 
             if (_playerPropertyChangedHandler != null)
                 vm.Player.PropertyChanged -= _playerPropertyChangedHandler;
@@ -1571,44 +2266,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
             if (_mainVmPropertyChangedHandler != null)
                 vm.PropertyChanged -= _mainVmPropertyChangedHandler;
-
-            if (_searchInsetHandler != null)
-                vm.TopBar.PropertyChanged -= _searchInsetHandler;
         }
-    }
-
-    private System.ComponentModel.PropertyChangedEventHandler? _searchInsetHandler;
-
-    /// <summary>
-    /// The sidebar's search pill floats over the page beside the rail, at the Search button's
-    /// height: just under the top bar, over the Songs column headers and first row (Discord,
-    /// HypnoTized 10-24; the same spot on every page). While it is open the page host starts
-    /// below the pill instead. Measured per open, and again when the top bar's height changes
-    /// under an open pill (a page without a bar), so the band is only what the pill needs.
-    /// </summary>
-    private void InitializeSearchCapsuleInset(MainWindowViewModel vm)
-    {
-        var host = this.FindControl<ContentControl>("PageHost");
-        if (host == null || _contentDockPanel == null) return;
-
-        void Apply()
-        {
-            var top = 0.0;
-            if (vm.TopBar.IsSearchOpen && SidebarPane?.SearchCapsuleBottom(_contentDockPanel) is { } bottom)
-                top = Math.Max(0, Math.Ceiling(bottom));
-            if (host.Margin.Top != top)
-                host.Margin = new Thickness(0, top, 0, 0);
-        }
-
-        _searchInsetHandler = (_, e) =>
-        {
-            if (e.PropertyName == nameof(TopBarViewModel.IsSearchOpen)) Apply();
-        };
-        vm.TopBar.PropertyChanged += _searchInsetHandler;
-        _contentDockPanel.PropertyChanged += (_, e) =>
-        {
-            if (e.Property == BoundsProperty && vm.TopBar.IsSearchOpen) Apply();
-        };
     }
 
     /// <summary>
@@ -1642,10 +2300,14 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             if (e.PropertyName != nameof(PlayerViewModel.IsQueuePopupOpen)) return;
             if (vm.Player.IsQueuePopupOpen) ScheduleQueueScrollToCurrent();
 
-            // Queue popup and lyrics panel share the right edge — mutual exclusion.
+            // Queue popup and lyrics panel share the right edge — mutual exclusion. A kept-open
+            // panel (Discord 12-08) only steps aside meanwhile (MainWindowViewModel.IsLyricsPanelShown).
             if (vm.Player.IsQueuePopupOpen)
-                vm.IsLyricsPanelOpen = false;
-            else if (_queueSelection is { Count: > 0 } selection)
+            {
+                if (!vm.Settings.LyricsPanelDocked) vm.IsLyricsPanelOpen = false;
+            }
+            else _queueKeys?.Disarm();
+            if (!vm.Player.IsQueuePopupOpen && _queueSelection is { Count: > 0 } selection)
             {
                 // A closed panel doesn't keep a selection to reappear with (GitHub #85).
                 selection.Clear();
@@ -1882,6 +2544,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         MoveDragChip(e);
         _dragOverTicks++;
 
+        // GitHub #189: over a queue list the drop goes where its insertion line is.
+        if (TrackQueueDrop(e)) return;
+
         // Don't show import overlay for internal drags (album/track tiles dragged within the app)
         if (Helpers.DragFileBehavior.IsInternalDrag(e.DataTransfer))
             return;
@@ -1911,7 +2576,58 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             if (ticks != _dragOverTicks) return;
             ShowDragOverlay(false);
             SidebarPane?.EndExternalFileDrop();
+            QueueDropTarget.HideAll();
         }, DispatcherPriority.Background);
+    }
+
+    /// <summary>
+    /// GitHub #189: a drag over a queue list that it takes — files / folders from outside the
+    /// app, or (queue panel only, GitHub #71) rows dragged from the library — shows the list's
+    /// insertion line instead of the drop overlay. False elsewhere (every line hidden).
+    /// </summary>
+    private bool TrackQueueDrop(DragEventArgs e)
+    {
+        var target = QueueDropTargetFor(e);
+        QueueDropTarget.HideAll(target);
+        if (target == null) return false;
+        target.Track(v => e.GetPosition(v));
+        ShowDragOverlay(false);
+        SidebarPane?.EndExternalFileDrop();
+        e.DragEffects = DragDropEffects.Copy;
+        e.Handled = true;
+        return true;
+    }
+
+    /// <summary>The queue list under the pointer, when it takes this drag's payload.</summary>
+    private QueueDropTarget? QueueDropTargetFor(DragEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel) return null;
+        if (QueueDropTarget.At(v => e.GetPosition(v)) is not { } target) return null;
+        if (Helpers.DragFileBehavior.IsInternalDrag(e.DataTransfer))
+            return target.AcceptsInternalRows && Helpers.DragFileBehavior.GetDraggedTracks(e.DataTransfer) is { Count: > 0 }
+                ? target : null;
+        return GetDroppedLocalPaths(e.DataTransfer).Any(IsImportablePath) ? target : null;
+    }
+
+    /// <summary>GitHub #189: a drop onto a queue list inserts there (see <see cref="TrackQueueDrop"/>).
+    /// Files are played from where they are, as a drop outside the zones does with "Import
+    /// dropped files" off; nothing is imported.</summary>
+    private bool TryQueueDrop(DragEventArgs e)
+    {
+        if (QueueDropTargetFor(e) is not { } target || DataContext is not MainWindowViewModel vm) return false;
+        var index = target.Track(v => e.GetPosition(v));
+        QueueDropTarget.HideAll();
+        ShowDragOverlay(false);
+        SidebarPane?.EndExternalFileDrop();
+        e.Handled = true;
+        if (Helpers.DragFileBehavior.GetDraggedTracks(e.DataTransfer) is { Count: > 0 } rows)
+        {
+            // The rows land in the open queue list itself: that is the confirmation.
+            vm.Player.InsertIntoQueue(index, rows.ToList(), announce: false);
+            return true;
+        }
+        _ = vm.QueueExternalMediaAsync(GetDroppedLocalPaths(e.DataTransfer), index);
+        return true;
     }
 
     /// <summary>Counts DragEnter / DragOver, so a DragLeave can tell a crossing from an exit.</summary>
@@ -1983,6 +2699,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
     private async void OnWindowDrop(object? sender, DragEventArgs e)
     {
+        if (TryQueueDrop(e)) return;
+        QueueDropTarget.HideAll();
+
         // Ignore internal drags (album/track tiles dragged within the app)
         if (Helpers.DragFileBehavior.IsInternalDrag(e.DataTransfer))
             return;
@@ -2184,6 +2903,10 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // presses that control. After a mouse click it stays play/pause, so clicking Next and
         // then pressing Space doesn't skip again.
         if (e.KeyModifiers == KeyModifiers.None && e.Key is Key.Space or Key.Enter && IsKeyboardFocusedControl(e.Source)) return;
+        // Cover Flow with the focus (12-17): Space and Enter play its middle cover (pause it when
+        // it is the one playing), the same rule as a click on it.
+        if (e.KeyModifiers == KeyModifiers.None && e.Key is Key.Space or Key.Enter
+            && e.Source is CoverFlowView { DataContext: CoverFlowViewModel { HasItems: true } }) return;
 
         // An unmodified key (Space, or whatever the user bound) must still type in an
         // edit box: typing a space in the search box stays typing a space. Ctrl+←/→ in
@@ -2250,7 +2973,13 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 return true;
             case ShortcutAction.ScanReplayGain:
             {
-                var tracks = TrackSelection.ForReplayGain(QueueSelectedTracks(vm), PageSelectedTracks(vm), vm.Player.CurrentTrack);
+                // GitHub #206: the selection the keys address first (the queue panel's when it
+                // is the keyboard target), then the other one, then the playing track.
+                var queue = QueueSelectedTracks(vm);
+                var page = PageSelectedTracks(vm);
+                var tracks = IsQueueKeyTarget()
+                    ? TrackSelection.ForReplayGain(queue, page, vm.Player.CurrentTrack)
+                    : TrackSelection.ForReplayGain(page, queue, vm.Player.CurrentTrack);
                 if (tracks.Count == 0) return false;
                 _ = MetadataHelper.OpenReplayGainScannerDialog(tracks);
                 return true;
@@ -2258,6 +2987,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             case ShortcutAction.ToggleMiniPlayer:
                 ToggleMiniPlayer();
                 return true;
+            case ShortcutAction.ToggleSidebar:
+                return vm.ToggleSidebarPinned();
             // With the Settings sheet up, Back / Forward close it (it is the page on top);
             // the Go-to keys close it and land on the page.
             case ShortcutAction.GoBack:
@@ -2288,11 +3019,18 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         return true;
     }
 
-    /// <summary>The queue panel's row selection, only while focus is in the panel.</summary>
+    /// <summary>The queue panel's row selection, while the panel is open. Its indices
+    /// are rows of QueueRows (GitHub #134: played songs and the playing one come first with
+    /// Keep Played Songs on), not of Up Next: read against Up Next, rows past the played ones
+    /// mapped to later songs or to nothing, and the shortcut fell back to the playing track
+    /// (GitHub #206).</summary>
     private IReadOnlyList<Track>? QueueSelectedTracks(MainWindowViewModel vm) =>
-        _queueSelection is { Count: > 0 } selection && IsFocusInQueuePanel()
-            ? TrackSelection.FromIndices(vm.Player.UpNext, selection.Snapshot())
+        _queueSelection is { Count: > 0 } selection && _queueKeys?.IsPanelShown == true
+            ? QueueSelectionTracks(vm.Player, selection)
             : null;
+
+    internal static List<Track> QueueSelectionTracks(PlayerViewModel player, QueueRowSelection<Track> selection) =>
+        TrackSelection.FromIndices(player.QueueRows, selection.Snapshot());
 
     /// <summary>The Ctrl-selection on the page currently shown, unless the Settings sheet
     /// covers it.</summary>
@@ -2334,12 +3072,22 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             // Back pill (a search typed in it isn't thrown away with Settings).
             vm.Settings.ClosePluginViewCommand.Execute(null);
         }
+        else if (vm.IsSettingsModalOpen && vm.Settings.IsIntegrationPopupOpen)
+        {
+            // Integrations' pop-up over the sheet (owner 12-17): Esc closes it, not Settings.
+            vm.Settings.CloseIntegrationPopupCommand.Execute(null);
+        }
         else if (vm.IsSettingsModalOpen)
         {
             vm.CloseSettingsCommand.Execute(null);
         }
-        else if (vm.IsLyricsPanelOpen)
+        else if (vm.IsArtistAboutOpen)
         {
+            vm.CloseArtistAboutCommand.Execute(null);
+        }
+        else if (vm.IsLyricsPanelShown && !vm.Settings.LyricsPanelDocked)
+        {
+            // A kept-open panel is part of the layout, not an overlay: Esc goes on to the queue / search.
             vm.IsLyricsPanelOpen = false;
         }
         else if (vm.Player.IsQueuePopupOpen)
@@ -2358,6 +3106,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// <summary>State to restore when leaving fullscreen, so a Maximized window comes
     /// back Maximized instead of Normal.</summary>
     private WindowState _preFullScreenState = WindowState.Normal;
+
+    /// <summary>GitHub #289: the full-screen window's own buttons (FullScreenCaption).</summary>
+    private FullScreenCaption? _fullScreenCaption;
+
+    /// <summary>Discord 12-08: the pointer hides when it rests in full screen (FullScreenPointerIdle).</summary>
+    private FullScreenPointerIdle? _pointerIdle;
+
+    /// <summary>Tests drive the pointer's idle timer.</summary>
+    internal FullScreenPointerIdle? PointerIdle => _pointerIdle;
+
+    private void OnExitFullScreenClick(object? sender, RoutedEventArgs e)
+    {
+        if (WindowState == WindowState.FullScreen) ToggleFullScreen();
+    }
+
+    /// <summary>The same close as the title bar's button: close to tray when that is on.</summary>
+    private void OnFullScreenCloseClick(object? sender, RoutedEventArgs e) => Close();
 
     private void ToggleFullScreen()
     {
@@ -2379,14 +3144,15 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// nothing else would un-hide it). The same condition feeds the lyrics VM's
     /// fullscreen flag, which gates the opt-in focus dimming. Runs off both the
     /// WindowState observer and the IsLyricsViewActive handler so every path lands on
-    /// the same answer.
+    /// the same answer. "Hide sidebar until hover" (GitHub #233) hides it on every page.
     /// </summary>
     private void UpdateImmersiveLyricsState()
     {
         if (DataContext is not MainWindowViewModel vm) return;
         var immersive = WindowState == WindowState.FullScreen && vm.IsLyricsViewActive;
-        if (vm.IsSidebarHidden != immersive)
-            vm.IsSidebarHidden = immersive;
+        var hidden = immersive || vm.Settings.SidebarAutoHide;
+        if (vm.IsSidebarHidden != hidden)
+            vm.IsSidebarHidden = hidden;
         if (vm.Lyrics.IsFullScreenPageActive != immersive)
             vm.Lyrics.IsFullScreenPageActive = immersive;
     }
@@ -2508,6 +3274,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// <summary>Re-applies the selection class to the realized rows (they are recycled).</summary>
     private void SyncQueueSelectionVisuals(ListBox listBox)
     {
+        // One selected row is a quiet fill, two or more have the outline, as in the song lists.
+        listBox.Classes.Set(TrackListKeys<Track>.MultiClass, _queueSelection is { Count: > 1 });
+        listBox.Classes.Set(TrackListKeys<Track>.ClickClass, _queueSelection is { IsClickPick: true });
         foreach (var container in listBox.GetRealizedContainers())
             container.Classes.Set(QueueSelectedClass,
                 _queueSelection?.Contains(listBox.IndexFromContainer(container)) == true);
@@ -2537,20 +3306,37 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         }
     }
 
-    private bool IsFocusInQueuePanel() =>
-        _queuePopupPanel is { IsVisible: true } panel
-        && FocusManager?.GetFocusedElement() is Visual focused
-        && (focused == panel || panel.IsVisualAncestorOf(focused));
+    private QueueKeyFocus? _queueKeys;
+
+    /// <summary>
+    /// The queue panel's keys (Ctrl+A, Delete, Escape) and selection are what the keyboard
+    /// addresses (GitHub #207): focus is in the panel, or it was clicked last (header
+    /// included; island clicks since don't count), or the page under it is Lyrics or the
+    /// Visualizer, which have nothing of their own to select. Never under the Settings sheet.
+    /// </summary>
+    private bool IsQueueKeyTarget() =>
+        DataContext is MainWindowViewModel { IsSettingsModalOpen: false } vm
+        && _queueKeys?.IsKeyTarget(pageHasNothingToSelect: vm.IsLyricsViewActive || vm.CurrentView is VisualizerViewModel) == true;
 
     /// <summary>Page shortcuts (Ctrl+A, Escape) stay off the page while the Settings sheet
-    /// covers it or the queue panel holds focus; the sheet and panel handle those keys.</summary>
+    /// covers it or the queue panel takes the keys; the sheet and panel handle those keys.</summary>
     bool IPageKeyOverlayHost.IsOverlayCapturingKeys =>
-        DataContext is MainWindowViewModel { IsSettingsModalOpen: true } || IsFocusInQueuePanel();
+        DataContext is MainWindowViewModel { IsSettingsModalOpen: true } || IsQueueKeyTarget();
 
     private void OnQueueKeyDown(object? sender, KeyEventArgs e)
     {
+        // GitHub #325: Escape during a row drag cancels it: the rows go back, nothing moves and the
+        // selection stays. It used to clear the selection under the drag (or close the panel), and
+        // the drop then moved the held row alone, not the block the card showed.
+        if (e.Key == Key.Escape && _queueDragActive)
+        {
+            _queuePendingCollapseRow = -1;
+            ResetQueueDragState();
+            e.Handled = true;
+            return;
+        }
         if (DataContext is not MainWindowViewModel vm || _queueSelection is not { } selection) return;
-        if (e.Source is TextBox || !IsFocusInQueuePanel()) return;
+        if (e.Source is TextBox || !IsQueueKeyTarget()) return;
 
         if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
         {
@@ -2587,6 +3373,13 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     // - No DragDrop.DoDragDrop. All tracking is via PointerPressed/Moved/Released on the row Border.
     // - Pointer capture is taken only AFTER the user crosses the movement threshold, so single
     //   clicks and double-taps continue to work normally for selection/play.
+    // - The row only takes the press. Moves and the release are handled on the list (wired in
+    //   OnLoaded), which also holds the capture: the edge scroll (GitHub #246) parks the pressed
+    //   row's container or hands it another song, so a capture on the row would go with it.
+    // - GitHub #246: a row of a multi-selection lifts the whole selection out (all its rows
+    //   hide, the rest close up and open one gap the block's size) and the card carries a
+    //   count; holding the card at the list's top or bottom edge scrolls it, as the mini
+    //   player's queue and the band selection do.
 
     private const double QueueDragThreshold = 6.0;
 
@@ -2597,6 +3390,21 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// finds the first copy of a track queued twice (GitHub #85).</summary>
     private Control? _queueDragRow;
     private double _queueDragRowOffsetY;
+    private double _queueDragRowHeight;
+    /// <summary>The row a press landed on, for the click that collapses a multi-selection.</summary>
+    private Control? _queuePressedRow;
+    /// <summary>GitHub #246: the selected rows the drag carries (ascending, the playing row left
+    /// out), or null for a one-row drag; re-read when the dragged row's index shifts.</summary>
+    private int[]? _queueDragBlock;
+    private int _queueDragBlockSource = -1;
+    /// <summary>GitHub #325: how far the card reaches above the held row (the carried rows
+    /// before it in the queue): the card's top is the held row's top less this.</summary>
+    private double _queueDragCardLead;
+    /// <summary>Last pointer Y in the list's coordinates, and the card's top in the wrapper's.</summary>
+    private double _queueDragPointerY;
+    private double _queueDragCardTop;
+    private bool _queueDragFrameQueued;
+    private long _queueDragLastFrameTicks;
     private LiquidReorder? _queueLiquid;
 
     /// <summary>The dragged row's current queue index, read from its container (which
@@ -2619,7 +3427,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             var listBox = this.FindControl<ListBox>("QueuePopupListBox");
             var preview = this.FindControl<Border>("QueueDragPreview");
             if (listBox == null || preview == null) return null;
-            return _queueLiquid = new LiquidReorder(this, listBox, preview, () => preview.DataContext = null);
+            return _queueLiquid = new LiquidReorder(this, listBox, preview, () =>
+            {
+                preview.DataContext = null;
+                ClearQueueDragCardRows();
+            });
         }
     }
 
@@ -2632,6 +3444,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
         // A new press lands before the last drop's glide finished: commit it now.
         QueueLiquid?.FinishNow();
+        _queuePressedRow = rowControl;
 
         // GitHub #85: Ctrl / Shift presses only change the selection (no drag, and the
         // ListBox's own single selection is left alone). A plain press on a row of a
@@ -2669,12 +3482,15 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         _queueDragActive = false;
     }
 
-    private void OnQueueItemPointerMoved(object? sender, PointerEventArgs e)
+    /// <summary>Moves on the list (bubbled from the pressed row, or captured by the list).</summary>
+    private void OnQueueDragListMoved(object? sender, PointerEventArgs e)
     {
-        if (_queueDragTrack == null || QueueLiquid is not { IsSettling: false } liquid) return;
-        if (sender is not Control rowControl) return;
+        if (_queueDragTrack == null || _queueDragRow is not { } rowControl
+            || QueueLiquid is not { IsSettling: false } liquid) return;
+        if (sender is not ListBox listBox) return;
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         if (DataContext is not MainWindowViewModel vm) return;
+        if (this.FindControl<Grid>("QueueListWrapper") is not { } wrapper) return;
 
         var pos = e.GetPosition(this);
         if (!_queueDragActive)
@@ -2683,75 +3499,223 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 Math.Abs(pos.Y - _queueDragStartPos.Y) < QueueDragThreshold)
                 return;
 
-            StartQueueDrag(rowControl, e, liquid);
+            if (!StartQueueDrag(rowControl, listBox, wrapper, e, liquid, vm.Player)) return;
         }
 
-        var wrapper = this.FindControl<Grid>("QueueListWrapper");
-        var listBox = this.FindControl<ListBox>("QueuePopupListBox");
-        if (wrapper == null || listBox == null) return;
-
-        // Re-resolved every move: a track transition (UpNext.RemoveAt(0)) or a radio refill
-        // can shift the dragged track mid-drag.
-        liquid.SourceIndex = QueueDragSourceIndex(vm.Player, listBox);
-        var cardTop = e.GetPosition(wrapper).Y - _queueDragRowOffsetY;
-        liquid.MoveCardTo(cardTop);
-        var target = LiquidReorder.NearestSlot(listBox, wrapper, cardTop + rowControl.Bounds.Height / 2);
-        if (target >= 0) liquid.TargetIndex = target;
+        _queueDragPointerY = e.GetPosition(listBox).Y;
+        _queueDragCardTop = e.GetPosition(wrapper).Y - _queueDragRowOffsetY;
+        UpdateQueueDragTarget(liquid, vm.Player, listBox, wrapper);
+        liquid.MoveCardTo(_queueDragCardTop - _queueDragCardLead);
+        QueueDragFrameRequest();
     }
 
-    private void OnQueueItemPointerReleased(object? sender, PointerReleasedEventArgs e)
+    /// <summary>
+    /// Source and target from the card's position over the rows as laid out now. Re-resolved
+    /// every move and edge-scroll step: a track transition (UpNext.RemoveAt(0)) or a radio
+    /// refill can shift the dragged track mid-drag.
+    /// </summary>
+    private void UpdateQueueDragTarget(LiquidReorder liquid, PlayerViewModel player, ListBox listBox, Grid wrapper)
     {
+        var source = QueueDragSourceIndex(player, listBox);
+        liquid.SourceIndex = source;
+        if (_queueDragBlock != null && source != _queueDragBlockSource)
+        {
+            _queueDragBlock = QueueDragBlock(player, source);
+            _queueDragBlockSource = source;
+            liquid.SourceRows = _queueDragBlock;
+            _queueDragCardLead = FillQueueDragCard(player, _queueDragBlock, source, liquid.Pitch);
+        }
+        var target = LiquidReorder.NearestSlot(listBox, wrapper, _queueDragCardTop + _queueDragRowHeight / 2);
+        if (target < 0) return;
+        if (_queueDragBlock is { } block)
+        {
+            // The card is the grabbed row; the block lands so that row sits under the card.
+            var rank = Math.Max(0, Array.IndexOf(block, source));
+            liquid.TargetIndex = Math.Clamp(target - rank, 0, Math.Max(0, player.QueueRows.Count - block.Length));
+        }
+        else
+        {
+            liquid.TargetIndex = target;
+        }
+    }
+
+    /// <summary>The selected rows a drag from <paramref name="source"/> carries (ascending,
+    /// without the playing row, which stays put), or null when it moves only its own row.</summary>
+    private int[]? QueueDragBlock(PlayerViewModel player, int source)
+    {
+        if (source < 0 || _queueSelection is not { Count: > 1 } selection || !selection.Contains(source))
+            return null;
+        var rows = selection.Snapshot()
+            .Where(r => r < player.QueueRows.Count && player.GetQueueRowKind(r) != QueueRowKind.Current)
+            .ToArray();
+        return rows.Length > 1 && Array.IndexOf(rows, source) >= 0 ? rows : null;
+    }
+
+    private void OnQueueDragListReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (_queueDragTrack == null && _queuePendingCollapseRow < 0 && _queuePressedRow == null) return;
+        var pressed = _queuePressedRow;
+        _queuePressedRow = null;
         if (_queueDragActive)
         {
             BeginQueueSettle();
+            if (sender is ListBox list && ReferenceEquals(e.Pointer.Captured, list)) e.Pointer.Capture(null);
         }
         else
         {
             ResetQueueDragState();
             // A plain click (no drag) on a row of a multi-selection selects just that row.
             if (_queuePendingCollapseRow >= 0 && _queueSelection is { } selection
-                && sender is Control rowControl
+                && pressed != null
                 && this.FindControl<ListBox>("QueuePopupListBox") is { } listBox
-                && QueueRowIndex(listBox, rowControl) is var row and >= 0)
+                && QueueRowIndex(listBox, pressed) is var row and >= 0)
             {
                 selection.SelectOnly(row);
                 SyncQueueSelectionVisuals(listBox);
             }
         }
         _queuePendingCollapseRow = -1;
-        e.Pointer.Capture(null);
     }
 
-    private void OnQueueItemPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    private void OnQueueDragListCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
+        if (!ReferenceEquals(e.Source, sender) || !_queueDragActive) return;
         // Releasing the capture on drop raises this too; the glide owns cleanup then.
         if (QueueLiquid is { IsSettling: true }) return;
         // Otherwise lost capture is a cancel: restore visuals without performing the move.
         ResetQueueDragState();
     }
 
-    private void StartQueueDrag(Control rowControl, PointerEventArgs e, LiquidReorder liquid)
+    private bool StartQueueDrag(Control rowControl, ListBox listBox, Grid wrapper, PointerEventArgs e,
+        LiquidReorder liquid, PlayerViewModel player)
     {
+        if (this.FindControl<Border>("QueueDragPreview") is not { } preview || _queueDragTrack == null) return false;
+        var source = QueueDragSourceIndex(player, listBox);
+        if (source < 0) return false;
         _queueDragActive = true;
 
-        // Capture the pointer so we keep receiving move/release events even if the cursor
-        // leaves the row's hit area.
-        e.Pointer.Capture(rowControl);
-
-        var wrapper = this.FindControl<Grid>("QueueListWrapper");
-        var listBox = this.FindControl<ListBox>("QueuePopupListBox");
-        var preview = this.FindControl<Border>("QueueDragPreview");
-        if (wrapper == null || listBox == null || preview == null || _queueDragTrack == null) return;
+        // The list holds the capture, so the move/release events keep coming when the pointer
+        // leaves the row, or the row its container (the edge scroll recycles it).
+        e.Pointer.Capture(listBox);
 
         preview.DataContext = _queueDragTrack;
-        var first = listBox.GetRealizedContainers().FirstOrDefault();
+        _queueDragRowHeight = rowControl.Bounds.Height;
+        var first = listBox.GetRealizedContainers().FirstOrDefault(c => c.IsVisible);
         liquid.Pitch = first == null ? 0 : first.Bounds.Height + first.Margin.Top + first.Margin.Bottom;
-        liquid.SourceIndex = liquid.TargetIndex =
-            DataContext is MainWindowViewModel vm ? QueueDragSourceIndex(vm.Player, listBox) : -1;
+        liquid.SourceIndex = source;
+        _queueDragBlock = QueueDragBlock(player, source);
+        _queueDragBlockSource = source;
+        liquid.SourceRows = _queueDragBlock;
+        // Before the first move the block keeps its place (contiguous rows don't shift).
+        liquid.TargetIndex = _queueDragBlock is { } block
+            ? Math.Clamp(source - Array.IndexOf(block, source), 0, Math.Max(0, player.QueueRows.Count - block.Length))
+            : source;
+        if (this.FindControl<Border>("QueueDragCount") is { } badge)
+        {
+            badge.IsVisible = _queueDragBlock != null;
+            if (badge.Child is TextBlock count)
+                count.Text = (_queueDragBlock?.Length ?? 1).ToString(System.Globalization.CultureInfo.CurrentCulture);
+        }
+        _queueDragCardLead = FillQueueDragCard(player, _queueDragBlock, source, liquid.Pitch);
         // Start exactly over the grabbed row so the lift reads as the row rising.
         var rowTop = rowControl.TranslatePoint(new Point(0, 0), wrapper)?.Y
                      ?? e.GetPosition(wrapper).Y - _queueDragRowOffsetY;
-        liquid.Begin(rowTop);
+        _queueDragCardTop = rowTop;
+        _queueDragPointerY = e.GetPosition(listBox).Y;
+        liquid.Begin(rowTop - _queueDragCardLead);
+        return true;
+    }
+
+    /// <summary>
+    /// GitHub #325: the card carries every row of the dragged block, in queue order, stacked at
+    /// the list's row pitch, so each song sits over its own slot of the gap the block opens (only
+    /// the held row showed before, the rest of the gap read as empty space). The held row is the
+    /// card's own (with the count badge); the others are built from QueueDragCardRow around it.
+    /// Rows farther from the held one than the window is tall can never be on screen while the
+    /// pointer is in the window, so they are left out (Ctrl+A on a long queue would build them
+    /// all). Returns how far the card reaches above the held row.
+    /// </summary>
+    private double FillQueueDragCard(PlayerViewModel player, int[]? block, int source, double pitch)
+    {
+        ClearQueueDragCardRows();
+        if (block == null || pitch <= 0
+            || this.FindControl<StackPanel>("QueueDragRows") is not { } stack
+            || this.FindControl<Grid>("QueueDragHeldRow") is not { } held
+            || this.FindControl<Border>("QueueDragPreview")?.Resources["QueueDragCardRow"] is not Avalonia.Controls.Templates.IDataTemplate template)
+            return 0;
+        var rank = Array.IndexOf(block, source);
+        if (rank < 0) return 0;
+        stack.Spacing = Math.Max(0, pitch - held.Height);
+        var reach = (int)Math.Ceiling(Bounds.Height / pitch) + 1;
+        var first = Math.Max(0, rank - reach);
+        var last = Math.Min(block.Length - 1, rank + reach);
+        var rows = player.QueueRows;
+        Control? Build(int k)
+        {
+            if (block[k] >= rows.Count || template.Build(rows[block[k]]) is not { } row) return null;
+            row.DataContext = rows[block[k]];
+            return row;
+        }
+        var above = 0;
+        for (var k = rank - 1; k >= first; k--)
+        {
+            if (Build(k) is not { } row) continue;
+            stack.Children.Insert(0, row);
+            above++;
+        }
+        for (var k = rank + 1; k <= last; k++)
+            if (Build(k) is { } row) stack.Children.Add(row);
+        return above * pitch;
+    }
+
+    /// <summary>Takes the carried rows off the card, leaving the held row.</summary>
+    private void ClearQueueDragCardRows()
+    {
+        if (this.FindControl<StackPanel>("QueueDragRows") is not { } stack) return;
+        for (var i = stack.Children.Count - 1; i >= 0; i--)
+            if (stack.Children[i].Name != "QueueDragHeldRow") stack.Children.RemoveAt(i);
+    }
+
+    private void QueueDragFrameRequest()
+    {
+        if (!_queueDragActive || _queueDragFrameQueued) return;
+        _queueDragFrameQueued = true;
+        _queueDragLastFrameTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        RequestAnimationFrame(QueueDragFrame);
+    }
+
+    /// <summary>GitHub #246: edge scroll while the card is held near the list's top or bottom
+    /// (QueueBandAutoScroll: faster the deeper the pointer is; it stops with the drag).</summary>
+    private void QueueDragFrame(TimeSpan _)
+    {
+        _queueDragFrameQueued = false;
+        if (!_queueDragActive || DataContext is not MainWindowViewModel vm
+            || _queueLiquid is not { IsDragging: true } liquid) return;
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        // Real elapsed time, clamped so a stalled UI thread can't produce one giant jump.
+        var dt = Math.Min((now - _queueDragLastFrameTicks) / (double)System.Diagnostics.Stopwatch.Frequency, 0.1);
+        _queueDragLastFrameTicks = now;
+        if (this.FindControl<ListBox>("QueuePopupListBox") is { } listBox
+            && this.FindControl<Grid>("QueueListWrapper") is { } wrapper
+            && listBox.FindDescendantOfType<ScrollViewer>() is { } scroller)
+        {
+            var delta = QueueBandAutoScroll.Step(_queueDragPointerY, listBox.Bounds.Height, QueueBandEdge, dt);
+            if (delta != 0)
+            {
+                var max = Math.Max(0, scroller.Extent.Height - scroller.Viewport.Height);
+                var next = Math.Clamp(scroller.Offset.Y + delta, 0, max);
+                if (Math.Abs(next - scroller.Offset.Y) > 0.01)
+                {
+                    scroller.Offset = scroller.Offset.WithY(next);
+                    // Realize/arrange the rows at the new offset before measuring off them.
+                    listBox.UpdateLayout();
+                    UpdateQueueDragTarget(liquid, vm.Player, listBox, wrapper);
+                }
+            }
+        }
+        _queueDragFrameQueued = true;
+        RequestAnimationFrame(QueueDragFrame);
     }
 
     /// <summary>Release: glide the card into the open gap; the move commits when it lands.</summary>
@@ -2778,27 +3742,48 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             ResetQueueDragState();
             return;
         }
-        var to = Math.Clamp(liquid.TargetIndex, 0, Math.Max(0, vm.Player.QueueRows.Count - 1));
-        liquid.SourceIndex = from;
-        liquid.TargetIndex = to;
-
-        // GitHub #85: a row dragged out of a multi-selection carries the whole selection
-        // (the card shows only the grabbed row, as on the playlist page). MoveBlockInQueue
-        // takes an INSERTION index: past the source, one further down once the block is
-        // lifted out. The rows' tracks are snapshotted so a queue that shifted during the
-        // glide (a track advancing) skips the move, as the single-row path does.
         var selection = _queueSelection;
         var wasSelected = selection?.Contains(from) == true;
-        var block = wasSelected && selection!.Count > 1 ? selection.Snapshot() : null;
+
+        // GitHub #85: a row dragged out of a multi-selection carries the whole selection.
+        // GitHub #246: the rows were lifted out together (the card shows the grabbed row and
+        // their count) and TargetIndex is where the first of them lands in the list without
+        // them; MoveQueueRows takes an INSERTION index in the current rows, so it is mapped
+        // back. The rows' tracks are snapshotted so a queue that shifted during the glide (a
+        // track advancing) skips the move, as the single-row path does.
+        var block = QueueDragBlock(vm.Player, from);
         var blockTracks = block?.Select(i => vm.Player.QueueRows[i]).ToList();
-        var insertIndex = to > from ? to + 1 : to;
+        int to, insertIndex, landingRow;
+        if (block != null)
+        {
+            var blockAt = Math.Clamp(liquid.TargetIndex, 0, Math.Max(0, vm.Player.QueueRows.Count - block.Length));
+            liquid.SourceRows = block;
+            liquid.TargetIndex = blockAt;
+            insertIndex = LiquidReorder.InsertIndexFor(block, blockAt);
+            // The card is the grabbed row: it lands at its own place in the block.
+            landingRow = blockAt + Math.Max(0, Array.IndexOf(block, from));
+            to = blockAt;
+        }
+        else
+        {
+            to = Math.Clamp(liquid.TargetIndex, 0, Math.Max(0, vm.Player.QueueRows.Count - 1));
+            liquid.SourceRows = null;
+            liquid.TargetIndex = to;
+            insertIndex = to > from ? to + 1 : to;
+            landingRow = to;
+        }
+        liquid.SourceIndex = from;
 
         // The landing spot is the target slot's layout position (its row is sliding away
         // from it), plus the row card's own 1px top margin inside the item.
-        var landing = LiquidReorder.SlotTop(listBox, to, wrapper) is { } top ? top + 1 : liquid.CardY;
+        // GitHub #325: the card reaches above the held row by the carried rows before it.
+        var landing = LiquidReorder.SlotTop(listBox, landingRow, wrapper) is { } top
+            ? top + 1 - _queueDragCardLead
+            : liquid.CardY;
         _queueDragActive = false;
         _queueDragTrack = null;
         _queueDragRow = null;
+        _queueDragBlock = null;
         liquid.Settle(landing, () =>
         {
             // By row (GitHub #134): with Keep Played Songs on, played rows and Up Next rows
@@ -2809,9 +3794,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 var unchanged = Enumerable.Range(0, block.Length)
                     .All(k => block[k] < rows.Count && ReferenceEquals(rows[block[k]], blockTracks[k]));
                 if (!unchanged) return;
-                var moving = block.Where(r => vm.Player.GetQueueRowKind(r) != QueueRowKind.Current).ToArray();
-                var landAt = vm.Player.MoveQueueRows(moving, insertIndex);
-                if (landAt >= 0) selection?.Select(Enumerable.Range(landAt, moving.Length));
+                var landAt = vm.Player.MoveQueueRows(block, insertIndex);
+                if (landAt >= 0) selection?.Select(Enumerable.Range(landAt, block.Length));
             }
             // By reference at the row, not IndexOf: a track queued twice is two rows.
             else if (from != to && from < rows.Count && ReferenceEquals(rows[from], track))
@@ -2830,6 +3814,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         _queueDragActive = false;
         _queueDragTrack = null;
         _queueDragRow = null;
+        _queueDragBlock = null;
+        _queueDragCardLead = 0;
     }
 
     // ── GitHub #88: rubber-band selection ────────────────────────────────────
@@ -3053,36 +4039,35 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             rootPanel.AddHandler(DragDrop.DragLeaveEvent, OnWindowDragLeave, RoutingStrategies.Bubble, handledEventsToo: true);
         }
 
-        // GitHub #71 (3): rows dragged from any library page drop onto the queue popup
-        // to append them. The window handlers above leave in-app payloads alone, so this
-        // list is the one place that reads them here.
+        // GitHub #71 (3): rows dragged from any library page drop onto the queue popup.
+        // GitHub #189: so do files and folders from outside the app, and both land where the
+        // insertion line shows (the window handlers above route them, QueueDropTarget).
         if (this.FindControl<ListBox>("QueuePopupListBox") is { } queueDropTarget)
         {
             DragDrop.SetAllowDrop(queueDropTarget, true);
-            queueDropTarget.AddHandler(DragDrop.DragOverEvent, OnQueueDragOver);
-            queueDropTarget.AddHandler(DragDrop.DropEvent, OnQueueDrop);
+            if (this.FindControl<Border>("QueueDropLine") is { } dropLine)
+            {
+                var popupDrop = new QueueDropTarget(queueDropTarget, dropLine,
+                    row => (DataContext as MainWindowViewModel)?.Player.QueueInsertRowToUpNextIndex(row) ?? 0,
+                    index => (DataContext as MainWindowViewModel)?.Player.UpNextIndexToQueueRow(index) ?? index,
+                    () => DataContext is MainWindowViewModel { Player.IsQueuePopupOpen: true })
+                {
+                    Priority = 1, // the panel sits over the page, the Queue page's list included
+                    AcceptsInternalRows = true,
+                };
+                QueueDropTarget.Register(popupDrop);
+                Closed += (_, _) => QueueDropTarget.Unregister(popupDrop);
+            }
             // GitHub #88 rubber band. handledEventsToo: rows / ListBoxItems handle presses.
             queueDropTarget.AddHandler(PointerPressedEvent, OnQueueBandPressed, RoutingStrategies.Bubble, handledEventsToo: true);
             queueDropTarget.AddHandler(PointerMovedEvent, OnQueueBandMoved, RoutingStrategies.Bubble, handledEventsToo: true);
             queueDropTarget.AddHandler(PointerReleasedEvent, OnQueueBandReleased, RoutingStrategies.Bubble, handledEventsToo: true);
             queueDropTarget.AddHandler(PointerCaptureLostEvent, OnQueueBandCaptureLost, RoutingStrategies.Direct);
+            // Row drag-to-reorder: the row takes the press, the list the rest (GitHub #246).
+            queueDropTarget.AddHandler(PointerMovedEvent, OnQueueDragListMoved, RoutingStrategies.Bubble, handledEventsToo: true);
+            queueDropTarget.AddHandler(PointerReleasedEvent, OnQueueDragListReleased, RoutingStrategies.Bubble, handledEventsToo: true);
+            queueDropTarget.AddHandler(PointerCaptureLostEvent, OnQueueDragListCaptureLost, RoutingStrategies.Direct);
         }
-    }
-
-    private void OnQueueDragOver(object? sender, DragEventArgs e)
-    {
-        if (Helpers.DragFileBehavior.GetDraggedTracks(e.DataTransfer) is not { Count: > 0 }) return;
-        e.DragEffects = DragDropEffects.Copy;
-        e.Handled = true;
-    }
-
-    private void OnQueueDrop(object? sender, DragEventArgs e)
-    {
-        if (Helpers.DragFileBehavior.GetDraggedTracks(e.DataTransfer) is not { Count: > 0 } tracks) return;
-        if (DataContext is not MainWindowViewModel vm) return;
-        e.Handled = true;
-        // The rows land in the open queue list itself: that is the confirmation.
-        vm.Player.AddRangeToQueue(tracks.ToList(), announce: false);
     }
 
     // Backdrop click closes the Settings modal; clicks inside the card are swallowed.
@@ -3095,5 +4080,126 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private void OnSettingsCardTapped(object? sender, TappedEventArgs e)
     {
         e.Handled = true;
+    }
+
+    // ── Artist About pop-up (owner 11-30) ──
+    // The Settings sheet's way of showing a sheet, on its scrim: the same live blur and stand-in
+    // (the Hole is this card's frost while it is up), the same retake hold while its text scrolls,
+    // the same SheetCover notices to what lies under it, the same 140 ms fade and scale.
+
+    private void InitializeArtistAboutSheet()
+    {
+        _aboutOverlay = this.FindControl<Border>("ArtistAboutOverlay");
+        _aboutSheet = this.FindControl<Panel>("ArtistAboutSheet");
+        _aboutCard = this.FindControl<Border>("ArtistAboutCard");
+        _aboutGlass = this.FindControl<Controls.GlassPanel>("ArtistAboutGlass");
+        _aboutView = this.FindControl<ArtistAboutSheetView>("ArtistAboutView");
+        if (_aboutCard != null) _settingsScrim?.HoldRetakesWhileScrolling(_aboutCard);
+        if (_aboutOverlay != null)
+            _aboutOverlay.SizeChanged += (_, e) => SizeArtistAboutSheet(e.NewSize.Height);
+    }
+
+    /// <summary>At most 80 % of the window's height (and inside its 24 px margins); the text scrolls
+    /// inside the card past that.</summary>
+    internal static double ArtistAboutMaxHeight(double windowHeight) =>
+        Math.Max(0, Math.Min(windowHeight * 0.8, windowHeight - 48));
+
+    private void SizeArtistAboutSheet(double height)
+    {
+        if (_aboutSheet != null && height > 0) _aboutSheet.MaxHeight = ArtistAboutMaxHeight(height);
+    }
+
+    private void OnArtistAboutPageChanged(MainWindowViewModel vm)
+    {
+        if (_aboutOverlay == null || _aboutView == null) return;
+        if (vm.ArtistAboutPage is { } page)
+        {
+            var reopened = _aboutOverlay.IsVisible;
+            _aboutView.DataContext = page;
+            _aboutView.ResetScroll();
+            if (!reopened) _aboutFocusReturn = FocusManager?.GetFocusedElement();
+            if (_settingsScrim != null) _settingsScrim.Hole = _aboutGlass;
+            SizeArtistAboutSheet(_aboutOverlay.Bounds.Height > 0 ? _aboutOverlay.Bounds.Height : Bounds.Height);
+            _aboutOverlay.IsVisible = true;
+            SetSettingsScrim(visible: true, opacity: null);
+            RevealArtistAboutSheet();
+            return;
+        }
+
+        // Mirror of the open, then out of the tree once the 140 ms transitions have played.
+        var closeEpoch = ++_aboutSheetEpoch;
+        if (!vm.IsSettingsModalOpen) SetSettingsScrim(visible: null, opacity: 0);
+        SetArtistAboutSheet(shown: false);
+        if (_aboutFocusReturn is Visual { IsEffectivelyVisible: true } back && back.IsAttachedToVisualTree())
+            (back as IInputElement)?.Focus();
+        _aboutFocusReturn = null;
+        Avalonia.Threading.DispatcherTimer.RunOnce(() =>
+        {
+            if (closeEpoch != _aboutSheetEpoch || DataContext is not MainWindowViewModel m || m.IsArtistAboutOpen) return;
+            if (_aboutOverlay != null) _aboutOverlay.IsVisible = false;
+            _aboutGlass?.ReleaseBackdropCopy(); // as the Settings card's frost
+            // A closed pop-up holds no page (the page may leave the history and be disposed).
+            if (_aboutView != null) _aboutView.DataContext = null;
+            if (!m.IsSettingsModalOpen)
+            {
+                SetSettingsScrim(visible: false, opacity: null);
+                _settingsScrim?.Release();
+                if (_settingsScrim != null) _settingsScrim.Hole = _settingsGlass;
+            }
+        }, TimeSpan.FromMilliseconds(150));
+    }
+
+    /// <summary>RevealSettingsSheet for the About pop-up: waits for the scrim (at most its budget,
+    /// normally a frame), then fades the scrim in and plays the card's entrance. A close in the
+    /// meantime wins.</summary>
+    private async void RevealArtistAboutSheet()
+    {
+        try
+        {
+            var epoch = ++_aboutSheetEpoch;
+            if (_settingsScrim is { HasSnapshot: false } scrim)
+                await scrim.PrepareAsync();
+            else
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Render);
+            if (epoch != _aboutSheetEpoch || DataContext is not MainWindowViewModel { IsArtistAboutOpen: true })
+                return;
+            SetSettingsScrim(visible: null, opacity: 1);
+            SetArtistAboutSheet(shown: true);
+            _aboutView?.FocusContent();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[MainWindow] About pop-up reveal failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Card fade/scale and its frost's, together (SetSettingsSheet's pair).</summary>
+    private void SetArtistAboutSheet(bool shown)
+    {
+        var scale = Avalonia.Media.Transformation.TransformOperations.Parse(shown ? "scale(1)" : "scale(0.96)");
+        if (_aboutCard != null)
+        {
+            _aboutCard.Opacity = shown ? 1 : 0;
+            _aboutCard.RenderTransform = scale;
+        }
+        if (_aboutGlass != null)
+        {
+            _aboutGlass.Fade = shown ? 1 : 0;
+            _aboutGlass.RenderTransform = scale;
+        }
+    }
+
+    // A click on the blurred app around the pop-up closes it; clicks in the card are its own
+    // (OnSettingsCardTapped).
+    private void OnArtistAboutBackdropTapped(object? sender, TappedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm) vm.CloseArtistAboutCommand.Execute(null);
+    }
+
+    /// <summary>The View menu's "View Options" row (Songs): the menu closes before the row's
+    /// command opens the dialog, or it would stay open behind it.</summary>
+    private void OnSongsViewOptionsRowClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (this.FindControl<Button>("ViewMenuButton")?.Flyout is { } flyout) flyout.Hide();
     }
 }

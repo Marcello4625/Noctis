@@ -83,6 +83,75 @@
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
 
+        <!-- Duplicates | Link & Save Space: the artist page's segmented switch, its pill sliding
+             to the pick, as in the other pop-ups (owner 12-18). -->
+        <StyleInclude Source="avares://Noctis/Views/SegmentedPillStyles.axaml" />
+
+        <!-- Link & Save Space (owner 12-17, design A): each pair of releases is one card, the
+             release that gives up its files on the left, the one that keeps them on the right.
+             The card is drawn by its rows (the list is flat and virtualized), each 66px as in
+             the other mode: the header has the card's top corners and the gap above it, the
+             last song its bottom corners. -->
+        <Style Selector="ToggleButton.lk-row">
+            <Setter Property="Height" Value="66" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="CornerRadius" Value="0" />
+            <Setter Property="UseLayoutRounding" Value="True" />
+            <Setter Property="Background" Value="{DynamicResource PillFieldBackground}" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border x:Name="RowCard" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"
+                            BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}" BorderThickness="0,1,0,0" Padding="18,0">
+                        <ContentPresenter x:Name="RowContent" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          VerticalContentAlignment="Center" HorizontalContentAlignment="Stretch" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="ToggleButton.lk-row.last">
+            <Setter Property="CornerRadius" Value="0,0,20,20" />
+        </Style>
+        <Style Selector="ToggleButton.lk-row:pointerover">
+            <Setter Property="Background" Value="{DynamicResource PillFieldBackgroundPointerOver}" />
+        </Style>
+        <Style Selector="ToggleButton.lk-row:focus-visible /template/ Border#RowCard">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentColorBrush}" />
+            <Setter Property="BorderThickness" Value="1.5" />
+        </Style>
+        <Style Selector="Border.lk-check">
+            <Setter Property="Width" Value="20" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="BorderThickness" Value="1.5" />
+            <Setter Property="BorderBrush" Value="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="ToggleButton.lk-row:checked Border.lk-check">
+            <Setter Property="Background" Value="{DynamicResource AccentColorBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentColorBrush}" />
+        </Style>
+        <Style Selector="TextBlock.lk-label">
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        </Style>
+        <Style Selector="TextBlock.lk-quality">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Opacity" Value="0.6" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        </Style>
+        <!-- A narrow window: the copy that goes stands under the song's title, not in its own column. -->
+        <Style Selector="Grid.narrow StackPanel.lk-gone">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="TextBlock.lk-gone-inline">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="Grid.narrow TextBlock.lk-gone-inline">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+
         <!-- Footer status, as the editor's change summary. -->
         <Style Selector="TextBlock.df-status">
             <Setter Property="FontSize" Value="12.5" />
@@ -98,14 +167,14 @@
          stays bounded so the group list virtualizes. -->
     <controls:PillDialogHost>
 
-    <Grid Width="720" MaxHeight="700" RowDefinitions="Auto,*,Auto">
+    <Grid x:Name="DialogCard" Width="720" MaxHeight="700" RowDefinitions="Auto,Auto,*,Auto">
 
         <!-- Header: title, the one-line how-to, and Rescan where the editor has Find online. -->
         <Border Grid.Row="0"
                 Padding="28,22,28,16"
                 BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
                 BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="56,16,*,Auto">
+            <Grid ColumnDefinitions="56,16,*,Auto,Auto">
                 <Border Grid.Column="0" Width="56" Height="56" CornerRadius="18" Classes="pill-well">
                     <controls:LineIcon x:Name="HeaderIcon" Data="{DynamicResource LineDuplicates}" Width="22" Height="22" Opacity="0.6"
                               HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -113,15 +182,18 @@
 
                 <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Text="{loc:T DuplicateFinder.FindDuplicates}" FontSize="18" FontWeight="Bold" />
-                    <TextBlock Text="{loc:T DuplicateFinder.Hint}"
+                    <TextBlock Text="{loc:T DuplicateFinder.Hint}" IsVisible="{Binding IsDuplicatesMode}"
+                               FontSize="13" Opacity="0.7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{loc:T DuplicateFinder.LinkHint}" IsVisible="{Binding IsLinkMode}"
                                FontSize="13" Opacity="0.7" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
 
                 <Button Grid.Column="3"
                         Classes="pill-secondary df-header-action"
                         BorderThickness="1.5"
-                        MinHeight="36"
-                        Padding="16,0"
+                        Height="34"
+                        MinHeight="0"
+                        Padding="14,0"
                         FontSize="12.5"
                         VerticalAlignment="Center"
                         Command="{Binding RescanCommand}">
@@ -146,45 +218,80 @@
                         <TextBlock Text="{loc:T DuplicateFinder.Rescan}" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>
+                <!-- Owner 12-12: the other pop-ups' header buttons. Delete keeps its words and the
+                     count (it trashes files; a bare check would not say so), as a red pill as tall
+                     as the round X. It still asks before anything is trashed. -->
+                <StackPanel x:Name="HeaderActions" Grid.Column="4" Orientation="Horizontal" Spacing="8"
+                            Margin="8,0,0,0" VerticalAlignment="Center">
+                    <Button x:Name="DeleteButton"
+                            Classes="pill-primary"
+                            Height="34" MinHeight="0" Padding="14,0" FontSize="12.5"
+                            VerticalAlignment="Center"
+                            Command="{Binding DeleteSelectedCommand}"
+                            IsVisible="{Binding IsDuplicatesMode}"
+                            IsEnabled="{Binding HasSelection}">
+                        <TextBlock>
+                            <Run Text="{loc:T DuplicateFinder.Delete}" /><Run Text=" " /><Run Text="{Binding SelectedCount}" />
+                        </TextBlock>
+                    </Button>
+                    <!-- Link & Save Space: the same pill, "Link 14"; it asks before anything is trashed. -->
+                    <Button x:Name="LinkButton"
+                            Classes="pill-primary"
+                            Height="34" MinHeight="0" Padding="14,0" FontSize="12.5"
+                            VerticalAlignment="Center"
+                            Command="{Binding LinkSelectedCommand}"
+                            IsVisible="{Binding IsLinkMode}"
+                            IsEnabled="{Binding HasSelection}">
+                        <TextBlock>
+                            <Run Text="{loc:T DuplicateFinder.Link}" /><Run Text=" " /><Run Text="{Binding SelectedCount}" />
+                        </TextBlock>
+                    </Button>
+                    <Button x:Name="CloseButton" Classes="pill-secondary pill-round"
+                            Command="{Binding CloseCommand}"
+                            ToolTip.Tip="{loc:T DuplicateFinder.Close}"
+                            AutomationProperties.Name="{loc:T DuplicateFinder.Close}">
+                        <Path Classes="pill-glyph" Data="M3.5,3.5 L12.5,12.5 M12.5,3.5 L3.5,12.5"
+                              Stroke="{Binding $parent[Button].Foreground}" />
+                    </Button>
+                </StackPanel>
             </Grid>
         </Border>
 
-        <!-- Footer: group count on the left, Close / Delete N on the right (the editor's
-             Cancel / Save). Delete still asks before anything is trashed. -->
-        <Border Grid.Row="2"
-                Padding="28,14"
-                BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
-                BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="*,Auto,Auto">
-                <TextBlock Grid.Column="0" Classes="df-status" Text="{Binding StatusMessage}"
-                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0" />
-                <Button Grid.Column="1"
-                        Classes="pill-secondary"
-                        Content="{loc:T DuplicateFinder.Close}"
-                        Command="{Binding CloseCommand}"
-                        MinWidth="108"
-                        Margin="0,0,10,0" />
-                <Button Grid.Column="2"
-                        Classes="pill-primary"
-                        Command="{Binding DeleteSelectedCommand}"
-                        IsEnabled="{Binding HasSelection}"
-                        MinWidth="108">
-                    <TextBlock>
-                        <Run Text="{loc:T DuplicateFinder.Delete}" /><Run Text=" " /><Run Text="{Binding SelectedCount}" />
-                    </TextBlock>
-                </Button>
-            </Grid>
-        </Border>
+        <!-- Under the list: only what a delete did ("Deleting…", "Deleted 768 files"); owner
+             12-12, no "516 groups" line and no footer buttons. -->
+        <!-- Discord (Halil, 12-13): Duplicates (as it always was, first) | Link & Save Space, and in
+             the second what the ticked songs free. -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,12,*" Margin="28,14,28,0">
+            <Border Grid.Column="0" Classes="seg-track" HorizontalAlignment="Left" VerticalAlignment="Center">
+                <controls:SlidingPillStrip Spacing="2">
+                    <RadioButton x:Name="DuplicatesModeSeg" Classes="seg" GroupName="DuplicateFinderMode"
+                                 Content="{loc:T DuplicateFinder.ModeDuplicates}"
+                                 AutomationProperties.Name="{loc:T DuplicateFinder.ModeDuplicates}"
+                                 IsChecked="{Binding IsDuplicatesMode, Mode=TwoWay}" />
+                    <RadioButton x:Name="LinkModeSeg" Classes="seg" GroupName="DuplicateFinderMode"
+                                 Content="{loc:T DuplicateFinder.ModeLink}"
+                                 AutomationProperties.Name="{loc:T DuplicateFinder.ModeLink}"
+                                 IsChecked="{Binding IsLinkMode, Mode=TwoWay}" />
+                </controls:SlidingPillStrip>
+            </Border>
+            <TextBlock x:Name="LinkSummaryText" Grid.Column="2" Classes="df-status" Text="{Binding LinkSummary}"
+                       IsVisible="{Binding IsLinkMode}"
+                       HorizontalAlignment="Right" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        </Grid>
+
+        <TextBlock x:Name="StatusText" Grid.Row="3" Classes="df-status" Text="{Binding ResultMessage}"
+                   Margin="28,4,28,18" TextTrimming="CharacterEllipsis"
+                   IsVisible="{Binding ResultMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
         <!-- Scanning, or nothing found: say so where the list would be. -->
-        <TextBlock Grid.Row="1"
+        <TextBlock Grid.Row="2"
                    Text="{Binding ListMessage}"
                    IsVisible="{Binding !HasGroups}"
                    FontSize="13" Opacity="0.5"
                    HorizontalAlignment="Center" VerticalAlignment="Center"
                    Margin="28,48" />
 
-        <ScrollViewer Grid.Row="1"
+        <ScrollViewer Grid.Row="2"
                       IsVisible="{Binding HasGroups}"
                       HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
                       Padding="28,0,28,8">
@@ -253,6 +360,100 @@
                                         </StackPanel>
                                     </Border>
                                 </Panel>
+                            </Grid>
+                        </ToggleButton>
+                    </DataTemplate>
+                    <!-- Link & Save Space: the two releases. Left gives up its files, right keeps them. -->
+                    <DataTemplate DataType="vm:DuplicateFinderViewModel+LinkPair">
+                        <Border Height="58" Margin="0,8,0,0" CornerRadius="20,20,0,0" Padding="18,4" UseLayoutRounding="True"
+                                Background="{DynamicResource PillFieldBackground}">
+                            <Grid ColumnDefinitions="*,12,34,12,*">
+                                <Grid Grid.Column="0" ColumnDefinitions="42,12,*,Auto">
+                                    <Border Width="42" Height="42" CornerRadius="8" ClipToBounds="True"
+                                            Background="{DynamicResource PillFieldBackgroundFocused}">
+                                        <Panel>
+                                            <controls:LineIcon Data="{StaticResource MenuLineAlbum}" Width="16" Height="16" Opacity="0.5"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                               IsVisible="{Binding !Gone.HasCover}" />
+                                            <controls:CachedImage SourcePath="{Binding Gone.CoverPath}" DecodeWidth="128"
+                                                                  Stretch="UniformToFill" IsVisible="{Binding Gone.HasCover}" />
+                                        </Panel>
+                                    </Border>
+                                    <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                                        <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.GivesUpFile}"
+                                                   Foreground="{DynamicResource ErrorTextBrush}" />
+                                        <TextBlock Text="{Binding Gone.Name}" FontSize="14.5" FontWeight="Bold"
+                                                   TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Gone.Name}" />
+                                    </StackPanel>
+                                </Grid>
+                                <Button Grid.Column="2" Classes="pill-secondary pill-round lk-swap"
+                                        Command="{Binding $parent[Window].((vm:DuplicateFinderViewModel)DataContext).SwapPairCommand}"
+                                        CommandParameter="{Binding}" VerticalAlignment="Center"
+                                        ToolTip.Tip="{Binding SwapName}" AutomationProperties.Name="{Binding SwapName}">
+                                    <Viewbox Width="17" Height="17">
+                                        <Path Width="24" Height="24" Data="M4,8 H19 M15,4 L19,8 L15,12 M20,16 H5 M9,12 L5,16 L9,20"
+                                              Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="2"
+                                              StrokeLineCap="Round" StrokeJoin="Round" />
+                                    </Viewbox>
+                                </Button>
+                                <Grid Grid.Column="4" ColumnDefinitions="42,12,*,Auto">
+                                    <Border Width="42" Height="42" CornerRadius="8" ClipToBounds="True"
+                                            Background="{DynamicResource PillFieldBackgroundFocused}">
+                                        <Panel>
+                                            <controls:LineIcon Data="{StaticResource MenuLineAlbum}" Width="16" Height="16" Opacity="0.5"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                               IsVisible="{Binding !Kept.HasCover}" />
+                                            <controls:CachedImage SourcePath="{Binding Kept.CoverPath}" DecodeWidth="128"
+                                                                  Stretch="UniformToFill" IsVisible="{Binding Kept.HasCover}" />
+                                        </Panel>
+                                    </Border>
+                                    <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                                        <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.KeepsFile}"
+                                                   Foreground="{DynamicResource SuccessTextBrush}" />
+                                        <TextBlock Text="{Binding Kept.Name}" FontSize="14.5" FontWeight="Bold"
+                                                   TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Kept.Name}" />
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="3" Text="{Binding CountText}" FontSize="11.5" Opacity="0.55"
+                                               Margin="10,0,0,0" VerticalAlignment="Center" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                    <!-- One song under them: what goes on the left, what stays on the right. Ticked =
+                         link it and free the space. -->
+                    <DataTemplate DataType="vm:DuplicateFinderViewModel+LinkRow">
+                        <ToggleButton Classes="lk-row" Classes.last="{Binding IsLast}" IsChecked="{Binding Link}"
+                                      AutomationProperties.Name="{Binding Title}">
+                            <Grid ColumnDefinitions="*,12,34,12,*">
+                                <Grid Grid.Column="0" ColumnDefinitions="20,12,*,Auto" Background="Transparent" ToolTip.Tip="{Binding RemovedPath}">
+                                    <Border Classes="lk-check">
+                                        <controls:LineIcon Data="{StaticResource MenuLineCheck}" Width="12" Height="12" IsVisible="{Binding Link}"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource AccentForegroundBrush}" />
+                                    </Border>
+                                    <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center" Classes.df-dim="{Binding KeepBoth}">
+                                        <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Classes="lk-quality lk-gone-inline" Text="{Binding RemovedQuality}" />
+                                        <!-- Why it starts unticked. -->
+                                        <TextBlock Text="{Binding Note}" IsVisible="{Binding HasNote}" FontSize="11.5" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource AccentColorBrush}" TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding Note}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="3" Classes="lk-gone" Spacing="1" Width="196" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                Classes.df-dim="{Binding KeepBoth}">
+                                        <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.Removed}" IsVisible="{Binding Link}"
+                                                   Foreground="{DynamicResource ErrorTextBrush}" />
+                                        <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.Kept}" IsVisible="{Binding KeepBoth}" />
+                                        <TextBlock Classes="lk-quality" Text="{Binding RemovedQuality}" />
+                                    </StackPanel>
+                                </Grid>
+                                <StackPanel Grid.Column="4" Spacing="1" VerticalAlignment="Center" Classes.df-dim="{Binding KeepBoth}"
+                                            Background="Transparent" ToolTip.Tip="{Binding KeptPath}">
+                                    <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.Kept}" IsVisible="{Binding Link}"
+                                               Foreground="{DynamicResource SuccessTextBrush}" />
+                                    <TextBlock Classes="lk-label" Text="{loc:T DuplicateFinder.Kept}" IsVisible="{Binding KeepBoth}" />
+                                    <TextBlock Classes="lk-quality" Text="{Binding KeptQuality}" />
+                                </StackPanel>
                             </Grid>
                         </ToggleButton>
                     </DataTemplate>

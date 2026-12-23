@@ -13,7 +13,7 @@ namespace Noctis.ViewModels;
 /// <summary>
 /// ViewModel for the flat "Songs" view — shows all tracks in a sortable table.
 /// </summary>
-public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDisposable
+public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDisposable, ITrackSelectionActions
 {
     private readonly ILibraryService _library;
     private readonly PlayerViewModel _player;
@@ -22,10 +22,23 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
     private readonly SettingsViewModel? _settings;
 
     private List<Track> _allTracks = new();
+    /// <summary>The library's songs this list was last filled from (the view keeps its
+    /// Ctrl-selection to these across a refill, GitHub #225).</summary>
+    internal IReadOnlyList<Track> AllTracks => _allTracks;
+
+    /// <summary>The library's songs this list shows (null: all of them). GitHub #281: a
+    /// Statistics format list (<see cref="FormatSongsViewModel"/>) is this page narrowed to
+    /// one format, or to the lossy songs.</summary>
+    protected Func<Track, bool>? Scope { get; init; }
     private string _currentFilter = string.Empty;
     private int _filterGeneration;
+    /// <summary>The newest request's lyric-index wait. A newer request cancels the older one's,
+    /// which otherwise held a thread-pool thread on the index gate for the whole first build and
+    /// then filtered a result that was thrown away (one per search change while it indexed).</summary>
+    private CancellationTokenSource? _lyricsRefreshCts;
     private DispatcherTimer? _searchDebounce;
     private EventHandler? _libraryUpdatedHandler;
+    private EventHandler? _favoritesChangedHandler;
     private EventHandler? _viewStateLoadedHandler;
     private bool _isDirty = true;
 
@@ -43,6 +56,16 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
     /// <summary>Quality filter for the top-bar chips: "All", "Lossless" or "HiRes".</summary>
     [ObservableProperty] private string _qualityFilter = "All";
 
+    /// <summary>Search the lyrics too, or only them (Discord, Cosmo 11-08); set from the search
+    /// pill's lyrics button. Session-only, like the search text.</summary>
+    [ObservableProperty] private LyricsSearchMode _lyricsSearchMode = LyricsSearchMode.Off;
+
+    /// <summary>Tests point this at their own index; the app uses <see cref="LyricsSearchIndex.Shared"/>.</summary>
+    internal LyricsSearchIndex? LyricsIndexOverride { get; set; }
+
+    /// <summary>Rows showing a lyric snippet now, cleared when the next result lands.</summary>
+    private readonly List<Track> _snippetTracks = new();
+
     /// <summary>"2,144 songs · 138 hours" line for the top bar; reflects the current filters.</summary>
     [ObservableProperty] private string _summaryText = string.Empty;
 
@@ -57,10 +80,14 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
     /// runs ahead of it by the debounce) plus the quality/favorites narrowing. The view resets
     /// its scroll only when this changes, so a library reload of the same results keeps its place.
     /// </summary>
-    internal string FilterKey => $"{_currentFilter}\n{QualityFilter}\n{ShowOnlyFavorites}";
+    internal string FilterKey => $"{_currentFilter}\n{QualityFilter}\n{ShowOnlyFavorites}\n{LyricsSearchMode}";
 
     /// <summary>Saved scroll offset for restoring position after navigation.</summary>
     public double SavedScrollOffset { get; set; }
+
+    /// <summary>The song the page was opened for by the "Playing from …" link (Discord 11-24,
+    /// sina): the view glides it into view, washes it once and clears this.</summary>
+    [ObservableProperty] private Guid? _revealTrackId;
 
     /// <summary>Tracks currently Ctrl-selected in the view. Set by code-behind.</summary>
     public List<Track> CtrlSelectedTracks { get; set; } = new();
@@ -106,6 +133,19 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
                 Dispatcher.UIThread.Post(() => UiStallWatchdog.Time("SongsRefresh", Refresh));
         };
         _library.LibraryUpdated += _libraryUpdatedHandler;
+
+        // "Only favorites" follows the hearts (raised with no LibraryUpdated): a song taken
+        // out of Favorites stayed listed and counted until the next library change, and one
+        // favourited elsewhere never showed up. Same rule as the Favorites page.
+        _favoritesChangedHandler = (_, _) =>
+        {
+            if (!ShowOnlyFavorites) return;
+            if (_isActive)
+                Dispatcher.UIThread.Post(() => ApplyFilterAndSort());
+            else
+                _isDirty = true;
+        };
+        _library.FavoritesChanged += _favoritesChangedHandler;
 
         // A counted play raises no LibraryUpdated (see HomeViewModel.OnPlayCounted): the row's
         // Plays cell ticked up live but a Plays sort never re-ranked (Discord, Andre 10-28).
@@ -172,12 +212,22 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             _searchDebounce.Tick += (_, _) =>
             {
                 _searchDebounce.Stop();
-                ApplyFilter(SearchText);
+                // Already applied when ApplyFilter set it (the top bar's search): applying it
+                // again rebuilt and replaced the whole list a second time.
+                if (SearchText != _currentFilter)
+                    ApplyFilter(SearchText);
             };
         }
 
         _searchDebounce.Stop();
         _searchDebounce.Start();
+    }
+
+    partial void OnLyricsSearchModeChanged(LyricsSearchMode value)
+    {
+        // Without a query the mode changes nothing on screen; the next search uses it.
+        if (!string.IsNullOrWhiteSpace(_currentFilter))
+            ApplyFilterAndSort();
     }
 
     [RelayCommand]
@@ -330,7 +380,7 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         var index = tracks.IndexOf(track);
         if (index < 0) index = 0;
 
-        _player.PlayFromRow(tracks, index);
+        _player.WithSource(PlaySource.Section(PlaySourceKind.Songs)).PlayFromRow(tracks, index);
     }
 
     /// <summary>
@@ -355,14 +405,39 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         var tracks = FilteredTracks.ToList();
         if (tracks.Count == 0) return;
 
-        _player.PlayShuffled(tracks);
+        _player.WithSource(PlaySource.Section(PlaySourceKind.Songs)).PlayShuffled(tracks);
     }
 
-    [RelayCommand]
-    private void PlayNext(Track track) => _player.AddNext(track);
+    // ── The selection bar (ITrackSelectionActions) ──
 
+    /// <summary>The floating selection bar's count and mode (TrackSelectionBar); the view writes it.</summary>
+    public TrackSelectionState Selection { get; } = new();
+
+    public Task AddSelectionToPlaylistAsync(IReadOnlyList<Track> tracks) => TrackSelectionActions.AddToPlaylistAsync(_sidebar, tracks);
+
+    public void PlaySelectionNext(IReadOnlyList<Track> tracks) => TrackSelectionActions.PlayNext(_player, tracks);
+
+    public Task AddSelectionToFavoritesAsync(IReadOnlyList<Track> tracks) => TrackSelectionActions.AddToFavoritesAsync(_library, tracks);
+
+    /// <summary>Play Next on a row of the selection queues the whole selection, in list order,
+    /// as the menu's other bulk entries do (12-05: a click selects a row now, so a row's menu
+    /// is opened on a selection far more often); any other row queues just that row.</summary>
     [RelayCommand]
-    private void AddToQueue(Track track) => _player.AddToQueue(track);
+    private void PlayNext(Track track)
+    {
+        var tracks = SelectionOr(track);
+        if (tracks.Count > 1) _player.AddNextRange(tracks);
+        else _player.AddNext(track);
+    }
+
+    /// <summary>Add to Queue: the selection the row is part of, else the row (as Play Next).</summary>
+    [RelayCommand]
+    private void AddToQueue(Track track)
+    {
+        var tracks = SelectionOr(track);
+        if (tracks.Count > 1) _player.AddRangeToQueue(tracks);
+        else _player.AddToQueue(track);
+    }
 
     [RelayCommand]
     private void StartRadio(Track track) => _player.StartRadioCommand.Execute(track);
@@ -427,15 +502,17 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         await MetadataHelper.OpenReplayGainScannerDialog(tracks);
     }
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task ToggleFavorite(Track track)
     {
+        // All set the way the clicked row's entry reads: flipping each song took the ones already
+        // in Favorites out of a mixed selection. The selection stays: the menu is still open on it.
         var tracks = SelectionOr(track);
+        var newState = !track.IsFavorite;
         foreach (var t in tracks)
-            t.IsFavorite = !t.IsFavorite;
+            t.IsFavorite = newState;
         await _library.SaveTrackUserStateAsync(tracks);
         _library.NotifyFavoritesChanged(tracks);
-        CtrlSelectedTracks.Clear();
     }
 
     [RelayCommand]
@@ -458,7 +535,7 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
     /// <summary>Star click on a row, or Rate ▸ in the context menu. Rates the whole selection when the row is in it.</summary>
     public Task RateAsync(Track track, int stars) => _library.SetTracksRatingAsync(SelectionOr(track), stars);
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private Task RateTrack(RateRequest request) => RateAsync(request.Track, request.Stars);
 
     [RelayCommand]
@@ -485,12 +562,30 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         await MetadataHelper.OpenLyricsStudio(tracks);
     }
 
+    /// <summary>GitHub #267: the song's album (or the selection's albums) → Get Genres from Discogs.</summary>
+    [RelayCommand]
+    private async Task DiscogsGenres(Track track)
+    {
+        var tracks = SelectionOr(track);
+        CtrlSelectedTracks.Clear();
+        await MetadataHelper.OpenDiscogsGenresDialog(tracks);
+    }
+
     [RelayCommand]
     private async Task SendToFolder(Track track)
     {
         var tracks = SelectionOr(track);
         CtrlSelectedTracks.Clear();
         await MetadataHelper.OpenSendToFolderDialog(tracks);
+    }
+
+    /// <summary>GitHub #239: the song (or the Ctrl-selection it is in) → Move to Album.</summary>
+    [RelayCommand]
+    private async Task MoveToAlbum(Track track)
+    {
+        var tracks = SelectionOr(track);
+        CtrlSelectedTracks.Clear();
+        await MetadataHelper.OpenMoveToAlbumDialog(tracks);
     }
 
     private Action<Track>? _searchLyricsAction;
@@ -507,6 +602,22 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
     {
         if (!string.IsNullOrWhiteSpace(artistName))
             _viewArtistAction?.Invoke(artistName);
+    }
+
+    private Action<string>? _openGenreAction;
+    public void SetOpenGenreAction(Action<string> action) => _openGenreAction = action;
+
+    /// <summary>The Genre cell's link: opens that genre's page, like the album page's genre
+    /// links. The cell shows <see cref="Track.GenreDisplay"/> ("Rock · Pop"); a click on one
+    /// genre passes that genre (ArtistCreditLink), a keyboard press the whole line, which
+    /// opens its first genre.</summary>
+    [RelayCommand]
+    private void OpenGenre(string? genre)
+    {
+        if (string.IsNullOrWhiteSpace(genre)) return;
+        var first = genre.Split(" · ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (!string.IsNullOrEmpty(first))
+            _openGenreAction?.Invoke(first);
     }
 
     // ── Live Plays re-rank (Discord, Andre 10-28) ──
@@ -629,15 +740,33 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             var quality = QualityFilter;
             var tracks = _allTracks;
             var library = refreshFromLibrary ? _library : null;
+            var scope = Scope;
+            var lyricsMode = LyricsSearchMode;
+            var lyricsIndex = lyricsMode != LyricsSearchMode.Off && LyricsSearchIndex.QueryKey(filter).Length > 0
+                ? LyricsIndexOverride ?? LyricsSearchIndex.Shared
+                : null;
+            var snippets = lyricsIndex != null ? new Dictionary<Track, string>() : null;
+            _lyricsRefreshCts?.Cancel();
+            var lyricsCancel = (_lyricsRefreshCts = new CancellationTokenSource()).Token;
 
             // Run the heavy filter/sort work on a background thread
             var result = await Task.Run(() =>
             {
                 // Move ToList() off the UI thread when refreshing from library
                 if (library != null)
-                    tracks = library.Tracks.ToList();
+                    tracks = scope == null ? library.Tracks.ToList() : library.Tracks.Where(scope).ToList();
 
-                return BuildFilteredAndSortedTracks(tracks, filter, sortCol, sortAsc, favOnly, quality);
+                // Lyric search: the first one reads every song's lyrics once; later ones only
+                // the songs whose lyrics changed (LyricsSearchIndex).
+                // Songs indexed before a cancel stay indexed; the newer request goes on from there.
+                if (lyricsIndex != null)
+                {
+                    try { lyricsIndex.Refresh(tracks, lyricsCancel); }
+                    catch (OperationCanceledException) { return new List<Track>(); } // superseded: dropped below
+                }
+
+                return BuildFilteredAndSortedTracks(tracks, filter, sortCol, sortAsc, favOnly, quality,
+                    lyricsMode, lyricsIndex, snippets);
             });
 
             // Discard stale results if a newer filter/sort has been requested. A
@@ -662,6 +791,8 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
                 _reloadPending = false;
             }
 
+            ApplyLyricsSnippets(snippets);
+
             if (reRanked != null && !refreshFromLibrary && TryMoveIntoPlace(result, reRanked))
                 return;
             FilteredTracks.ReplaceAll(result);
@@ -674,6 +805,23 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         }
     }
 
+    /// <summary>Shows each lyric match's line under its title; clears the previous result's.</summary>
+    private void ApplyLyricsSnippets(Dictionary<Track, string>? snippets)
+    {
+        foreach (var track in _snippetTracks)
+        {
+            if (snippets == null || !snippets.ContainsKey(track))
+                track.LyricsSearchSnippet = null;
+        }
+        _snippetTracks.Clear();
+        if (snippets == null) return;
+        foreach (var (track, snippet) in snippets)
+        {
+            track.LyricsSearchSnippet = snippet;
+            _snippetTracks.Add(track);
+        }
+    }
+
     private void UpdateSummaryText()
     {
         var count = FilteredTracks.Count;
@@ -682,25 +830,32 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             total += t.Duration;
 
         // Was hard-coded English (seen in German, 11-04).
-        var songs = count == 1 ? Loc.T("LibrarySongs.SummarySong") : Loc.T("LibrarySongs.SummarySongs", count);
+        var songs = count == 1 ? Loc.T("LibrarySongs.SummarySong") : Loc.Plural("LibrarySongs.SummarySongs", count);
         string time;
-        if (total.TotalHours >= 1)
+        var minutes = (int)Math.Round(total.TotalMinutes);
+        // Minutes that round up to 60 (59 min 30 s and over) read as an hour, not "60 minutes".
+        if (total.TotalHours >= 1 || minutes >= 60)
         {
             var hours = (int)Math.Round(total.TotalHours);
-            time = hours == 1 ? Loc.T("LibrarySongs.SummaryHour") : Loc.T("LibrarySongs.SummaryHours", hours);
+            time = hours == 1 ? Loc.T("LibrarySongs.SummaryHour") : Loc.Plural("LibrarySongs.SummaryHours", hours);
         }
         else
         {
-            var minutes = (int)Math.Round(total.TotalMinutes);
-            time = minutes == 1 ? Loc.T("LibrarySongs.SummaryMinute") : Loc.T("LibrarySongs.SummaryMinutes", minutes);
+            time = minutes == 1 ? Loc.T("LibrarySongs.SummaryMinute") : Loc.Plural("LibrarySongs.SummaryMinutes", minutes);
         }
 
         SummaryText = $"{songs} · {time}";
     }
 
     /// <remarks>Internal for tests (InternalsVisibleTo Noctis.Tests).</remarks>
+    /// <param name="lyricsMode">Search the lyrics too / only (needs <paramref name="lyricsIndex"/>,
+    /// already refreshed for <paramref name="tracks"/>).</param>
+    /// <param name="snippets">Receives the matched lyric line of each song found by its lyrics
+    /// (in "Include lyrics", only songs whose tags don't match get here).</param>
     internal static List<Track> BuildFilteredAndSortedTracks(
-        List<Track> tracks, string filter, string sortCol, bool sortAsc, bool favOnly, string qualityFilter)
+        List<Track> tracks, string filter, string sortCol, bool sortAsc, bool favOnly, string qualityFilter,
+        LyricsSearchMode lyricsMode = LyricsSearchMode.Off, LyricsSearchIndex? lyricsIndex = null,
+        Dictionary<Track, string>? snippets = null)
     {
         var filtered = tracks.AsEnumerable();
 
@@ -726,7 +881,28 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             // GitHub #107: words may land in different fields ("artist album", "genre year")
             // and field tags narrow them ("artist:madonna remix").
             var parsed = Noctis.Helpers.SearchQuery.Parse(q);
-            filtered = filtered.Where(parsed.Matches);
+            var lyricsKey = lyricsIndex != null && lyricsMode != LyricsSearchMode.Off
+                ? LyricsSearchIndex.QueryKey(q)
+                : string.Empty;
+            if (lyricsKey.Length > 0)
+            {
+                var onlyLyrics = lyricsMode == LyricsSearchMode.Only;
+                filtered = filtered.Where(t =>
+                {
+                    if (!onlyLyrics && parsed.Matches(t)) return true;
+                    if (!lyricsIndex!.TryMatch(t, lyricsKey, out var snippet)) return false;
+                    if (snippets != null && snippet != null) snippets[t] = snippet;
+                    return true;
+                });
+            }
+            else
+            {
+                // Lyric search needs three letters (LyricsSearchIndex.MinQueryLength); until
+                // then a "Lyrics only" search lists nothing rather than every tag match.
+                filtered = lyricsMode == LyricsSearchMode.Only
+                    ? Enumerable.Empty<Track>()
+                    : filtered.Where(parsed.Matches);
+            }
         }
 
         var ranked = filtered
@@ -744,12 +920,19 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             "Artist" => sortAsc ? ordered.ThenBy(x => x.Track.Artist).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.Artist).ThenBy(x => x.Track.Title),
             // Album Artist/Year ordering (Apple Music/MusicBee): albums grouped under
             // their album artist, chronological within the artist, tracks in album order.
+            // Tracks in album order means disc, then track: by track number alone a two-disc
+            // album ran 1-1, 2-1, 1-2, 2-2. Album and Year also part same-named albums
+            // ("Greatest Hits") by their album artist, or their songs interleaved.
             "Album Artist" => sortAsc
-                ? ordered.ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber)
-                : ordered.ThenByDescending(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber),
-            "Album" => sortAsc ? ordered.ThenBy(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber) : ordered.ThenByDescending(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber),
-            "Genre" => sortAsc ? ordered.ThenBy(x => x.Track.Genre).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.Genre).ThenBy(x => x.Track.Title),
-            "Year" => sortAsc ? ordered.ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber) : ordered.ThenByDescending(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.TrackNumber),
+                ? ordered.ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber)
+                : ordered.ThenByDescending(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber),
+            "Album" => sortAsc
+                ? ordered.ThenBy(x => x.Track.Album).ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber)
+                : ordered.ThenByDescending(x => x.Track.Album).ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber),
+            "Genre" => sortAsc ? ordered.ThenBy(x => x.Track.GenreDisplay).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.GenreDisplay).ThenBy(x => x.Track.Title),
+            "Year" => sortAsc
+                ? ordered.ThenBy(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber)
+                : ordered.ThenByDescending(x => x.Track.Year).ThenBy(x => x.Track.Album).ThenBy(x => AlbumArtistSortKey(x.Track)).ThenBy(x => x.Track.DiscNumber).ThenBy(x => x.Track.TrackNumber),
             "Plays" => sortAsc ? ordered.ThenBy(x => x.Track.PlayCount) : ordered.ThenByDescending(x => x.Track.PlayCount),
             // First click (ascending) groups favorites at the top — that's what
             // clicking a "Favorites" header is for; the second click flips it.
@@ -757,6 +940,10 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
             "Rating" => sortAsc ? ordered.ThenBy(x => x.Track.Rating).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.Rating).ThenBy(x => x.Track.Title),
             "Bpm" => sortAsc ? ordered.ThenBy(x => x.Track.Bpm).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.Bpm).ThenBy(x => x.Track.Title),
             "Bitrate" => sortAsc ? ordered.ThenBy(x => x.Track.Bitrate).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.Bitrate).ThenBy(x => x.Track.Title),
+            // The Format cell's codec name (GitHub #281: the lossy list groups MP3, AAC, Opus …).
+            "Format" => sortAsc
+                ? ordered.ThenBy(x => x.Track.CodecShortName, StringComparer.Ordinal).ThenBy(x => x.Track.Title)
+                : ordered.ThenByDescending(x => x.Track.CodecShortName, StringComparer.Ordinal).ThenBy(x => x.Track.Title),
             "SampleRate" => sortAsc ? ordered.ThenBy(x => x.Track.SampleRate).ThenBy(x => x.Track.Title) : ordered.ThenByDescending(x => x.Track.SampleRate).ThenBy(x => x.Track.Title),
             // Track gain in dB (GitHub #151). Songs without one go last either way.
             "ReplayGain" => sortAsc
@@ -800,6 +987,12 @@ public partial class LibrarySongsViewModel : ViewModelBase, ISearchable, IDispos
         {
             _library.LibraryUpdated -= _libraryUpdatedHandler;
             _libraryUpdatedHandler = null;
+        }
+
+        if (_favoritesChangedHandler != null)
+        {
+            _library.FavoritesChanged -= _favoritesChangedHandler;
+            _favoritesChangedHandler = null;
         }
 
         if (_viewStateLoadedHandler != null && _settings != null)

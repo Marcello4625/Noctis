@@ -18,17 +18,26 @@ namespace Noctis.Mobile.Views;
 public partial class ShellView : UserControl
 {
     private IInsetsManager? _insets;
+    private TopLevel? _keyRoot;
+
+    /// <summary>Builds the song menu's card while hidden a moment from now (<see cref="PopMenu.Prebuild"/>),
+    /// so the first ⋯ after launch only rebinds it. The Android head calls it once the shell is on
+    /// screen; tests that time frames never see it.</summary>
+    public void PrebuildMenuSoon() =>
+        DispatcherTimer.RunOnce(Menu.Prebuild, TimeSpan.FromMilliseconds(PopMenu.PrebuildDelayMs));
 
     public ShellView()
     {
+        ScrollBarFade.Install();
+        PressOpacity.Install();
         InitializeComponent();
         // The TopLevel pads its main view by the safe area by default; the shell pads each
         // layer itself (SafeArea) so the overlays' backgrounds run under the system bars,
         // and both together doubled the gap (~49 dp extra on top, 24 dp at the bottom).
         TopLevel.SetAutoSafeAreaPadding(this, false);
-        AddHandler(KeyDownEvent, OnPreviewKeyDown, RoutingStrategies.Tunnel);
         TabContent.AddHandler(ScrollViewer.ScrollChangedEvent, OnContentScrollChanged);
         ChromeHost.SizeChanged += (_, _) => ApplyChromeLayout();
+        AttachTabDrag();
         // The tab bar stays up under the Queue sheet (the owner's mockup): the sheet slides it
         // with itself, and the bar sits over the overlays while the page is on screen.
         QueueSheet.TabBar = BottomChrome;
@@ -42,6 +51,8 @@ public partial class ShellView : UserControl
         AddHandler(PointerReleasedEvent, OnSheetDragReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerCaptureLostEvent, OnSheetDragCaptureLost, RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
         DataContextChanged += OnDataContextChanged;
+        // Settings › Background › Colour Wash washes the cover the mini player already decoded.
+        MiniArtwork.PropertyChanged += (_, e) => { if (e.Property == Image.SourceProperty) HandOverCoverArt(); };
         // Swipe the mini player sideways for the next or previous song.
         MiniSwipeGesture = new TrackSwipeGesture(MiniSwipe, MiniRow, MiniGhost, MiniGhost, MiniBar, gap: 12,
             () => _vm?.Player, () => _vm is { IsNowPlayingOpen: false });
@@ -57,6 +68,7 @@ public partial class ShellView : UserControl
     {
         if (e.Property != IsVisibleProperty) return;
         ChromeScope.ZIndex = QueueSheet.IsVisible ? 1 : 0;
+        ApplyUnderLyrics();
         ApplyChromeTint();
         Motion.Stop(ChromeLayer);
         ChromeLayer.RenderTransform = ChromeScale(_covered);
@@ -69,7 +81,11 @@ public partial class ShellView : UserControl
     /// after a touch and marks Escape handled, so Back did nothing on Now Playing or Settings
     /// once a slider had been dragged (device run B12). Taking Escape here, in the tunnel
     /// phase, runs the shell's Back before any focused control sees the key; at the Home
-    /// root it stays unhandled so the activity still falls through to finish.
+    /// root it stays unhandled so the activity still falls through to finish. It listens on the
+    /// TopLevel, not the shell: with nothing focused the key is raised on the TopLevel alone
+    /// (KeyboardDevice: FocusedElement ?? Root.FocusRoot) and never passes through the shell, and
+    /// a tapped row that slides away with its pane (a Settings page opening) leaves nothing
+    /// focused, so Escape did nothing there (adb keyevent 111 on the S23, 12-14).
     /// </summary>
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
     {
@@ -80,6 +96,8 @@ public partial class ShellView : UserControl
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        _keyRoot = TopLevel.GetTopLevel(this);
+        _keyRoot?.AddHandler(KeyDownEvent, OnPreviewKeyDown, RoutingStrategies.Tunnel);
         _insets = TopLevel.GetTopLevel(this)?.InsetsManager;
         if (_insets == null) return;   // headless tests: no system bars
         // Draw under the status and navigation bars (Android 15 enforces this for SDK 35+
@@ -93,6 +111,8 @@ public partial class ShellView : UserControl
     {
         if (_insets != null) _insets.SafeAreaChanged -= OnSafeAreaChanged;
         _insets = null;
+        _keyRoot?.RemoveHandler(KeyDownEvent, OnPreviewKeyDown);
+        _keyRoot = null;
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -135,7 +155,13 @@ public partial class ShellView : UserControl
     /// this far inside the pill's ends.</summary>
     private const double PillInset = 4, PillOverhang = 2;
 
-    /// <summary>The tabs across the expanded bar: Home, Favorites, Playlists, Library, Search.</summary>
+    /// <summary>The tabs sit this far inside the bar's ends, so the first and last tab's capsule
+    /// (as wide as every other one) still stands <see cref="PillInset"/> inside the rounded end,
+    /// concentric with it, and centred on its tab.</summary>
+    internal const double TabEdge = PillInset + PillOverhang;
+
+    /// <summary>The tabs across the default bar: Home, Favorites, Playlists, Library, Search. Settings ›
+    /// Tab Bar can put two to five there (ShellViewModel.BarTabs); the layout below takes the count.</summary>
     internal const int TabCount = 5;
     private static readonly TimeSpan Morph = TimeSpan.FromMilliseconds(380);
     private static readonly TimeSpan Quick = TimeSpan.FromMilliseconds(200);
@@ -158,10 +184,18 @@ public partial class ShellView : UserControl
         _vm = DataContext as ShellViewModel;
         if (_vm != null) _vm.PropertyChanged += OnShellPropertyChanged;
         if (_vm != null) _vm.Player.PropertyChanged += OnPlayerPropertyChanged;
-        ApplyChromeLayout();
+        HandOverCoverArt();
+        ApplyBarTabs();
         SyncPages(animate: false);
         ShowPlayer(animate: false);
         ShowLyrics(animate: false);
+    }
+
+    /// <summary>The playing cover, as the mini player shows it (always loaded while a song plays,
+    /// unlike Now Playing's until it first opens), for the Background's Colour Wash.</summary>
+    private void HandOverCoverArt()
+    {
+        if (_vm != null) _vm.Background.CoverArt = MiniArtwork.Source as Avalonia.Media.Imaging.Bitmap;
     }
 
     /// <summary>How long the player's banner (NowPlayingViewModel.Notice) stays up.</summary>
@@ -194,6 +228,7 @@ public partial class ShellView : UserControl
         if (e.PropertyName == nameof(ShellViewModel.IsNowPlayingOpen)) ShowPlayer(animate: true);
         if (e.PropertyName == nameof(ShellViewModel.IsLyricsOpen)) ShowLyrics(animate: true);
         if (e.PropertyName == nameof(ShellViewModel.SelectedTab)) FadeInTab();
+        if (e.PropertyName == nameof(ShellViewModel.BarTabs)) ApplyBarTabs();
         if (e.PropertyName is nameof(ShellViewModel.IsTabBarCollapsed) or nameof(ShellViewModel.IsMiniBarVisible)
             or nameof(ShellViewModel.SelectedTab) or nameof(ShellViewModel.SafeArea) or nameof(ShellViewModel.IsSelecting))
             ApplyChromeLayout();
@@ -241,6 +276,8 @@ public partial class ShellView : UserControl
         SelectionPill.Transitions = new Transitions
         {
             new DoubleTransition { Property = GlassDroplet.LiftProperty, Duration = LiftTime, Easing = new CubicBezierEase(0.25, 0.1, 0.25, 1) },
+            // One width on every tab; eases only when the bar itself is resized.
+            new DoubleTransition { Property = WidthProperty, Duration = Slide, Easing = new CubicBezierEase(0.25, 0.1, 0.25, 1) },
         };
     }
 
@@ -276,25 +313,67 @@ public partial class ShellView : UserControl
         _settleTimer.Start();
     }
 
-    internal static double SelectionPillWidth(double barWidth) => barWidth / TabCount + 2 * PillOverhang;
+    /// <summary>One tab's width: the bar less <see cref="TabEdge"/> at each end, in as many as there are tabs.</summary>
+    internal static double TabWidth(double barWidth, int count = TabCount) => Math.Max(0, barWidth - 2 * TabEdge) / Math.Max(1, count);
 
-    /// <summary>Where the selected tab's capsule sits: centred on its tab, but never closer than
-    /// <see cref="PillInset"/> to the bar's rounded ends.</summary>
-    internal static double SelectionPillX(double barWidth, int index)
+    /// <summary>Where a tab's icon and label are centred across the bar.</summary>
+    internal static double TabCentre(double barWidth, int index, int count = TabCount) => TabEdge + (index + 0.5) * TabWidth(barWidth, count);
+
+    /// <summary>The selected tab's capsule: a little wider than its tab, the same on every tab.
+    /// Beta 2 clamped one width against the bar's end (6 dp off its tab); beta 4 narrowed the
+    /// end tabs' capsule instead (testers: "the size changes on first and last sections"). The
+    /// tabs now sit <see cref="TabEdge"/> inside the ends, so the full capsule fits there.</summary>
+    internal static double SelectionPillWidth(double barWidth, int index, int count = TabCount) => TabWidth(barWidth, count) + 2 * PillOverhang;
+
+    /// <summary>Where the selected tab's capsule starts: centred on its tab.</summary>
+    internal static double SelectionPillX(double barWidth, int index, int count = TabCount)
+        => TabCentre(barWidth, index, count) - SelectionPillWidth(barWidth, index, count) / 2;
+
+    /// <summary>The tabs on the bar now, in order (the default five before a view model is set).</summary>
+    private IReadOnlyList<MobileTab> BarTabs => _vm?.BarTabs ?? TabBarTabs.Defaults;
+
+    /// <summary>A tab's column in the bar (TabBar in the XAML); the first for a tab not on it.</summary>
+    internal int TabIndex(MobileTab tab) => Math.Max(0, IndexIn(BarTabs, tab));
+
+    private static int IndexIn(IReadOnlyList<MobileTab> tabs, MobileTab tab)
     {
-        var x = index * (barWidth / TabCount) - PillOverhang;
-        return Math.Clamp(x, PillInset, Math.Max(PillInset, barWidth - SelectionPillWidth(barWidth) - PillInset));
+        for (var i = 0; i < tabs.Count; i++)
+            if (tabs[i] == tab) return i;
+        return -1;
     }
 
-    /// <summary>A tab's column in the bar (TabBar in the XAML).</summary>
-    internal static int TabIndex(MobileTab tab) => tab switch
+    /// <summary>Each tab's button in the bar.</summary>
+    private Button TabButton(MobileTab tab) => tab switch
     {
-        MobileTab.Home => 0,
-        MobileTab.Favorites => 1,
-        MobileTab.Playlists => 2,
-        MobileTab.Library => 3,
-        _ => 4,
+        MobileTab.Home => HomeTab,
+        MobileTab.Favorites => FavoritesTab,
+        MobileTab.Playlists => PlaylistsTab,
+        MobileTab.Library => LibraryTab,
+        MobileTab.Search => SearchTab,
+        MobileTab.Songs => SongsTab,
+        MobileTab.Albums => AlbumsTab,
+        _ => ArtistsTab,
     };
+
+    /// <summary>Settings › Tab Bar, live: one column per tab on the bar, each tab's button in its
+    /// column and the others hidden, then the pill laid out again for the new count. A hidden button
+    /// goes back to column 0: left in a column past the new count (Favorites on fifth, then off), the
+    /// Grid kept its cells when no shown button moved and its next measure threw (beta 5: the bar
+    /// stuck laid out for five and every layout after it failed, the Tab Bar editor's blank card).</summary>
+    private void ApplyBarTabs()
+    {
+        var tabs = BarTabs;
+        if (TabBar.ColumnDefinitions.Count != tabs.Count)
+            TabBar.ColumnDefinitions = new ColumnDefinitions(string.Join(",", Enumerable.Repeat("*", tabs.Count)));
+        foreach (var tab in TabBarTabs.All)
+        {
+            var button = TabButton(tab);
+            var index = IndexIn(tabs, tab);
+            button.IsVisible = index >= 0;
+            Grid.SetColumn(button, Math.Max(0, index));
+        }
+        ApplyChromeLayout();
+    }
 
     /// <summary>How tall the expanded chrome stands (mini player + tabs, or tabs alone).</summary>
     internal static double ExpandedChromeHeight(bool miniVisible) => miniVisible ? TabHeight + Gap + MiniHeight : TabHeight;
@@ -324,6 +403,7 @@ public partial class ShellView : UserControl
         TabCapsule.Width = folded ? Bubble : width;
         TabCapsule.Height = folded ? Bubble : TabHeight;
         TabRow.Width = width;
+        TabBar.Margin = new Thickness(TabEdge, 0);
         TabRow.Opacity = folded ? 0 : 1;
         TabRow.IsHitTestVisible = !folded;
         CollapsedTabButton.Width = Bubble;
@@ -333,7 +413,8 @@ public partial class ShellView : UserControl
 
         // Folded on the Search tab the current-tab circle is already Search: the round Search
         // button beside it was a second magnifier. It stands aside and the mini player takes its room.
-        var searchBubble = folded && vm.SelectedTab != MobileTab.Search;
+        // Without Search on the bar (Settings › Tab Bar) there is no round Search button either.
+        var searchBubble = folded && vm.HasSearchTab && vm.SelectedTab != MobileTab.Search;
         SearchBubble.Width = Bubble;
         SearchBubble.Height = Bubble;
         SearchBubble.Fade = searchBubble ? 1 : 0;
@@ -349,10 +430,11 @@ public partial class ShellView : UserControl
         SelectionBar.Margin = miniMargin;
 
         var index = TabIndex(vm.SelectedTab);
-        var pillWidth = SelectionPillWidth(width);
+        var count = vm.BarTabs.Count;
+        var pillWidth = SelectionPillWidth(width, index, count);
         SelectionPill.Width = pillWidth;
         SelectionPill.Height = TabHeight - 2 * PillInset;
-        var pillX = TransformOperations.Parse($"translateX({SelectionPillX(width, index).ToString(System.Globalization.CultureInfo.InvariantCulture)}px)");
+        var pillX = TransformOperations.Parse($"translateX({SelectionPillX(width, index, count).ToString(System.Globalization.CultureInfo.InvariantCulture)}px)");
         if (_transitionsOn && index != _pillIndex && _pillIndex >= 0) LiftSelectionPill();
         _pillIndex = index;
         SelectionPillHost.RenderTransform = pillX;
@@ -480,6 +562,7 @@ public partial class ShellView : UserControl
         {
             _lyricsCovers = false;
             if (_playerShown) NowPlaying.IsVisible = true;   // back before the fade starts
+            ApplyUnderLyrics();
         }
         if (!animate)
         {
@@ -488,6 +571,7 @@ public partial class ShellView : UserControl
             LyricsSheet.IsVisible = open;
             _lyricsCovers = open;
             NowPlaying.IsVisible = _playerShown && !_lyricsCovers;
+            ApplyUnderLyrics();
             return;
         }
         Motion.To(LyricsSheet, Motion.Fade, opacity: open ? 1 : 0,
@@ -498,10 +582,26 @@ public partial class ShellView : UserControl
                 LyricsSheet.Opacity = 1;
                 _lyricsCovers = stillOpen;
                 NowPlaying.IsVisible = _playerShown && !_lyricsCovers;
+                ApplyUnderLyrics();
             });
     }
 
     private bool _lyricsCovers;
+
+    /// <summary>
+    /// The app, its sheets and the tab bar leave the tree too while the lyrics cover them, as
+    /// Now Playing does: every frame the lyrics moved (the glide, a line's restyle, the sweep)
+    /// repainted all that lay under them, unseen - the tab page and the tab bar's four glass
+    /// panels, each a backdrop snapshot, blur and lens pass per frame (headless S23 rig, 11-15:
+    /// ~400 lens passes in 7 s of lyrics, 29 KB → 20 KB allocated a frame without them). The bar
+    /// stays while the Queue is open over the lyrics: it is raised over the overlays then.
+    /// </summary>
+    private void ApplyUnderLyrics()
+    {
+        AppLayer.IsVisible = !_lyricsCovers;
+        SheetHost.IsVisible = !_lyricsCovers;
+        ChromeLayer.IsVisible = !_lyricsCovers || QueueSheet.IsVisible;
+    }
 
     /// <summary>A tab switch: the new tab fades in, quickly, with no slide.</summary>
     private void FadeInTab() =>

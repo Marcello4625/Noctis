@@ -37,7 +37,14 @@ namespace Noctis.Services;
 public sealed class GaplessTrackSegment
 {
     private readonly object _gate = new();
-    private readonly float[] _ring;
+    private float[] _ring;
+    // Stands in for the ring once it went back to the pool (see RetireIfFinished). Never read
+    // or written: a retired segment has ended or been abandoned and holds no samples, and every
+    // path that touches the ring is closed to such a segment.
+    private static readonly float[] RetiredRing = new float[MaxChannels];
+    private bool _retired;
+    private readonly int _capacitySeconds;
+    private volatile int _sampleRate;
     private int _readIdx;
     private int _writeIdx;
     private int _count;              // samples (not frames) currently buffered
@@ -57,6 +64,8 @@ public sealed class GaplessTrackSegment
     private int _writeFadeTotal;     // samples of the write-side fade-in in progress (see TrimDamagedTail)
     private int _writeFadeDone;
     private bool _dropLeadingSilence; // see DropLeadingSilence
+    private int _leadTrimFrames;     // see LeadTrimFrames
+    private int _leadTrimSamples;    // what is still to drop of it
 
     // A mid-play Gain change (ReplayGain setting moved) slews over this long per
     // 1.0 of amplitude, so a pre-amp drag never steps the waveform.
@@ -65,8 +74,19 @@ public sealed class GaplessTrackSegment
     // primes after a mid-stream open (zeros, plus the resampler's ringing next to real audio).
     private const float SilentSample = 8f / 32768f;
 
-    public int SampleRate { get; }
+    /// <summary>Up to 7.1: the engine runs at the device's channel count with Multichannel output on.</summary>
+    public const int MaxChannels = 8;
+
+    /// <summary>The rate the input delivers at (see <see cref="TryReformat"/>).</summary>
+    public int SampleRate => _sampleRate;
     public int Channels { get; }
+
+    /// <summary>
+    /// The input is mono/stereo on a multichannel engine (VLC fills FL/FR only, see
+    /// <see cref="MultichannelLayout"/>): the engine spreads it with Settings → Upmix when that is on.
+    /// Set before the player starts.
+    /// </summary>
+    public bool StereoSource { get; set; }
 
     // Identity of the MediaPlayer feeding this segment, so the engine can
     // discriminate callback senders (the standby's transport events must never
@@ -75,14 +95,78 @@ public sealed class GaplessTrackSegment
 
     public GaplessTrackSegment(int sampleRate, int channels, object? source, int capacitySeconds = 15, long basePositionMs = 0)
     {
-        SampleRate = Math.Clamp(sampleRate, 1000, 384000);
-        Channels = Math.Clamp(channels, 1, 2);
+        _sampleRate = Math.Clamp(sampleRate, 1000, 384000);
+        Channels = Math.Clamp(channels, 1, MaxChannels);
         Source = source;
         _basePositionMs = Math.Max(0, basePositionMs);
-        _ring = new float[SampleRate * Channels * Math.Clamp(capacitySeconds, 2, 60)];
+        _capacitySeconds = Math.Clamp(capacitySeconds, 2, 60);
+        _ring = GaplessRingPool.Rent(_sampleRate * Channels * _capacitySeconds);
     }
 
+    /// <summary>
+    /// The input turned out to deliver at <paramref name="sampleRate"/> (LibVLC reports the
+    /// decoder's rate when its output starts, see VlcAudioPlayer.EngineSetupFormat): re-sizes
+    /// the ring for it. Only before the first write; true when the segment runs at that rate.
+    /// Frame counts set for the old rate (trims) are the caller's to set again.
+    /// </summary>
+    public bool TryReformat(int sampleRate)
+    {
+        sampleRate = Math.Clamp(sampleRate, 1000, 384000);
+        float[]? unused = null;
+        lock (_gate)
+        {
+            if (sampleRate == _sampleRate) return true;
+            if (_hadAudio || _count > 0) return false;
+            _sampleRate = sampleRate;
+            if (!_retired)
+            {
+                // Nothing was ever written to the old ring: it goes back as it is.
+                unused = _ring;
+                _ring = GaplessRingPool.Rent(sampleRate * Channels * _capacitySeconds);
+            }
+            _readIdx = _writeIdx = 0;
+            Monitor.PulseAll(_gate);
+        }
+        if (unused != null) GaplessRingPool.Return(unused);
+        return true;
+    }
+
+    /// <summary>
+    /// GitHub #270: hands the ring to <see cref="GaplessRingPool"/> for a later segment when this
+    /// one can never sound again: it ended or was abandoned, and nothing is left in it. Nothing
+    /// can be written after that (Write, MarkEndOfStream and the damage trims all refuse an ended
+    /// or abandoned segment, and nothing un-ends one), and nothing is read (no samples), so the
+    /// ring is dead here; the pool clears it before the next segment gets it. False (and the ring
+    /// kept) while samples remain: a tail still playing, a crossfade, the warm reopen's ring.
+    /// </summary>
+    internal bool RetireIfFinished()
+    {
+        float[] ring;
+        lock (_gate)
+        {
+            if (_retired || !(_endOfStream || _abandoned) || _count != 0) return false;
+            _retired = true;
+            ring = _ring;
+            _ring = RetiredRing;
+            _readIdx = _writeIdx = 0;
+        }
+        GaplessRingPool.Return(ring);
+        return true;
+    }
+
+    /// <summary>The ring went back to the pool (tests, diagnostics).</summary>
+    internal bool Retired { get { lock (_gate) return _retired; } }
+
     public bool EndOfStream { get { lock (_gate) return _endOfStream; } }
+    /// <summary>Any block was written since the segment was created.</summary>
+    public bool HadAudio { get { lock (_gate) return _hadAudio; } }
+
+    /// <summary>
+    /// The input ran from the media's start to its end and never wrote a block: there was no
+    /// audio in it to play (an .mp3 of only a tag or of zeros, which the header guess still opens
+    /// as audio). Not for one opened mid-track, whose start can lie past the last frame.
+    /// </summary>
+    public bool EndedWithoutAudio { get { lock (_gate) return _endOfStream && !_hadAudio && !_abandoned && _basePositionMs <= 0; } }
     public bool Abandoned { get { lock (_gate) return _abandoned; } }
     public bool IsFinished { get { lock (_gate) return (_endOfStream || _abandoned) && _count == 0; } }
     public int BufferedSamples { get { lock (_gate) return _count; } }
@@ -105,6 +189,47 @@ public sealed class GaplessTrackSegment
     /// the play callback ends the segment before the decoder reaches one. Set any time.
     /// </summary>
     internal volatile Mp3FrameScan.Damage[]? DamageAhead;
+
+    /// <summary>
+    /// Runs of junk in the input's file found while it played (see Mp3FrameScan.FindJunkRuns):
+    /// while the file is open whole, the play callback ends the segment before one and the
+    /// file reopens past it without the junk. Set any time.
+    /// </summary>
+    internal volatile Mp3FrameScan.Damage[]? JunkAhead;
+
+    /// <summary>
+    /// The input is on FFmpeg's MP3 decoder, which plays through damaged data instead of
+    /// failing on it: the play callback drops what it decodes from the damage rather than
+    /// ending the input before it. Set before the first write.
+    /// </summary>
+    internal bool DecodesThroughDamage;
+
+    /// <summary>Recent level and block peak (full scale = 1) of the audio written, for telling decoded junk from music. Decoder thread only.</summary>
+    internal float RecentRms, RecentPeak;
+
+    /// <summary>
+    /// Drops a decoded block instead of writing it (decoded from damaged data): the newest
+    /// <paramref name="fadeFrames"/> fade out, unless a block dropped just before already did,
+    /// and what is written next fades in. The dropped block is not counted as played.
+    /// </summary>
+    public void DropBlock(int fadeFrames)
+    {
+        lock (_gate)
+        {
+            if (_endOfStream || _abandoned) return;
+            // Faded out and nothing written since: the tail is already silent.
+            if (_writeFadeTotal > 0 && _writeFadeDone == 0) return;
+            var fade = Math.Min(_count / Channels, Math.Max(0, fadeFrames));
+            for (var f = 0; f < fade; f++)
+            {
+                var gain = (float)f / fade;
+                for (var c = 1; c <= Channels; c++)
+                    _ring[(_writeIdx - f * Channels - c + 2 * _ring.Length) % _ring.Length] *= gain;
+            }
+            _writeFadeTotal = Math.Max(1, fadeFrames) * Channels;
+            _writeFadeDone = 0;
+        }
+    }
 
     /// <summary>Media position (ms) of the newest sample written: where the next block starts.</summary>
     public long WriteEndMs
@@ -264,6 +389,15 @@ public sealed class GaplessTrackSegment
                     _consumedFrames += skip / Channels;
                     continue;
                 }
+                if (_leadTrimSamples > 0)
+                {
+                    // Encoder priming (see LeadTrimFrames): not part of the track, so not
+                    // counted as consumed either.
+                    var skip = Math.Min(_leadTrimSamples, pcm.Length - offset);
+                    offset += skip;
+                    _leadTrimSamples -= skip;
+                    continue;
+                }
                 while (_count == _ring.Length)
                 {
                     if (_abandoned || _endOfStream)
@@ -336,6 +470,40 @@ public sealed class GaplessTrackSegment
     /// </summary>
     public int TailTrimFrames { get; set; }
 
+    /// <summary>
+    /// LibVLC runs a resampler of its own in this input's chain (the old engine path, or a rate
+    /// above what its audio callbacks take): it is not reset by a seek flush, so the first frames
+    /// after one are its stale history. False when VLC hands the decoder's PCM over unconverted.
+    /// </summary>
+    public bool UpstreamResampler { get; set; } = true;
+
+    /// <summary>
+    /// Silence appended when the input ends: what LibVLC's own resampler held back of it (an
+    /// input VLC still converts, see <see cref="VlcResamplerDelay"/>), so the next track starts
+    /// on time rather than early. Set before the input ends; 0 = none.
+    /// </summary>
+    public int TailPadFrames { get; set; }
+
+    /// <summary>
+    /// Frames at the head of the input that are not part of the track: the encoder priming
+    /// of an AAC or Opus file LibVLC decodes untrimmed (see ContainerGaplessInfo). Dropped
+    /// from the first writes without counting as played, and again after every flush: the
+    /// input's timeline runs this far ahead of the track's, so a seek to T delivers the
+    /// track from T once these frames are gone. Set before the first write; 0 = keep all.
+    /// </summary>
+    public int LeadTrimFrames
+    {
+        get { lock (_gate) return _leadTrimFrames; }
+        set
+        {
+            lock (_gate)
+            {
+                _leadTrimFrames = Math.Max(0, value);
+                _leadTrimSamples = _leadTrimFrames * Channels;
+            }
+        }
+    }
+
     /// <summary>VLC drain callback: no further samples, play out what is buffered.</summary>
     public void MarkEndOfStream()
     {
@@ -352,6 +520,14 @@ public sealed class GaplessTrackSegment
                     _count -= trim;
                     _writeIdx = (_writeIdx - trim + _ring.Length) % _ring.Length;
                 }
+                var pad = Math.Min(_ring.Length - _count, Math.Max(0, TailPadFrames) * Channels);
+                pad -= pad % Channels;
+                for (var i = 0; i < pad; i++)
+                {
+                    _ring[_writeIdx] = 0f;
+                    _writeIdx = (_writeIdx + 1) % _ring.Length;
+                }
+                _count += pad;
             }
             _endOfStream = true;
             Monitor.PulseAll(_gate);
@@ -377,6 +553,7 @@ public sealed class GaplessTrackSegment
             _consumedFrames = 0;
             _basePositionMs = Math.Max(0, newBasePositionMs);
             _discardSamples = _hadAudio ? Math.Max(0, discardFrames) * Channels : 0;
+            _leadTrimSamples = _leadTrimFrames * Channels;
             _writeFadeTotal = 0; // a damaged-tail fade-in belongs to the audio this flush dropped
             // Re-arm the pre-buffer gate: post-seek delivery ramps exactly like
             // input start, and a once-per-life gate let the first trickle blocks
@@ -426,6 +603,16 @@ public sealed class GaplessTrackSegment
             return _started || _endOfStream || _abandoned || _count >= thresholdSamples;
     }
 
+    /// <summary>
+    /// Nothing of it was rendered yet, it still takes audio, and its ring has at most
+    /// <paramref name="freeSamples"/> free: a staged input about to wait on a full ring.
+    /// </summary>
+    internal bool UnreadAndNearlyFull(int freeSamples)
+    {
+        lock (_gate)
+            return !_started && !_endOfStream && !_abandoned && !_retired && _ring.Length - _count <= freeSamples;
+    }
+
     /// <summary>Kill the segment and unblock any writer (call BEFORE player.Stop()).</summary>
     public void Abandon()
     {
@@ -436,6 +623,61 @@ public sealed class GaplessTrackSegment
             Monitor.PulseAll(_gate);
         }
     }
+}
+
+/// <summary>
+/// GitHub #270: the PCM rings of retired segments (<see cref="GaplessTrackSegment.RetireIfFinished"/>)
+/// for the next segments to take. A ring is 20 s of float audio (7.7 MB at 48 kHz stereo) and
+/// every track change allocated a new one on the large object heap: 137 MB of garbage over 20
+/// song changes (allocation trace 11-30), what kept the GC's committed memory growing between
+/// idle trims. A ring is in at most one place: a live segment or this pool, never both. Cleared
+/// when it comes back, so no earlier audio can ever be read from it. At most
+/// <see cref="MaxKept"/> are kept (a skip retires the playing segment and the staged one), and
+/// <see cref="Clear"/> lets them all go when playback has been idle long enough for the idle trim.
+/// </summary>
+internal static class GaplessRingPool
+{
+    internal const int MaxKept = 2;
+    private static readonly object Gate = new();
+    private static readonly List<float[]> Kept = new();
+
+    static GaplessRingPool() => MemoryTrim.PlaybackLongIdle += Clear;
+
+    /// <summary>A cleared ring of exactly <paramref name="length"/> samples: a kept one, else a new one.</summary>
+    public static float[] Rent(int length)
+    {
+        lock (Gate)
+        {
+            for (var i = Kept.Count - 1; i >= 0; i--)
+            {
+                if (Kept[i].Length != length) continue;
+                var ring = Kept[i];
+                Kept.RemoveAt(i);
+                return ring;
+            }
+        }
+        return new float[length];
+    }
+
+    /// <summary>Takes a ring no segment uses any more, cleared; the oldest goes past <see cref="MaxKept"/>.</summary>
+    public static void Return(float[] ring)
+    {
+        Array.Clear(ring);
+        lock (Gate)
+        {
+            if (Kept.Count >= MaxKept) Kept.RemoveAt(0);
+            Kept.Add(ring);
+        }
+    }
+
+    /// <summary>Lets every kept ring go (playback idle: an idle app holds none).</summary>
+    public static void Clear()
+    {
+        lock (Gate) Kept.Clear();
+    }
+
+    /// <summary>Rings kept now (tests).</summary>
+    internal static int KeptCount { get { lock (Gate) return Kept.Count; } }
 }
 
 /// <summary>
@@ -515,7 +757,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
     private readonly object _gate = new();
     private readonly System.Collections.Generic.Queue<GaplessTrackSegment> _pending = new();
     private GaplessTrackSegment? _active;
-    private ISampleProvider? _activeAdapted;
+    private Chain? _activeAdapted;
 
     public WaveFormat WaveFormat { get; }
 
@@ -542,7 +784,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
     private int _silentSamples;        // contiguous silence emitted so far (render thread only)
     private int _fadeRemaining;        // samples left of an in-progress fade-in
     private int _refillSamplesNeeded;  // >0 while the underrun hold is armed
-    private readonly float[] _lastFrame = new float[2]; // last emitted frame, for the cut declick
+    private readonly float[] _lastFrame = new float[GaplessTrackSegment.MaxChannels]; // last emitted frame, for the cut declick
     private int _declickRemaining;     // samples left of an in-progress cut ramp-to-zero
     private bool _cutFadePending;      // a cut junction is due a fade-in regardless of silence streak (render thread only)
     private volatile bool _pendingCutSignal; // cut raised off the render thread (Clear / abandon-swap)
@@ -560,13 +802,13 @@ public sealed class GaplessSpliceProvider : ISampleProvider
     // only butt-splice or cut, so an early transition advance cut the last
     // fade-length seconds of every playlist track dead.
     private GaplessTrackSegment? _fading;
-    private ISampleProvider? _fadingAdapted;
+    private Chain? _fadingAdapted;
     private Noctis.Models.AutoMixFadeCurve _fadeCurve;
     private int _fadeTotalSamples;
     private int _fadeElapsedSamples;   // render thread only
     private volatile bool _crossfadeArmed; // BeginCrossfade swapped the active off the render thread
     private float[]? _fadeScratch;
-    private readonly float[] _lastMixFrame = new float[2]; // last emitted frame of a read that mixed a tail
+    private readonly float[] _lastMixFrame = new float[GaplessTrackSegment.MaxChannels]; // last emitted frame of a read that mixed a tail
     private bool _tailMixed;           // the last read mixed a tail into its output (render thread only)
     private int _tailFadeInRemaining;  // un-park fade-in still due on the tail (render thread only)
 
@@ -607,7 +849,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
     public GaplessSpliceProvider(int sinkRate, int sinkChannels, int startThresholdMs = 0, int startFadeMs = 0)
     {
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(
-            Math.Clamp(sinkRate, 1000, 384000), Math.Clamp(sinkChannels, 1, 2));
+            Math.Clamp(sinkRate, 1000, 384000), Math.Clamp(sinkChannels, 1, GaplessTrackSegment.MaxChannels));
         _startThresholdMs = Math.Clamp(startThresholdMs, 0, 2000);
         // Whole frames: at 44.1 kHz stereo 5 ms is 441 SAMPLES, and an odd-length
         // junction ramp leaves the post-cut read at an odd offset — L/R swapped.
@@ -621,6 +863,8 @@ public sealed class GaplessSpliceProvider : ISampleProvider
 
     public void Enqueue(GaplessTrackSegment segment)
     {
+        // Measured once per rate pair: here, off the render thread.
+        EngineResampler.LatencyFrames(segment.SampleRate, WaveFormat.SampleRate);
         lock (_gate)
             _pending.Enqueue(segment);
     }
@@ -641,6 +885,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
     {
         lock (_gate)
         {
+            DropAbandonedPendingLocked();
             if (_active == null || _active.Abandoned || _pending.Count == 0)
                 return false;
             // A fade still in flight: its tail is stale now — drop it.
@@ -704,6 +949,20 @@ public sealed class GaplessSpliceProvider : ISampleProvider
         }
     }
 
+    /// <summary>
+    /// Drops queued segments that were abandoned before they ever played: a staged next
+    /// track released by a pause, seek or queue edit (ReleasePreparedNext), which stays
+    /// queued while PrepareNext stages the track again behind it. Dequeued, it read as a
+    /// cut of live audio: the seam into the re-staged track got a declick ramp and a
+    /// fade-in (harness 11-19: +10 ms at the first seam after a pause, every format).
+    /// Callers hold _gate.
+    /// </summary>
+    private void DropAbandonedPendingLocked()
+    {
+        while (_pending.Count > 0 && _pending.Peek().Abandoned)
+            _pending.Dequeue();
+    }
+
     public int Read(float[] buffer, int offset, int count)
     {
         var written = 0;
@@ -756,11 +1015,34 @@ public sealed class GaplessSpliceProvider : ISampleProvider
         }
         while (!parked && written < count)
         {
-            ISampleProvider? adapted;
+            Chain? adapted;
             GaplessTrackSegment? active;
             lock (_gate)
             {
-                if (_active == null || _active.IsFinished || _active.Abandoned)
+                // The input ended while its rate stage still holds the end of it.
+                if (_active is { Abandoned: false, IsFinished: true } && _activeAdapted is { Stage.Drained: false, Stage.IsDraining: false } holding)
+                {
+                    DropAbandonedPendingLocked();
+                    var next = _pending.Count > 0 ? _pending.Peek() : null;
+                    if (next != null && holding.Accepts(next))
+                    {
+                        // Same rate on: the stage runs on into the next track, nothing to drain.
+                        _pending.Dequeue();
+                        holding.Feed.Segment = next;
+                        _active = next;
+                        _refillSamplesNeeded = 0;
+                        SegmentStarted?.Invoke(next);
+                    }
+                    else
+                    {
+                        // Another rate follows, or nothing (yet): play the end out right here, up
+                        // to the last frame; the next track then starts on the frame after it.
+                        // (Mixing the filter's ringing past the end under the next track's head
+                        // measured worse: 0.09 against 0.04 peak error at a 44.1→48 kHz seam.)
+                        holding.Stage.BeginDrain();
+                    }
+                }
+                if (_active == null || _active.Abandoned || (_active.IsFinished && (_activeAdapted?.Stage.Drained ?? true)))
                 {
                     // A track-change abandon cuts LIVE audio (a natural end-of-
                     // stream drain does not): the junction into whatever renders
@@ -769,6 +1051,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
                         _pendingCutSignal = true;
                     _active = null;
                     _activeAdapted = null;
+                    DropAbandonedPendingLocked();
                     if (_pending.Count > 0)
                     {
                         _active = _pending.Dequeue();
@@ -798,6 +1081,18 @@ public sealed class GaplessSpliceProvider : ISampleProvider
                 if (_silentSamples == 0)
                     _declickRemaining = _startFadeSamples; // ramp the live tail
                 _cutFadePending = true;                    // and fade what follows
+            }
+            // A cut leaves the rate stage holding audio from before it: start a fresh one. So
+            // does a segment that changed rate (TryReformat) after its stage was built.
+            if (cutNow || adapted.InputRate != active.SampleRate)
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_active, active))
+                        _activeAdapted = Adapt(active);
+                    adapted = _activeAdapted;
+                }
+                if (adapted == null) break;
             }
 
             // Pre-buffer gate: hold a fresh segment in silence until enough is
@@ -837,13 +1132,12 @@ public sealed class GaplessSpliceProvider : ISampleProvider
                 {
                     // The emitted tail is now zero; a later silence pad must not
                     // ramp again from the stale pre-cut frame.
-                    _lastFrame[0] = 0f;
-                    _lastFrame[1] = 0f;
+                    Array.Clear(_lastFrame);
                 }
                 continue;
             }
 
-            var n = adapted.Read(buffer, offset + written, count - written);
+            var n = adapted.Output.Read(buffer, offset + written, count - written);
             if (n > 0)
             {
                 _ringDetector?.Observe(buffer, offset + written, n);
@@ -951,7 +1245,7 @@ public sealed class GaplessSpliceProvider : ISampleProvider
         lock (_gate)
         {
             fading = _fading;
-            adapted = _fadingAdapted;
+            adapted = _fadingAdapted?.Output;
         }
         if (fading == null || adapted == null)
         {
@@ -1022,35 +1316,32 @@ public sealed class GaplessSpliceProvider : ISampleProvider
         }
     }
 
-    // Segment (native rate/ch) → sink format. The WDL resampler tail (a few
-    // samples) is flushed naturally: it keeps returning data after the ring
-    // empties until its internal buffer drains, and only then reports 0.
-    private ISampleProvider Adapt(GaplessTrackSegment segment)
+    // Segment (native rate/ch) → sink format: channel map, the engine's rate stage
+    // (GaplessRateStage: drained at the input's end, run on across a same-rate seam), pitch,
+    // tempo.
+    private Chain Adapt(GaplessTrackSegment segment)
     {
-        ISampleProvider source = new SegmentSampleProvider(segment);
+        var feed = new GaplessSegmentFeed(segment);
+        ISampleProvider source = feed;
         if (segment.Channels == 1 && WaveFormat.Channels == 2)
             source = new MonoToStereoSampleProvider(source);
         else if (segment.Channels == 2 && WaveFormat.Channels == 1)
             source = new StereoToMonoSampleProvider(source);
-        if (source.WaveFormat.SampleRate != WaveFormat.SampleRate)
-            source = new WdlResamplingSampleProvider(source, WaveFormat.SampleRate);
-        source = new PitchShiftProvider(source, () => Volatile.Read(ref _pitchRatio));
+        var stage = new GaplessRateStage(source, feed, WaveFormat.SampleRate, source.WaveFormat.Channels);
+        source = new PitchShiftProvider(stage, () => Volatile.Read(ref _pitchRatio));
         source = new TempoStretchProvider(source, EffectiveStretchRate);
-        return source;
+        return new Chain(feed, stage, source);
     }
 
-    private sealed class SegmentSampleProvider : ISampleProvider
+    private sealed class Chain(GaplessSegmentFeed feed, GaplessRateStage stage, ISampleProvider output)
     {
-        private readonly GaplessTrackSegment _segment;
-        public WaveFormat WaveFormat { get; }
+        public GaplessSegmentFeed Feed { get; } = feed;
+        public GaplessRateStage Stage { get; } = stage;
+        public ISampleProvider Output { get; } = output;
+        public int InputRate => Feed.WaveFormat.SampleRate;
 
-        public SegmentSampleProvider(GaplessTrackSegment segment)
-        {
-            _segment = segment;
-            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(segment.SampleRate, segment.Channels);
-        }
-
-        public int Read(float[] buffer, int offset, int count) =>
-            _segment.Read(buffer, offset, count);
+        /// <summary>The next segment can be read by this chain as it is (same rate and channels).</summary>
+        public bool Accepts(GaplessTrackSegment next) =>
+            next.SampleRate == InputRate && next.Channels == Feed.WaveFormat.Channels;
     }
 }

@@ -133,7 +133,7 @@ public sealed partial class ArtistListPageViewModel : MobilePage
     {
         var library = Shell.Library.Service;
         var artwork = MobileLibrary.ArtistArtwork(library);
-        _all = library.Artists
+        _all = Shell.Library.SourceArtists()
             .Select(a => (Item: Photos.Fill(new ArtistListItem(a, artwork.GetValueOrDefault(a.Name))), Letter: ArtistIndex.LetterOf(a.Name),
                 Key: SearchText.Normalize(a.Name)))
             .OrderBy(x => ArtistIndex.OrderOf(x.Letter))
@@ -152,6 +152,13 @@ public sealed partial class ArtistListPageViewModel : MobilePage
     /// <summary>The desktop's search rule (MobileSearch): accent/case/punctuation-insensitive
     /// substring of the name, or a raw substring for a query of punctuation only.</summary>
     private void ApplyFilter()
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { ApplyFilterCore(); }
+        finally { Services.FrameStallMonitor.AddTime("find filter", System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds); }
+    }
+
+    private void ApplyFilterCore()
     {
         var raw = Query.Trim();
         if (raw.Length == 0)
@@ -193,7 +200,11 @@ public sealed partial class ArtistListPageViewModel : MobilePage
         if (item != null) Shell.OpenArtistCommand.Execute(item.Name);
     }
 
-    private void OnRefreshed(object? sender, EventArgs e) => Refresh();
+    // A heart toggled changes nothing an artist circle shows (~8 ms headless to rebuild 600).
+    private void OnRefreshed(object? sender, EventArgs e)
+    {
+        if (!ReferenceEquals(e, LibraryViewModel.FavouritesRefresh)) Refresh();
+    }
 
     public override void OnClosed()
     {

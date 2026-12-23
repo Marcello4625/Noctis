@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
+using Noctis.Helpers;
 using Noctis.Localization;
 using Noctis.Models;
 using Noctis.Services;
@@ -24,7 +25,8 @@ public partial class PlayerViewModel
     [ObservableProperty] private bool _removeMissingFromQueue;
 
     /// <summary>A short line for the notice pill: which missing songs were passed over, or that
-    /// playback stopped because none of what is left can be found. UI thread.</summary>
+    /// playback stopped because none of what is left can be found; also songs skipped because
+    /// they could not be played (see DescribeUnplayableRun). UI thread.</summary>
     public event EventHandler<string>? MissingTracksNotice;
 
     private sealed class MissingRun
@@ -106,6 +108,21 @@ public partial class PlayerViewModel
         return count == 1
             ? Loc.T(removed ? "Queue.MissingRemovedOne" : "Queue.MissingSkippedOne", title)
             : Loc.T(removed ? "Queue.MissingRemovedMany" : "Queue.MissingSkippedMany", count);
+    }
+
+    /// <summary>The notice line for the <paramref name="count"/>th song in a row that could not
+    /// be played (a playback error): skipped, or playback stopped there (the error breaker,
+    /// or nothing left in the queue). <paramref name="inUse"/>: the one song is held open by
+    /// another program (see VlcAudioPlayer.FileInUseError), which the line then says.</summary>
+    /// <remarks>Internal for tests (InternalsVisibleTo Noctis.Tests).</remarks>
+    internal static string DescribeUnplayableRun(int count, string? title, bool stopped, bool inUse = false)
+    {
+        var name = string.IsNullOrWhiteSpace(title) ? Loc.T("QueueToast.OneSong") : title!;
+        if (count <= 1 && inUse)
+            return Loc.T(stopped ? "Queue.UnplayableInUseStoppedOne" : "Queue.UnplayableInUseSkippedOne", name);
+        return count <= 1
+            ? Loc.T(stopped ? "Queue.UnplayableStoppedOne" : "Queue.UnplayableSkippedOne", name)
+            : Loc.T(stopped ? "Queue.UnplayableStoppedMany" : "Queue.UnplayableSkippedMany", count);
     }
 
     /// <summary>
@@ -259,6 +276,25 @@ public partial class PlayerViewModel
     }
 
     // ── Row marks ──
+
+    /// <summary>
+    /// Hide songs when their drive is disconnected: the queue's songs under <paramref name="lost"/>
+    /// are marked missing (Play passes over them, see <see cref="PlayTrack"/>), those under
+    /// <paramref name="returned"/> unmarked. By path, no disk is asked. UI thread.
+    /// </summary>
+    internal void MarkFolderAvailability(IReadOnlyList<string> lost, IReadOnlyList<string> returned)
+    {
+        if (lost.Count + returned.Count == 0) return;
+        void Mark(Track? t)
+        {
+            if (t == null || t.IsExternal) return;
+            if (lost.Count > 0 && FolderPathMatch.IsInOrSameAsAny(t.FilePath, lost)) t.IsFileMissing = true;
+            else if (returned.Count > 0 && FolderPathMatch.IsInOrSameAsAny(t.FilePath, returned)) t.IsFileMissing = false;
+        }
+        Mark(CurrentTrack);
+        foreach (var t in UpNext) Mark(t);
+        foreach (var t in History) Mark(t);
+    }
 
     private int _missingMarksGeneration;
 

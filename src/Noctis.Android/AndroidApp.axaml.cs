@@ -30,7 +30,11 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
     private const string LogTag = "Noctis";
 
     private readonly MobileTheme _theme = new();
-    private (string Appearance, string DarkTheme, string Accent, bool AccentFollowsTheme) _themeChoice = ("System", "Ink", MobileTheme.DefaultAccent, true);
+    private (string Appearance, string DarkTheme, string Accent, bool AccentFollowsTheme, bool AccentFollowsArtwork) _themeChoice = ("System", "Ink", MobileTheme.DefaultAccent, true, false);
+
+    // Match Artwork: the playing cover's vibrant colour (ShellViewModel.AccentFollowsArtwork), and the accent last worn.
+    private Avalonia.Media.Color? _coverColour;
+    private string? _wornAccent;
     private PlatformThemeVariant? _appliedSystem;
     private ShellViewModel? _shell;
     private Media3AudioPlayer? _player;
@@ -40,6 +44,14 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
     /// <summary>Completes when StartAsync has loaded the library (faulted if that failed); the
     /// account service's syncs wait for it.</summary>
     private readonly TaskCompletionSource _libraryLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when the shell has restored the queue at start (or the start failed).</summary>
+    private readonly TaskCompletionSource _shellReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>How long a Play from outside the app (a headset or car key that started the process,
+    /// see NoctisMediaButtonReceiver) waits for the restored queue. Under the playback service's own
+    /// deadline (NoctisPlaybackService.MediaButtonForegroundDeadlineMs, 4 s), past which it stops.</summary>
+    private static readonly TimeSpan SessionPlayWait = TimeSpan.FromSeconds(3);
 
     /// <summary>
     /// The running app, for the activity's lifecycle hooks. Declared <c>new</c> on purpose:
@@ -51,10 +63,6 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
 
     public override void Initialize()
     {
-        // First thing after the platform set the dispatcher up: until then every timer due
-        // within ~30 ms spins the main thread at a full core (see DispatcherClock).
-        if (!DispatcherClock.Align(Dispatcher.UIThread))
-            ALog.Warn(LogTag, "Dispatcher clock not aligned: this Avalonia renamed its fields");
         AvaloniaXamlLoader.Load(this);
     }
 
@@ -78,6 +86,7 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
         // bitmap budget cost a full decode again. The thumbnails live in the cache dir, which
         // Android may clear; a missing one is simply decoded from the source once more.
         LibraryService.ArtworkFileReplaced += ArtworkCache.Invalidate;
+        PersistenceService.ArtworkSaved += ArtworkCache.FileWritten;
         ArtworkThumbnailCache.Enable(Path.Combine((context.CacheDir ?? context.FilesDir!).AbsolutePath, "artwork_thumbs"));
         // Two cover decodes at a time: mid-range phones have two fast cores, and a grid fling
         // otherwise ran a full-size decode per tile at once (see CachedImage.MaxConcurrentDecodes).
@@ -116,7 +125,7 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
 
         _volume = new AndroidVolumeControl(context);
         var nowPlaying = new NowPlayingViewModel(_player, library, persistence, history, volume: _volume);
-        var account = CreateAccountService(context, library, persistence, stateRecorder, _libraryLoaded.Task);
+        var account = CreateAccountService(context, library, persistence, metadata, stateRecorder, _libraryLoaded.Task);
         // Desktop songs' lyrics come from the desktop (saved on the phone for offline use); every
         // other song reads its sidecars through SAF as before.
         var remoteLyrics = account is IRemoteLyricsSource source
@@ -131,9 +140,16 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
             // by title, artist and length only (Settings → Lyrics → Find Lyrics Online).
             Online = LrcLibOnlineLyricsSource.Create(persistence.DataDirectory, new HttpClient()),
         };
+        // Downloads from the computer: an ongoing progress card, then "Downloaded 12 songs"; the
+        // keeper keeps the process running under that card while they run in the background.
+        var downloadNotifier = account != null ? new AndroidDownloadNotifier(context) : null;
         var shell = new ShellViewModel(
             // Settings › Music Folders › Find All Music Automatically (MediaStore, opt-in).
-            new LibraryViewModel(library, persistence, new AndroidFolderPicker(), history) { DeviceMusic = AndroidDeviceMusic.Create(context) },
+            new LibraryViewModel(library, persistence, new AndroidFolderPicker(), history)
+            {
+                DeviceMusic = AndroidDeviceMusic.Create(context),
+                SortOffUiThread = true,
+            },
             nowPlaying,
             lyrics)
         {
@@ -145,16 +161,29 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
             Links = new AndroidUrlLauncher(context),
             // Account → Scan QR Code: Google's code scanner (no camera permission, see the class).
             QrScanner = new AndroidQrScanner(),
+            // Android 13+: notifications explained once at a start, then Android's dialog (GitHub #316).
+            NotificationPermission = new AndroidNotificationPermission(context),
             // Playlists ⋯ › Import Playlist: .m3u / .m3u8 files from the system document picker.
             PlaylistFiles = new AndroidPlaylistFilePicker(context),
             VersionText = DescribeVersion(context),
             Account = account,
+            DownloadNotifier = downloadNotifier,
+            DownloadKeeper = downloadNotifier != null ? new AndroidDownloadKeeper(context, downloadNotifier) : null,
+            // Songs left waiting (for Wi-Fi, or by an ended process) go on when the system runs this
+            // job, in the background too, not only when the app comes to the front.
+            DownloadWakeup = downloadNotifier != null ? new AndroidDownloadWakeup(context) : null,
+            // Off screen until MainActivity resumes (OnForegrounded): the wakeup's job may start the
+            // process with no activity, and DownloadActivity then knows the app is not in front.
+            IsSuspended = true,
             // Plays sent from the phone itself to Last.fm / ListenBrainz (Settings → Scrobbling).
             // Without an account there is no computer to send plays through: the phone sends them.
             Scrobbler = new PhoneScrobbler(persistence, new HttpClient()) { HasComputerRoute = account != null },
             // The desktop's album descriptions: Last.fm, asked by artist and album name only
             // when an album page opens (Settings → About says so).
             AlbumDescriptions = LastFmAlbumDescriptionSource.Create(persistence.DataDirectory, new HttpClient()),
+            // The artist page's biography: the desktop's, MusicBrainz and Wikipedia, asked by the
+            // artist's name only when an artist page opens (Last.fm refuses artist.getinfo, error 33).
+            ArtistBiographies = ArtistInfoBiographySource.Create(persistence, new HttpClient()),
             // Home's From Your Last.fm and Discover on Last.fm (GitHub #177): the charts of the
             // account connected in Settings → Scrobbling, read by its name only, cached for 12 h.
             LastFmTaste = new LastFmTasteService(new HttpClient(), Path.Combine(persistence.DataDirectory, "cache", "lastfm_taste.json")),
@@ -167,10 +196,18 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
             ArtistLogos = ArtistLogoKeys.FromAssembly(typeof(AndroidApp).Assembly) is { IsEmpty: false } logoKeys
                 ? ArtistLogoSource.Create(persistence.DataDirectory, new HttpClient(), library, logoKeys)
                 : null,
+            // Now Playing's and the album page's animated covers (Settings › Appearance › Animated
+            // Covers): the video chosen for the album on the phone, else cover.mp4 beside the phone's
+            // own songs, else the computer's loop, or Apple Music's for the phone's own albums (the
+            // desktop's lookup, asked by album and artist name only when a cover shows), saved under
+            // the app's cache folder (300 MB, least recently shown first; Clear cache empties it).
+            AnimatedCoverSource = CreateAnimatedCoverSource(context, account, library),
         };
         _shell = shell;
         // A fast word is one search, not one per letter (SearchPageViewModel.TypingDebounce).
         shell.Search.TypingDebounce = TimeSpan.FromMilliseconds(150);
+        // The same for the list pages' Find fields (Songs, Albums, Artists).
+        Noctis.Mobile.Views.FindField.TypingDebounce = TimeSpan.FromMilliseconds(150);
 
         if (account != null)
         {
@@ -189,17 +226,50 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
         // through PlaybackQueue; they arrive on a Java binder thread, hence the dispatcher hop.
         _player.SessionNextRequested += (_, _) => Dispatcher.UIThread.Post(() => shell.Player.NextCommand.Execute(null));
         _player.SessionPreviousRequested += (_, _) => Dispatcher.UIThread.Post(() => shell.Player.PreviousCommand.Execute(null));
+        // Play with nothing loaded (the queue ran out, or a restored queue): what the in-app Play does.
+        // A key that started the process comes before the queue is restored: it waits for that.
+        _player.SessionPlayRequested += (_, _) => Dispatcher.UIThread.Post(async () =>
+        {
+            if (!_shellReady.Task.IsCompleted
+                && await Task.WhenAny(_shellReady.Task, Task.Delay(SessionPlayWait)) != _shellReady.Task)
+            {
+                DebugLog.Write("Audio", "Play from outside the app dropped: the queue was not restored in time");
+                return;
+            }
+            DebugLog.Write("Audio", "Play from outside the app: starting the restored song");
+            shell.Player.Play();
+        });
         // Whether those buttons are drawn enabled. Read synchronously from the same Java
         // thread, so they stay plain field reads on the ViewModel (see NowPlayingViewModel.
         // HasNext/HasPrevious) — ExoPlayer's own item list is the wrong source because it
         // holds at most the current track plus one prepared successor.
         _player.HasNextInQueue = () => shell.Player.HasNext;
         _player.HasPreviousInQueue = () => shell.Player.HasPrevious;
+        // The session only asks again when told: without this, Repeat switched on for the last
+        // song left the lock screen without Next.
+        shell.Player.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(NowPlayingViewModel.HasNext) or nameof(NowPlayingViewModel.HasPrevious)
+                or nameof(NowPlayingViewModel.CurrentTrack))
+                Dispatcher.UIThread.Post(() => _player.NotifyQueueCommandsChanged());
+        };
+
+        // DIAGNOSTIC ONLY, off unless set: lyrics layers taken away to bisect the phone's cost
+        // (`adb shell setprop debug.noctis.lyr.noblur 1` etc., then restart; LyricsDiagnostics).
+        LyricsDiagnostics.NoLineBlur = ReadSystemProperty("debug.noctis.lyr.noblur") == "1";
+        LyricsDiagnostics.NoBands = ReadSystemProperty("debug.noctis.lyr.nobands") == "1";
+        LyricsDiagnostics.NoBackdrop = ReadSystemProperty("debug.noctis.lyr.nobackdrop") == "1";
+        LyricsDiagnostics.NoDither = ReadSystemProperty("debug.noctis.lyr.nodither") == "1";
+        if (LyricsDiagnostics.Any)
+            DebugLog.Write("Stalls", $"Lyrics diagnostics: noblur={LyricsDiagnostics.NoLineBlur} nobands={LyricsDiagnostics.NoBands}"
+                + $" nobackdrop={LyricsDiagnostics.NoBackdrop} nodither={LyricsDiagnostics.NoDither}");
 
         if (ApplicationLifetime is IActivityApplicationLifetime activity)
             activity.MainViewFactory = () =>
             {
                 var view = new ShellView { DataContext = shell };
+                // The first ⋯ after launch built its card in the tap's frame: build it while idle.
+                view.AttachedToVisualTree += (_, _) => view.PrebuildMenuSoon();
                 // Scroll-freeze diagnostic, off unless `adb shell setprop debug.noctis.stalls 1`.
                 if (ReadSystemProperty("debug.noctis.stalls") == "1")
                     view.AttachedToVisualTree += (_, _) =>
@@ -214,13 +284,40 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
         base.OnFrameworkInitializationCompleted();
     }
 
+    private static AnimatedCoverSource? CreateAnimatedCoverSource(Context context, INoctisAccountService? account, ILibraryService library)
+    {
+        try
+        {
+            // The video view the cover's NativeControlHost shows (a muted ExoPlayer of its own).
+            Noctis.Mobile.Views.AnimatedCoverView.SurfaceFactory = () => new AndroidAnimatedCoverSurface(context);
+            var folders = new SafTrackFileAccess(context);
+            var cache = new AnimatedCoverCache(Path.Combine(context.CacheDir!.AbsolutePath, "animated_covers"));
+            // Apple's public search and album pages, as the desktop's HttpClient asks them.
+            var appleHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            appleHttp.DefaultRequestHeaders.UserAgent.ParseAdd("Noctis/1.0");
+            appleHttp.DefaultRequestHeaders.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+            var apple = AppleMusicLoops.For(appleHttp, Path.Combine(cache.Folder, "apple_music_misses.json"),
+                id => library.GetAlbumById(id)?.Tracks);
+            // Album ⋯ › Choose Animated Cover: copies kept out of backups (a loop is tens of MB and
+            // Android's backup gives up on an app past 25 MB), not in the cache Clear cache empties.
+            var chosen = new ChosenAnimatedCovers(Path.Combine(context.NoBackupFilesDir!.AbsolutePath, "animated_covers"));
+            return AnimatedCoverSource.ForAccount(cache, () => AndroidNetwork.IsUnmetered(context), account,
+                t => folders.FindSibling(t.FilePath, AnimatedCoverLocator.SidecarNames), chosen, apple);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("AnimatedCover", $"Animated covers unavailable: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
     /// <summary>
     /// The phone's link to the owner's Noctis desktop (Settings → Account). Null while the
     /// feature is parked (<see cref="PhoneAccountFeatures"/>) or if it cannot be built: Settings
     /// then shows no Account section, the sheet no download actions, and the player never streams.
     /// </summary>
     private static INoctisAccountService? CreateAccountService(Context context, ILibraryService library,
-        IPersistenceService persistence, NoctisStateRecorder stateRecorder, Task libraryReady)
+        IPersistenceService persistence, IMetadataService metadata, NoctisStateRecorder stateRecorder, Task libraryReady)
     {
         if (!PhoneAccountFeatures.Enabled) return null;
         // The service's TLS: its pin check wired into AndroidMessageHandler.
@@ -238,13 +335,15 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
             {
                 LibraryReady = libraryReady,
                 // Settings → Downloads → Wi-Fi only: a download on mobile data is refused.
-                IsOnWifi = () => AndroidNetwork.IsUnmetered(context),
+                IsOnWifi = () => AndroidNetwork.IsOnWifi(context),
                 // No ALAC decoder, neither the phone's nor the bundled FFmpeg (a build without
                 // Libs/media3-decoder-ffmpeg): the desktop sends its ALAC songs as FLAC.
                 PreferFlacForAlac = !Media3AudioPlayer.HasDecoder("audio/alac"),
                 // "Send phone songs to computer" reads the phone's songs as playback does: the SAF
                 // document through its file descriptor, streamed, never copied.
                 LocalFiles = new SafTrackFileAccess(context),
+                // A download the computer no longer has and the library holds no row for: its own tags.
+                ReadFileTags = metadata.ReadTrackMetadata,
             };
         }
         catch (Exception ex)
@@ -268,7 +367,8 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
                 var linked = account.IsSignedIn ? account.Account : null;
                 if (linked != null)
                 {
-                    AndroidStreamTrust.Install(linked.Fingerprint, new Uri(linked.ServerUrl).Host);
+                    AndroidStreamTrust.Install(linked.Fingerprint, new Uri(linked.ServerUrl).Host,
+                        webTrust: linked.IsPublic(linked.ServerUrl));
                     _player?.SetStreamAuth(linked.ServerUrl, linked.DeviceKey);
                 }
                 else
@@ -336,24 +436,32 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
             // Themes came in after the dark styles: the first start migrates Theme + Background once.
             if (await PhoneThemes.MigrateAsync(persistence, settings))
                 DebugLog.Write("Theme", $"Migrated to the {settings.MobileThemeName} theme (Match Theme {settings.MobileAccentFollowsTheme})");
-            ApplyTheme(settings.MobileAppearance, PhoneThemes.DarkThemeFor(settings), settings.AccentColorHex, settings.MobileAccentFollowsTheme);
+            ApplyTheme(settings.MobileAppearance, PhoneThemes.DarkThemeFor(settings), settings.AccentColorHex, settings.MobileAccentFollowsTheme, settings.MobileAccentFollowsArtwork);
             // Settings › Appearance › Smooth Motion: up to 120 Hz unless the user chose Standard.
             AndroidFrameRate.Instance.Request(settings.MobileSmoothMotion);
             // Settings › Background, before the first page paints rather than after the library loads.
             _shell!.Background.ApplySettings(settings);
             // The Library rows need only the settings: on screen now, not after the loads below.
             _shell!.Library.ApplySettings(settings);
+            // Settings › Artist Separators, before the library builds (or restores) its artist list.
+            ArtistSeparatorsViewModel.ApplySaved(settings);
+            // Settings › Genre Separators, before the library loads and anything reads its genres.
+            GenreSeparatorsViewModel.ApplySaved(settings);
             // No SetGapless(settings.GaplessPlaybackEnabled): the phone is always gapless
             // (NowPlayingViewModel turns it on), whatever a desktop-written settings.json says.
             await history.PreloadAsync();
             await library.LoadAsync();
             _libraryLoaded.TrySetResult();
-            await _shell!.InitializeAsync();
-            // Scan on Startup (desktop parity): new songs in the folders show up on their own.
+            // The settings read above, handed along: the start reads settings.json once.
+            await _shell!.InitializeAsync(settings);
+            _shellReady.TrySetResult();
+            // Settings › Library › Scan Library: new songs in the folders show up on their own, at
+            // every start (the default), the first start of a day or week, or only on Rescan.
             _ = _shell.Library.ScanAtStartupAsync();
         }
         catch (Exception ex)
         {
+            _shellReady.TrySetResult();
             // Failed before the library loaded: syncs fail rather than save a library.json without the local songs.
             if (_libraryLoaded.TrySetException(ex)) _ = _libraryLoaded.Task.Exception; // logged below, not "unobserved"
             DebugLog.Write("Startup", $"Android startup failed: {ex}");
@@ -391,6 +499,13 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
         _shell.Library.RecheckDeviceMusic();
     }
 
+    /// <summary>The download notification's Cancel (DownloadCancelReceiver, main thread): every download
+    /// stops and is no longer asked for.</summary>
+    public void CancelDownloads() => Dispatcher.UIThread.Post(() =>
+    {
+        if (_shell?.Downloads is { } downloads) _ = downloads.CancelAsync();
+    });
+
     /// <summary>Activity Back: give the shell first refusal so a full-screen overlay closes
     /// instead of the activity finishing. See <see cref="ShellViewModel.TryHandleSystemBack"/>.</summary>
     public bool TryHandleSystemBack() => _shell?.TryHandleSystemBack() ?? false;
@@ -406,22 +521,42 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
 
     /// <summary>Settings (and startup, and a system dark-mode switch) re-theme through here.</summary>
     public void ApplyTheme(string appearance, string darkTheme, string accentHex) =>
-        ApplyTheme(appearance, darkTheme, accentHex, _themeChoice.AccentFollowsTheme);
+        ApplyTheme(appearance, darkTheme, accentHex, _themeChoice.AccentFollowsTheme, _themeChoice.AccentFollowsArtwork);
 
     /// <summary>A colour theme's own accent wins while <paramref name="accentFollowsTheme"/> (Match Theme).</summary>
-    public void ApplyTheme(string appearance, string darkTheme, string accentHex, bool accentFollowsTheme)
+    public void ApplyTheme(string appearance, string darkTheme, string accentHex, bool accentFollowsTheme) =>
+        ApplyTheme(appearance, darkTheme, accentHex, accentFollowsTheme, _themeChoice.AccentFollowsArtwork);
+
+    /// <summary>The playing cover's colour stands in for the accent while <paramref name="accentFollowsArtwork"/> (Match Artwork).</summary>
+    public void ApplyTheme(string appearance, string darkTheme, string accentHex, bool accentFollowsTheme, bool accentFollowsArtwork)
     {
-        _themeChoice = (appearance, darkTheme, accentHex, accentFollowsTheme);
+        _themeChoice = (appearance, darkTheme, accentHex, accentFollowsTheme, accentFollowsArtwork);
         var system = SystemVariant();
         _appliedSystem = system;
         var resolved = MobileTheme.Resolve(appearance, darkTheme, system);
-        var accent = PhoneThemes.EffectiveAccent(resolved, accentHex, accentFollowsTheme);
+        var accent = PhoneThemes.EffectiveAccent(resolved, accentHex, accentFollowsTheme, accentFollowsArtwork, _coverColour);
         DebugLog.Write("Theme", $"{appearance}/{darkTheme} on a {system} system -> {resolved}, accent {accent}");
         _theme.Apply(this, resolved, accent);
+        _wornAccent = accent;
+        // Match Artwork: the shell decodes the playing cover's colour only while on (CoverColourChanged).
+        if (_shell != null) _shell.AccentFollowsArtwork = accentFollowsArtwork;
         // The theme rebuilt its palette: the background mesh goes back on top, its glass in the theme's colours.
         _shell?.Background.Reassert(PhoneThemes.DarkOrInk(darkTheme).Id);
         // Avalonia resets the status bar icons to the new theme; a page's own choice wins again.
         Dispatcher.UIThread.Post(ReassertStatusBarIcons, DispatcherPriority.Background);
+    }
+
+    /// <summary>The playing cover's vibrant colour (ShellViewModel, under Match Artwork). Under Match Artwork the
+    /// accent blends into it, or back to the chosen one without a cover; only the accent overlay
+    /// changes (<see cref="MobileTheme.SetAccent"/>), not the whole theme.</summary>
+    public void CoverColourChanged(Avalonia.Media.Color? cover)
+    {
+        _coverColour = cover;
+        if (!_themeChoice.AccentFollowsArtwork || _theme.ThemeName is not { } resolved) return;
+        var accent = PhoneThemes.EffectiveAccent(resolved, _themeChoice.Accent, _themeChoice.AccentFollowsTheme, true, cover);
+        if (string.Equals(accent, _wornAccent, StringComparison.OrdinalIgnoreCase)) return;
+        _wornAccent = accent;
+        _theme.SetAccent(this, accent, MobileTheme.AccentBlend);
     }
 
     /// <summary>The status bar icons a page asked for (<see cref="SetStatusBarIcons"/>); null = the theme's.</summary>
@@ -473,7 +608,7 @@ public partial class AndroidApp : Avalonia.Application, IThemeHost
     public void OnConfigurationChanged()
     {
         if (SystemVariant() == _appliedSystem) return;   // rotation, font scale, our own night-mode echo
-        ApplyTheme(_themeChoice.Appearance, _themeChoice.DarkTheme, _themeChoice.Accent, _themeChoice.AccentFollowsTheme);
+        ApplyTheme(_themeChoice.Appearance, _themeChoice.DarkTheme, _themeChoice.Accent, _themeChoice.AccentFollowsTheme, _themeChoice.AccentFollowsArtwork);
     }
 
     /// <summary>

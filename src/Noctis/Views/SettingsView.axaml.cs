@@ -33,7 +33,9 @@ public partial class SettingsView : UserControl
     public SettingsView()
     {
         InitializeComponent();
+        InitSubTabs();
         DeferTabPages();
+        InitWarmUp();
 
         if (EqSavePresetButton.Flyout is Flyout eqPresetFlyout)
         {
@@ -50,6 +52,11 @@ public partial class SettingsView : UserControl
         };
         SettingsSearchBox.KeyDown += OnSearchBoxKeyDown;
         DataContextChanged += OnSettingsDataContextChanged;
+        // The rail pill follows its row when the rows move or resize (no slide then).
+        RailHost.LayoutUpdated += (_, _) =>
+        {
+            if (!_railPillSlidePending) PlaceRailPill(animate: false);
+        };
 
         // Output Device picker: re-enumerate the endpoints as the dropdown opens, so a
         // just-plugged DAC (or a default-device change) shows up without leaving Settings.
@@ -80,10 +87,13 @@ public partial class SettingsView : UserControl
         PreampSlider.SizeChanged += (_, _) => UpdatePreampVisual();
         DispatcherTimer.RunOnce(UpdatePreampVisual, TimeSpan.FromMilliseconds(10));
 
-        // Drop focus from the ListenBrainz token box when the user clicks anywhere
-        // outside it, same behaviour as the top-bar search box. Tunnel so it runs
-        // before inner controls handle the press.
-        AddHandler(PointerPressedEvent, OnSettingsPointerPressed, RoutingStrategies.Tunnel);
+        // Integrations (owner 12-17, design C): the tiles' columns, the tiles' clicks, the pop-up.
+        InitIntegrations();
+        InitLyricsBackground();
+        // Settings › Statistics (layout B): the pill under a card is part of its words for the
+        // search ("clear history", "view all stats" find their card and Enter opens its sub-tab).
+        SettingsSearchIndex.SetSearchBody(StatsTopCard, StatsViewAllButton);
+        SettingsSearchIndex.SetSearchBody(StatsHistoryCard, StatsClearHistoryButton);
 
         // The EQ preset combo lives inside SettingsScrollViewer; its momentum-scroll
         // behavior would otherwise consume wheel events routed through it, including
@@ -187,8 +197,8 @@ public partial class SettingsView : UserControl
     // ── A plugin's own view, in place of its page ──
 
     /// <summary>
-    /// The size this view needs to give an open plugin view the size it asks for (its hint, else
-    /// PluginViewWindow's defaults) with the rail, the header and the margins around it; null once
+    /// The size this view needs to give an open plugin view the room it needs (PluginViewSize) with
+    /// the rail, the header and the margins around it; null once
     /// the view leaves. MainWindow grows the Settings card to it (SizeSettingsCard).
     /// </summary>
     public event Action<Size?>? CardSizeRequested;
@@ -241,19 +251,22 @@ public partial class SettingsView : UserControl
     }
 
     /// <summary>
-    /// The size a plugin view asks for, as its window would open (PluginViewWindow.Resolve, no
-    /// screen cap: the main window caps the card): the hint per axis, else 1000 x 680, never under
-    /// the minimum; on a size-to-content axis the control's own desired size.
+    /// The room a plugin view needs in place of its page: its minimum size (PluginViewWindow.Resolve,
+    /// no screen cap: the main window caps the card; the hint's minimum, else 480 x 360), and on a
+    /// size-to-content axis the control's own desired size, never under that minimum. Not the
+    /// preferred window size (1000 x 680 by default): that is for the pop-out window, and asking it
+    /// of the card made every plugin view grow Settings far past its other pages (Discord "Fix.
+    /// That. Modal.", 11-06). The card never shrinks below its own size, so most views just fill it.
     /// </summary>
     internal static Size PluginViewSize(Noctis.Services.Plugins.PluginViewSizeHint hint, Control? content)
     {
         var size = PluginViewWindow.Resolve(hint, null);
-        double width = size.Width, height = size.Height;
+        double width = size.MinWidth, height = size.MinHeight;
         var byWidth = size.SizeToContent.HasFlag(SizeToContent.Width);
         var byHeight = size.SizeToContent.HasFlag(SizeToContent.Height);
         if (content is not null && (byWidth || byHeight))
         {
-            content.Measure(new Size(byWidth ? double.PositiveInfinity : width, byHeight ? double.PositiveInfinity : height));
+            content.Measure(new Size(byWidth ? double.PositiveInfinity : size.Width, byHeight ? double.PositiveInfinity : size.Height));
             if (byWidth) width = Math.Max(size.MinWidth, content.DesiredSize.Width);
             if (byHeight) height = Math.Max(size.MinHeight, content.DesiredSize.Height);
             content.InvalidateMeasure(); // its slot measures it again with the real room
@@ -358,6 +371,7 @@ public partial class SettingsView : UserControl
     {
         (SettingsViewModel.TabGeneral, "GeneralTabPanel"),
         (SettingsViewModel.TabAppearance, "AppearanceTabPanel"),
+        (SettingsViewModel.TabPages, "PagesTabPanel"),
         (SettingsViewModel.TabPlayer, "PlayerTabPanel"),
         (SettingsViewModel.TabLyrics, "LyricsTabPanel"),
         (SettingsViewModel.TabShortcuts, "ShortcutsTabPanel"),
@@ -376,14 +390,48 @@ public partial class SettingsView : UserControl
         if (_searchIndex is not null) return _searchIndex;
         // The index reads every card's text and visibility, which needs each page bound.
         foreach (var (tab, _) in TabPanels)
-            RealizeTabPage(tab, animate: false);
+            RealizeTabPage(tab);
         var panels = new List<(string Tab, Control Panel)>();
         foreach (var (tab, name) in TabPanels)
         {
             if (this.FindControl<Control>(name) is { } panel)
+            {
+                RealizeListRows(panel);
                 panels.Add((tab, panel));
+            }
         }
         return _searchIndex = SettingsSearchIndex.Build(panels);
+    }
+
+    /// <summary>
+    /// Rows a list builds from a template (the Shortcuts tab's actions and groups, General's
+    /// sidebar pages) only exist once the list is laid out, and a page never shown is never
+    /// laid out: "Play / Pause" found nothing until the Shortcuts tab had been opened. Builds
+    /// those rows (templates only, no layout) so the index sees their labels.
+    /// </summary>
+    private static void RealizeListRows(Control panel)
+    {
+        var done = new HashSet<ItemsControl>();
+        bool found;
+        do
+        {
+            found = false;
+            // Repeat: a row can hold a list of its own (a shortcut group's rows).
+            foreach (var list in Avalonia.LogicalTree.LogicalExtensions.GetLogicalDescendants(panel).OfType<ItemsControl>().ToList())
+            {
+                // Pickers' entries are choices, not setting labels, and live in a popup.
+                if (list is ComboBox || !done.Add(list)) continue;
+                found = true;
+                list.ApplyTemplate();
+                foreach (var presenter in list.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.ItemsPresenter>())
+                    presenter.ApplyTemplate();
+                foreach (var row in list.GetRealizedContainers())
+                {
+                    if (row is Avalonia.Controls.Presenters.ContentPresenter cp) cp.ApplyTemplate();
+                    else if (row is TemplatedControl tc) tc.ApplyTemplate();
+                }
+            }
+        } while (found);
     }
 
     // ── Lazy tab pages (GitHub #139) ──
@@ -417,32 +465,207 @@ public partial class SettingsView : UserControl
         }
     }
 
-    /// <summary>
-    /// Puts <paramref name="tab"/>'s page back in its original slot. With
-    /// <paramref name="animate"/> it enters from the tab-page hidden state (faded, 6 px
-    /// down) so the first visit glides in like every later one.
-    /// </summary>
-    private void RealizeTabPage(string tab, bool animate)
+    /// <summary>Puts <paramref name="tab"/>'s page back in its original slot.</summary>
+    private void RealizeTabPage(string tab)
     {
+        if (FinishPartialPage(tab))
+        {
+            QueueSubTabWarmUp(tab); // the warm-up had started on it
+            return;
+        }
         if (_tabHost is null || !_deferredTabPages.Remove(tab, out var page)) return;
+        InsertTabPage(page);
+        QueueSubTabWarmUp(tab);
+    }
 
+    private void InsertTabPage(Control page)
+    {
+        var host = _tabHost!;
         var order = _tabHostOrder.IndexOf(page);
-        var index = _tabHost.Children.Count(c => _tabHostOrder.IndexOf(c) < order);
-        if (animate)
+        var index = host.Children.Count(c => _tabHostOrder.IndexOf(c) < order);
+        host.Children.Insert(index, page);
+    }
+
+    // ── Page switch motion (owner 11-14: "clean and smooth" through the categories) ──
+
+    // The outgoing page goes at once (the pages share one StackPanel: two visible would stack,
+    // and keeping the old one drawing would double the cost of the heaviest frame); the
+    // incoming one fades in from a few px below (a page further down the rail) or above (one
+    // further up). The glide
+    // starts after the page's first layout pass (Loaded priority): a page's first visit styles
+    // and lays out hundreds of controls, and a transition started with the click had most of
+    // its 200 ms used up before the first frame showed, which read as a plain swap.
+    internal const double PageEnterOffset = 10;
+    internal static readonly TimeSpan PageEnterDuration = TimeSpan.FromMilliseconds(200);
+    internal static readonly TimeSpan RailPillDuration = TimeSpan.FromMilliseconds(220);
+    // PluginPageEase's curve: a quick start that settles softly, no overshoot.
+    private static readonly Avalonia.Animation.Easings.Easing MotionEase = new CubicBezierEase(0.2, 0.9, 0.3, 1);
+
+    private string? _shownTab;
+    private Control? _enteringPage;
+    private int _pageMotionGeneration;
+
+    /// <summary>The app's reduce-motion switch (inherited); on, every switch here is instant.</summary>
+    private bool MotionOff => Noctis.Controls.TransportGlyph.GetReduceMotion(this);
+
+    private Control? TabPageFor(string? tab)
+    {
+        foreach (var (key, name) in TabPanels)
+            if (key == tab) return this.FindControl<Control>(name);
+        return null;
+    }
+
+    private static Avalonia.Media.Transformation.TransformOperations Translate(double x, double y)
+    {
+        var builder = Avalonia.Media.Transformation.TransformOperations.CreateBuilder(1);
+        builder.AppendTranslate(x, y);
+        return builder.Build();
+    }
+
+    /// <summary>A page at rest: fully opaque, no offset, nothing running.</summary>
+    private static void SettlePage(Control page)
+    {
+        // Transitions first: dropping them ends a running glide on its local (end) value.
+        page.ClearValue(TransitionsProperty);
+        page.ClearValue(OpacityProperty);
+        page.ClearValue(RenderTransformProperty);
+    }
+
+    /// <summary>
+    /// Brings <paramref name="tab"/>'s page on (realizing it on its first visit). With
+    /// <paramref name="animate"/> it glides in; a switch during a glide settles the page that was
+    /// coming in at once and starts the new one from its own start, so nothing is left half faded.
+    /// </summary>
+    private void ShowTabPage(string tab, bool animate)
+    {
+        var previous = _shownTab;
+        _shownTab = tab;
+        RealizeTabPage(tab);
+        var page = TabPageFor(tab);
+        var generation = ++_pageMotionGeneration;
+
+        if (_enteringPage is { } entering && !ReferenceEquals(entering, page)) SettlePage(entering);
+        _enteringPage = null;
+        if (TabPageFor(previous) is { } left && !ReferenceEquals(left, page)) SettlePage(left);
+        if (page is null) return;
+
+        var vm = _trackedViewModel;
+        if (!animate || previous is null || previous == tab || vm is null || MotionOff || !IsEffectivelyVisible)
         {
-            page.Opacity = 0;
-            page.RenderTransform = Avalonia.Media.Transformation.TransformOperations.Parse("translateY(6px)");
+            SettlePage(page);
+            return;
         }
-        _tabHost.Children.Insert(index, page);
-        if (animate)
+
+        var keys = vm.Sections.Select(s => s.Key).ToList();
+        GlideIn(page, keys.IndexOf(tab) >= keys.IndexOf(previous) ? 1 : -1, generation);
+    }
+
+    /// <summary>
+    /// <paramref name="page"/> (a tab's page, or a sub-tab's cards) fades in from
+    /// <see cref="PageEnterOffset"/> below (<paramref name="direction"/> 1) or above (-1), once it
+    /// has been laid out; a newer switch (<paramref name="generation"/>) cancels the start.
+    /// </summary>
+    private void GlideIn(Control page, int direction, int generation)
+    {
+        page.Transitions = null; // the start state goes on instantly
+        page.Opacity = 0;
+        page.RenderTransform = Translate(0, direction * PageEnterOffset);
+        _enteringPage = page;
+        Dispatcher.UIThread.Post(() =>
         {
-            // Released once the tab-page style (and its transitions) is on the page.
-            Dispatcher.UIThread.Post(() =>
+            if (generation != _pageMotionGeneration) return; // another switch took over
+            page.Transitions = new Avalonia.Animation.Transitions
             {
-                page.ClearValue(OpacityProperty);
-                page.ClearValue(RenderTransformProperty);
-            }, DispatcherPriority.Loaded);
+                new Avalonia.Animation.DoubleTransition { Property = OpacityProperty, Duration = PageEnterDuration, Easing = MotionEase },
+                new Avalonia.Animation.TransformOperationsTransition { Property = RenderTransformProperty, Duration = PageEnterDuration, Easing = MotionEase },
+            };
+            page.Opacity = 1;
+            page.RenderTransform = Translate(0, 0);
+        }, DispatcherPriority.Loaded);
+    }
+
+    // ── Rail selection pill ──
+
+    private readonly List<Button> _railRows = new();
+    private Rect _railPillRect;
+    private bool _railPillSlidePending;
+
+    /// <summary>
+    /// A switch: the pill slides once the new page has been laid out, in step with the page's
+    /// glide (started with the click, a first visit's layout pass ate most of the slide). The
+    /// rows don't move on a switch, so layout passes in between leave the pill where it is.
+    /// </summary>
+    private void SlideRailPill()
+    {
+        if (MotionOff || !IsEffectivelyVisible)
+        {
+            PlaceRailPill(animate: false);
+            return;
         }
+        if (_railPillSlidePending) return; // one slide per frame, to the row selected by then
+        _railPillSlidePending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _railPillSlidePending = false;
+            PlaceRailPill(animate: true);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private Button? ActiveRailRow()
+    {
+        if (_railRows.Count == 0 || _railRows.Any(r => TopLevel.GetTopLevel(r) is null))
+        {
+            _railRows.Clear();
+            _railRows.AddRange(RailHost.GetVisualDescendants().OfType<Button>().Where(b => b.Classes.Contains("rail-item")));
+        }
+        return _railRows.FirstOrDefault(r => r.DataContext is SettingsSection { IsSelected: true });
+    }
+
+    /// <summary>
+    /// Puts the accent pill under the selected rail row. On a switch (<paramref name="animate"/>)
+    /// it slides there; when the rows themselves move or resize (window size, Interface Size) it
+    /// follows at once.
+    /// </summary>
+    private void PlaceRailPill(bool animate)
+    {
+        var pill = RailSelectionPill;
+        var row = ActiveRailRow();
+        if (row is null || !row.IsEffectivelyVisible || row.Bounds.Width <= 0
+            || row.TranslatePoint(default, RailHost) is not { } origin)
+        {
+            if (_railPillRect != default) pill.Opacity = 0;
+            _railPillRect = default;
+            return;
+        }
+
+        var rect = new Rect(origin, row.Bounds.Size);
+        if (rect == _railPillRect) return;
+        var slide = animate && _railPillRect != default && !MotionOff && IsEffectivelyVisible;
+        if (rect.Size != _railPillRect.Size)
+        {
+            pill.Width = rect.Width;
+            pill.Height = rect.Height;
+        }
+        // One Transitions instance for the pill's life: a second switch mid-slide then turns it
+        // from where it is (a fresh instance would restart it from the old target).
+        var transitions = _railPillTransitions ??= new Avalonia.Animation.Transitions
+        {
+            new Avalonia.Animation.TransformOperationsTransition { Property = RenderTransformProperty, Duration = RailPillDuration, Easing = MotionEase },
+        };
+        pill.Transitions = slide ? transitions : null; // null also ends a running slide
+        pill.RenderTransform = Translate(rect.X, rect.Y);
+        pill.Transitions = transitions; // re-arming never animates
+        pill.Opacity = 1;
+        _railPillRect = rect;
+    }
+
+    private Avalonia.Animation.Transitions? _railPillTransitions;
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == Noctis.Controls.TransportGlyph.ReduceMotionProperty)
+            Classes.Set("motion-off", MotionOff);
     }
 
     /// <summary>Focus the rail's search box (Ctrl+F while the modal is open).</summary>
@@ -462,6 +685,7 @@ public partial class SettingsView : UserControl
 
         if (DataContext is not SettingsViewModel vm) return;
         var counts = index.CountByTab(query);
+        SettingsSearchNoResults.IsVisible = query.Trim().Length > 0 && counts.Count == 0;
         foreach (var section in vm.Sections)
             section.MatchCount = counts.TryGetValue(section.Key, out var n) ? n : 0;
 
@@ -487,7 +711,12 @@ public partial class SettingsView : UserControl
                 if (_searchIndex?.FirstMatch(SettingsSearchBox.Text ?? string.Empty, vm.SelectedSettingsTab) is { } hit)
                 {
                     if (hit.Tab != vm.SelectedSettingsTab) vm.SelectedSettingsTab = hit.Tab;
+                    PickSubTabOf(hit);
                     hit.Card.BringIntoView();
+                    // An Integrations tile: its options live in its pop-up, so Enter opens it there.
+                    if (IntegrationKeyOf(hit.Card) is { } key) vm.OpenIntegrationPopupCommand.Execute(key);
+                    // The lyrics background's options live in its pop-up: Enter opens it.
+                    else if (LyricsBackgroundSearchOpensPopup(hit, SettingsSearchBox.Text ?? string.Empty)) _ = OpenLyricsBackgroundPopupAsync();
                 }
                 e.Handled = true;
                 break;
@@ -629,41 +858,26 @@ public partial class SettingsView : UserControl
             EqSavePresetButton.Flyout?.Hide();
     }
 
-    private void OnSettingsPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        var tokenBox = this.FindControl<TextBox>("ListenBrainzTokenBox");
-        if (tokenBox is not { IsFocused: true })
-            tokenBox = this.FindControl<TextBox>("ListenBrainzApiUrlBox");
-        if (tokenBox is not { IsFocused: true })
-            return;
-
-        bool insideBox = false;
-        if (e.Source is Visual clickSource)
-        {
-            Visual? v = clickSource;
-            while (v != null)
-            {
-                if (ReferenceEquals(v, tokenBox)) { insideBox = true; break; }
-                v = v.GetVisualParent();
-            }
-        }
-
-        if (!insideBox)
-            Dispatcher.UIThread.Post(() => SettingsScrollViewer.Focus(NavigationMethod.Pointer),
-                DispatcherPriority.Background);
-    }
-
     private void OnSettingsDataContextChanged(object? sender, EventArgs e)
     {
         if (_trackedViewModel != null)
+        {
             _trackedViewModel.PropertyChanged -= OnSettingsViewModelPropertyChanged;
+            _trackedViewModel.SubTabPicked -= OnSubTabPicked;
+            _trackedViewModel.SubTabsChanged -= OnSubTabsChanged;
+        }
 
         _trackedViewModel = DataContext as SettingsViewModel;
 
         if (_trackedViewModel != null)
         {
             _trackedViewModel.PropertyChanged += OnSettingsViewModelPropertyChanged;
-            RealizeTabPage(_trackedViewModel.SelectedSettingsTab, animate: false);
+            _trackedViewModel.SubTabPicked += OnSubTabPicked;
+            _trackedViewModel.SubTabsChanged += OnSubTabsChanged;
+            ApplySubTabVisibility();
+            UpdateSubTabStrip();
+            ShowTabPage(_trackedViewModel.SelectedSettingsTab, animate: false);
+            PlaceRailPill(animate: false);
         }
     }
 
@@ -673,31 +887,44 @@ public partial class SettingsView : UserControl
         {
             // The media-folders card is the first card on the Library tab (the view model
             // already switched tabs), so landing there is just a scroll to the top.
+            // The lyrics page's island ⋯ ▸ Lyrics background settings (the tab switch came first).
+            case SettingsViewModel.DropDownsRelabeled:
+                RestoreDropDownChoicesSoon();
+                break;
+            case nameof(SettingsViewModel.LyricsBackgroundScrollRequest):
+                ScrollToLyricsBackground();
+                break;
             case nameof(SettingsViewModel.MediaFoldersScrollRequest):
             case nameof(SettingsViewModel.SelectedSettingsTab):
                 if (_trackedViewModel is { } selected)
-                    RealizeTabPage(selected.SelectedSettingsTab, animate: true);
+                {
+                    UpdateSubTabStrip();
+                    ShowTabPage(selected.SelectedSettingsTab, animate: true);
+                    SlideRailPill();
+                }
+                NoteWarmUpActivity(WarmUpIdle); // the glide and the pill first
                 ScrollToTop();
                 Dispatcher.UIThread.Post(LogStyleProbe, DispatcherPriority.Background);
                 break;
 
-            // Phone app / Web Remote / Local API turned on: their body glides open below the
-            // fold (Local API is the page's last card), so follow the card down as it grows.
+            // A search shows every sub-tab's cards; cleared, the picked one alone again.
+            case nameof(SettingsViewModel.IsSearchActive):
+                ApplySubTabVisibility();
+                break;
+
+            case nameof(SettingsViewModel.OpenIntegration):
+                if (_trackedViewModel is { } integrationsVm) OnOpenIntegrationChanged(integrationsVm.OpenIntegration);
+                break;
+            case nameof(SettingsViewModel.IsListenBrainzServerFieldShown):
+                if (_trackedViewModel is { IsListenBrainzServerFieldShown: true, OpenIntegration: SettingsViewModel.IntegrationListenBrainz })
+                    FocusListenBrainzServerField();
+                break;
+
             case nameof(SettingsViewModel.SelectedPluginCard):
                 if (_trackedViewModel is { } pluginsVm) OnPluginDetailChanged(pluginsVm);
                 break;
             case nameof(SettingsViewModel.OpenPluginViewEntry):
                 if (_trackedViewModel is { } viewVm) OnPluginViewChanged(viewVm);
-                break;
-
-            case nameof(SettingsViewModel.IsPhoneCardOpen):
-                if (_trackedViewModel?.IsPhoneCardOpen == true) FollowReveal(PhoneCard, PhoneBody);
-                break;
-            case nameof(SettingsViewModel.IsWebRemoteCardOpen):
-                if (_trackedViewModel?.IsWebRemoteCardOpen == true) FollowReveal(WebRemoteCard, WebRemoteBody);
-                break;
-            case nameof(SettingsViewModel.LocalApiRunning):
-                if (_trackedViewModel?.LocalApiRunning == true) FollowReveal(LocalApiCard, LocalApiBody);
                 break;
 
             // Version-manager download started: bring the progress bar + Cancel
@@ -708,51 +935,6 @@ public partial class SettingsView : UserControl
                         () => DevDownloadPanel.BringIntoView(),
                         DispatcherPriority.Loaded);
                 break;
-        }
-    }
-
-    private EventHandler? _followReveal;
-
-    /// <summary>
-    /// Keeps <paramref name="card"/>'s bottom edge on screen while <paramref name="body"/>
-    /// glides open: after every layout pass the scroller moves down by whatever the card
-    /// has grown past the viewport, so the page scrolls in step with the reveal instead of
-    /// jumping once (a single BringIntoView at the start sees the still-folded height).
-    /// Never scrolls the card's top out of view. Ends when the reveal lands or reverses.
-    /// </summary>
-    private void FollowReveal(Control card, Noctis.Controls.CollapsibleContent body)
-    {
-        var scroller = SettingsScrollViewer;
-        if (scroller is null || !card.IsEffectivelyVisible) return;
-
-        if (_followReveal is not null) scroller.LayoutUpdated -= _followReveal;
-        _followReveal = (_, _) =>
-        {
-            if (!body.IsOpen)
-            {
-                Stop();
-                return;
-            }
-            if (card.TranslatePoint(default, scroller) is { } top)
-            {
-                const double gap = 16;
-                var overflow = top.Y + card.Bounds.Height + gap - scroller.Viewport.Height;
-                overflow = Math.Min(overflow, top.Y - gap); // keep the card's header in view
-                if (overflow > 0.5)
-                {
-                    var max = Math.Max(0, scroller.Extent.Height - scroller.Viewport.Height);
-                    var y = Math.Min(scroller.Offset.Y + overflow, max);
-                    if (y > scroller.Offset.Y) scroller.Offset = new Vector(scroller.Offset.X, y);
-                }
-            }
-            if (body.Reveal >= 0.999) Stop();
-        };
-        scroller.LayoutUpdated += _followReveal;
-
-        void Stop()
-        {
-            if (_followReveal is not null) scroller.LayoutUpdated -= _followReveal;
-            _followReveal = null;
         }
     }
 
@@ -768,6 +950,7 @@ public partial class SettingsView : UserControl
         base.OnAttachedToVisualTree(e);
         OnSettingsDataContextChanged(this, EventArgs.Empty);
         Dispatcher.UIThread.Post(LogStyleProbe, DispatcherPriority.Background);
+        if (IsEffectivelyVisible) StartWarmUp();
     }
 
     internal static readonly HashSet<string> StyleProbeTabs = new(); // internal for tests
@@ -818,9 +1001,12 @@ public partial class SettingsView : UserControl
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        StopWarmUp();
         if (_trackedViewModel != null)
         {
             _trackedViewModel.PropertyChanged -= OnSettingsViewModelPropertyChanged;
+            _trackedViewModel.SubTabPicked -= OnSubTabPicked;
+            _trackedViewModel.SubTabsChanged -= OnSubTabsChanged;
             _trackedViewModel = null;
         }
         base.OnDetachedFromVisualTree(e);
@@ -929,8 +1115,6 @@ public partial class SettingsView : UserControl
         }
     }
 
-    // Double-tapping the lyrics minimum-line-opacity slider restores the fresh-install
-    // value (same affordance as the pre-amp and crossfade sliders).
     // A plugin's number slider: double-tapping restores the plugin.json default, like the
     // Settings sliders above.
     private void OnPluginSliderDoubleTapped(object? sender, TappedEventArgs e)
@@ -942,6 +1126,8 @@ public partial class SettingsView : UserControl
         }
     }
 
+    // Double-tapping the lyrics minimum-line-opacity slider restores the fresh-install
+    // value (same affordance as the pre-amp and crossfade sliders).
     private void OnLyricsMinLineOpacitySliderDoubleTapped(object? sender, TappedEventArgs e)
     {
         if (DataContext is SettingsViewModel vm)
@@ -951,40 +1137,25 @@ public partial class SettingsView : UserControl
         }
     }
 
+    // Lyrics › Subfolder name: the view model refuses a name that is not one plain folder name
+    // ("a/b") and keeps the one in use, but the binding does not read back a value it is
+    // writing, so the box kept showing the refused name. Show the name in use once it is written.
+    private void OnLyricsSubfolderNameBoxLostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBox box) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (box.DataContext is SettingsViewModel vm && box.Text != vm.LyricsSubfolderName)
+                box.SetCurrentValue(TextBox.TextProperty, vm.LyricsSubfolderName);
+        });
+    }
+
     // Double-tapping the album page tint-strength slider restores the full cover colour.
     private void OnAlbumPageTintStrengthSliderDoubleTapped(object? sender, TappedEventArgs e)
     {
         if (DataContext is SettingsViewModel vm)
         {
             vm.AlbumPageTintStrength = Models.AppSettings.AlbumPageTintStrengthDefault;
-            e.Handled = true;
-        }
-    }
-
-    // Double-tapping a Drift knob (GitHub #111) restores the stock Drift look for that knob.
-    private void OnDriftMovementSliderDoubleTapped(object? sender, TappedEventArgs e)
-    {
-        if (DataContext is SettingsViewModel vm)
-        {
-            vm.LyricsDriftMovement = Models.AppSettings.LyricsDriftKnobDefault;
-            e.Handled = true;
-        }
-    }
-
-    private void OnDriftSaturationSliderDoubleTapped(object? sender, TappedEventArgs e)
-    {
-        if (DataContext is SettingsViewModel vm)
-        {
-            vm.LyricsDriftSaturation = Models.AppSettings.LyricsDriftKnobDefault;
-            e.Handled = true;
-        }
-    }
-
-    private void OnDriftBlurSliderDoubleTapped(object? sender, TappedEventArgs e)
-    {
-        if (DataContext is SettingsViewModel vm)
-        {
-            vm.LyricsDriftBlur = Models.AppSettings.LyricsDriftKnobDefault;
             e.Handled = true;
         }
     }

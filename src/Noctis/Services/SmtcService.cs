@@ -70,6 +70,10 @@ public sealed class SmtcService : IDisposable
             _smtc.IsEnabled = true;
             _smtc.ButtonPressed += OnButtonPressed;
             _smtc.PlaybackPositionChangeRequested += OnPositionChangeRequested;
+            // The Windows 11 media flyout always draws Shuffle/Repeat buttons; without
+            // these handlers a press did nothing and the buttons never lit (Discord report).
+            _smtc.ShuffleEnabledChangeRequested += OnShuffleChangeRequested;
+            _smtc.AutoRepeatModeChangeRequested += OnRepeatChangeRequested;
             _player.PropertyChanged += OnPlayerPropertyChanged;
             _player.Seeked += OnPlayerSeeked;
 
@@ -77,6 +81,7 @@ public sealed class SmtcService : IDisposable
             UpdatePlaybackStatus();
             UpdateMetadata();
             UpdateTimeline(force: true);
+            UpdateShuffleRepeat();
         }
         catch (Exception ex)
         {
@@ -106,6 +111,10 @@ public sealed class SmtcService : IDisposable
             case nameof(PlayerViewModel.Position):
             case nameof(PlayerViewModel.Duration):
                 UpdateTimeline();
+                break;
+            case nameof(PlayerViewModel.IsShuffleEnabled):
+            case nameof(PlayerViewModel.RepeatMode):
+                UpdateShuffleRepeat();
                 break;
         }
     }
@@ -186,6 +195,57 @@ public sealed class SmtcService : IDisposable
         });
     }
 
+    /// <summary>Flyout Shuffle press. Goes through the same helper MPRIS uses
+    /// (the click command), so Up Next is reshuffled / restored like an in-app click.</summary>
+    private void OnShuffleChangeRequested(SystemMediaTransportControls sender, ShuffleEnabledChangeRequestedEventArgs args)
+    {
+        var requested = args.RequestedShuffleEnabled;
+        Dispatcher.UIThread.Post(() =>
+        {
+            DebugLogger.Info(DebugLogger.Category.Playback, "Smtc.Button", $"Shuffle requested={requested}");
+            MprisService.ApplyShuffle(_player, requested);
+            // A refused change (e.g. empty queue) must still snap the flyout back.
+            UpdateShuffleRepeat();
+        });
+    }
+
+    /// <summary>Flyout Repeat press: None / List / Track map onto Off / All / One.</summary>
+    private void OnRepeatChangeRequested(SystemMediaTransportControls sender, AutoRepeatModeChangeRequestedEventArgs args)
+    {
+        var requested = args.RequestedAutoRepeatMode;
+        Dispatcher.UIThread.Post(() =>
+        {
+            DebugLogger.Info(DebugLogger.Category.Playback, "Smtc.Button", $"Repeat requested={requested}");
+            MprisService.ApplyLoopStatus(_player, requested switch
+            {
+                MediaPlaybackAutoRepeatMode.Track => "Track",
+                MediaPlaybackAutoRepeatMode.List => "Playlist",
+                _ => "None",
+            });
+            UpdateShuffleRepeat();
+        });
+    }
+
+    private void UpdateShuffleRepeat()
+    {
+        var smtc = _smtc;
+        if (smtc == null) return;
+        try
+        {
+            smtc.ShuffleEnabled = _player.IsShuffleEnabled;
+            smtc.AutoRepeatMode = _player.RepeatMode switch
+            {
+                RepeatMode.One => MediaPlaybackAutoRepeatMode.Track,
+                RepeatMode.All => MediaPlaybackAutoRepeatMode.List,
+                _ => MediaPlaybackAutoRepeatMode.None,
+            };
+        }
+        catch (Exception ex)
+        {
+            DebugLogger.Error(DebugLogger.Category.Playback, "Smtc.ShuffleRepeat", ex.Message);
+        }
+    }
+
     private void UpdatePlaybackStatus()
     {
         var smtc = _smtc;
@@ -246,7 +306,8 @@ public sealed class SmtcService : IDisposable
             try
             {
                 RandomAccessStreamReference? thumbnail = null;
-                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                InMemoryRandomAccessStream? copy = null;
+                if (!string.IsNullOrEmpty(path))
                 {
                     // Copy into a WinRT in-memory stream: the overlay clones the
                     // stream when it renders, and the .NET FileStream adapter does
@@ -254,15 +315,27 @@ public sealed class SmtcService : IDisposable
                     // reference keeps the memory stream alive after we return.
                     var memory = new InMemoryRandomAccessStream();
                     var writer = memory.AsStreamForWrite(); // do not dispose: closes `memory`
-                    using (var file = File.OpenRead(path))
-                        file.CopyTo(writer);
-                    writer.Flush();
-                    memory.Seek(0);
-                    thumbnail = RandomAccessStreamReference.CreateFromStream(memory);
+                    if (WriteThumbnail(path, writer))
+                    {
+                        writer.Flush();
+                        memory.Seek(0);
+                        thumbnail = RandomAccessStreamReference.CreateFromStream(memory);
+                        copy = memory;
+                    }
+                    else
+                    {
+                        memory.Dispose();
+                    }
                 }
 
-                // A newer track/art superseded this load — drop it.
-                if (generation != _thumbnailGeneration) return;
+                // A newer track/art superseded this load — drop it, and its copy of the cover now:
+                // never handed to Windows, it held up to a megabyte of native memory until its
+                // finalizer ran (12-14; a song change queues this twice, for the track and its art).
+                if (generation != _thumbnailGeneration)
+                {
+                    copy?.Dispose();
+                    return;
+                }
 
                 du.Thumbnail = thumbnail;
                 du.Update();
@@ -288,6 +361,8 @@ public sealed class SmtcService : IDisposable
             {
                 _smtc.ButtonPressed -= OnButtonPressed;
                 _smtc.PlaybackPositionChangeRequested -= OnPositionChangeRequested;
+                _smtc.ShuffleEnabledChangeRequested -= OnShuffleChangeRequested;
+                _smtc.AutoRepeatModeChangeRequested -= OnRepeatChangeRequested;
                 _smtc.IsEnabled = false;
             }
             catch { /* best effort on shutdown */ }
@@ -298,4 +373,65 @@ public sealed class SmtcService : IDisposable
     public SmtcService(PlayerViewModel player, IntPtr windowHandle) { }
     public void Dispose() { }
 #endif
+
+    /// <summary>Cover files up to this size go to Windows as they are.</summary>
+    internal const long ThumbnailPassThroughBytes = 1024 * 1024;
+
+    /// <summary>Width of the copy sent for a bigger file: more than the media flyout or lock screen draws.</summary>
+    internal const int ThumbnailWidth = 768;
+
+    /// <summary>
+    /// The cover bytes handed to the Windows media overlay. The whole file used to be copied into
+    /// native memory on every song change, and the profiles' cover files average 7.7 MB (1,124 of
+    /// 1,340 over 2 MB, up to 55 MB: mostly 3000 px PNGs, 11-14), for a picture Windows draws a few
+    /// hundred pixels wide. A file over <see cref="ThumbnailPassThroughBytes"/> is sent as a
+    /// lossless PNG of the <see cref="ThumbnailWidth"/> px decode instead (from the thumbnail disk
+    /// cache when it has one); a smaller file, or one that does not decode, goes as it is.
+    /// </summary>
+    internal static byte[]? ThumbnailBytes(string path)
+    {
+        using var ms = new MemoryStream();
+        return WriteThumbnail(path, ms) ? ms.ToArray() : null;
+    }
+
+    /// <summary>Below the large object heap's 85,000-byte threshold: each copy chunk is plain gen0 garbage.</summary>
+    internal const int ThumbnailCopyChunkBytes = 64 * 1024;
+
+    /// <summary>
+    /// <see cref="ThumbnailBytes"/> written to <paramref name="destination"/> in
+    /// <see cref="ThumbnailCopyChunkBytes"/> chunks, straight from Skia's encoded data or the file.
+    /// The managed copy (SKData.ToArray, File.ReadAllBytes) and the stream adapter's
+    /// whole-write rental were 1-2 MB large objects per song change, about 55 MB in a 5-minute
+    /// skip session (11-29 trace). False when there is nothing to send.
+    /// </summary>
+    internal static bool WriteThumbnail(string path, Stream destination)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return false;
+            if (info.Length > ThumbnailPassThroughBytes)
+            {
+                using var bitmap = ArtworkThumbnailCache.DecodeToWidth(path, ThumbnailWidth);
+                if (bitmap is { Width: > 0 })
+                {
+                    using var data = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+                    if (data is { Size: > 0 })
+                    {
+                        using var png = data.AsStream();
+                        png.CopyTo(destination, ThumbnailCopyChunkBytes);
+                        return true;
+                    }
+                }
+            }
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 1, FileOptions.SequentialScan);
+            file.CopyTo(destination, ThumbnailCopyChunkBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

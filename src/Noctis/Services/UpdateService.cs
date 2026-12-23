@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 
 namespace Noctis.Services;
 
-public sealed class UpdateService
+public sealed class UpdateService : IReleaseNotesSource
 {
     // Fetch the recent releases list (instead of /releases/latest) so pre-releases are included.
     // GitHub excludes pre-releases from /releases/latest, which would hide prerelease builds from
@@ -102,8 +102,10 @@ public sealed class UpdateService
     /// </summary>
     public static string? ExternalUpdateHint => Source switch
     {
-        InstallSource.Scoop => "Update with: scoop update noctis",
-        InstallSource.Portable => "Download the new version from GitHub.",
+        InstallSource.Scoop => Noctis.Localization.Loc.T("Settings.UpdateHintScoop"),
+        InstallSource.Portable => Noctis.Localization.Loc.T("Settings.UpdateHintPortable"),
+        InstallSource.DebPackage => Noctis.Localization.Loc.T("Settings.UpdateHintDeb"),
+        InstallSource.Store => Noctis.Localization.Loc.T("Settings.UpdateHintStore"),
         _ => null
     };
 
@@ -147,16 +149,31 @@ public sealed class UpdateService
         if (OperatingSystem.IsLinux())
         {
             var appImage = Environment.GetEnvironmentVariable("APPIMAGE");
-            if (!string.IsNullOrEmpty(appImage) && File.Exists(appImage))
-                return InstallSource.Installed;
-
-            return IsDirectoryWritable(AppContext.BaseDirectory)
-                ? InstallSource.Installed
-                : InstallSource.Portable;
+            return ClassifyLinuxInstall(
+                isAppImage: !string.IsNullOrEmpty(appImage) && File.Exists(appImage),
+                isDebPackage: File.Exists(Path.Combine(AppContext.BaseDirectory, DebPackageMarkerFileName)),
+                // Lazy: the write probe only runs for a plain tarball copy.
+                isDirectoryWritable: () => IsDirectoryWritable(AppContext.BaseDirectory));
         }
 
         // macOS .dmg drag-install always applies.
         return InstallSource.Installed;
+    }
+
+    /// <summary>File the .deb ships beside the Noctis binary (packaging/linux/build-deb.sh).</summary>
+    internal const string DebPackageMarkerFileName = ".noctis-deb-package";
+
+    /// <summary>
+    /// Pure Linux classification. An AppImage swaps itself; the .deb belongs to dpkg (checked
+    /// before the write probe: run as root, /opt/noctis is writable and the tarball would be
+    /// extracted over package-owned files); any other copy is a tarball, updatable in place
+    /// only where this user can write. Internal for tests.
+    /// </summary>
+    internal static InstallSource ClassifyLinuxInstall(bool isAppImage, bool isDebPackage, Func<bool> isDirectoryWritable)
+    {
+        if (isAppImage) return InstallSource.Installed;
+        if (isDebPackage) return InstallSource.DebPackage;
+        return isDirectoryWritable() ? InstallSource.Installed : InstallSource.Portable;
     }
 
     /// <summary>Probes write access by creating (and auto-deleting) a zero-byte file —
@@ -185,6 +202,12 @@ public sealed class UpdateService
         static string Norm(string p) => p.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
 
         var appDir = Norm(appDirectory);
+
+        // A Microsoft Store (MSIX) copy runs from ...\WindowsApps\<package full name>\.
+        // The Store owns its files and its updates, so it is checked first: an Inno
+        // install of the same user must never make the Store copy run Setup.exe.
+        if (appDir.Contains(@"\windowsapps\"))
+            return InstallSource.Store;
 
         if (!string.IsNullOrEmpty(innoInstallLocation) && Norm(innoInstallLocation) == appDir)
             return InstallSource.Installed;
@@ -302,6 +325,29 @@ public sealed class UpdateService
         _releaseListCache = response.Headers.ETag is { } etag ? new ReleaseListCache(etag, items) : null;
         return new List<ReleaseListItem>(items);
     }
+
+    /// <summary>
+    /// One release's notes by tag (Settings › About › What's new). Null when GitHub has no
+    /// release with that tag (404: a dev build whose version isn't released yet); any other
+    /// failure (offline, rate limit) throws, as the update check does.
+    /// </summary>
+    public async Task<ReleaseNotesDocument?> GetReleaseNotesAsync(string tag, CancellationToken ct = default)
+    {
+        if (!AutoUpdatePolicy.IsSafeTag(tag)) return null;
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"https://api.github.com/repos/heartached/Noctis/releases/tags/{Uri.EscapeDataString(tag)}");
+        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+
+        using var response = await _http.SendAsync(request, ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+
+        var release = await HttpSafety.ReadJsonBoundedAsync<GitHubRelease>(response.Content, ct: ct);
+        if (release is null || release.Draft || string.IsNullOrEmpty(release.TagName)) return null;
+        return new ReleaseNotesDocument(release.TagName, release.PublishedAt, release.Body ?? "");
+    }
+
+    Task<ReleaseNotesDocument?> IReleaseNotesSource.FetchAsync(string tag, CancellationToken ct) => GetReleaseNotesAsync(tag, ct);
 
     private sealed record ReleaseListCache(System.Net.Http.Headers.EntityTagHeaderValue ETag, List<ReleaseListItem> Items);
     private volatile ReleaseListCache? _releaseListCache;
@@ -849,6 +895,9 @@ public sealed class UpdateService
 
     /// <param name="modeOverride">Tests only; the app uses <see cref="AutoMode"/>, resolved only
     /// when something is queued so an ordinary launch pays for one missing-file check.</param>
+    /// <remarks>The user's switch is read from the settings.json next to <paramref name="store"/> (both
+    /// live in the data folder), before settings load: a queue must never outlive the switch (Discord
+    /// 11-26, "i made it off and its still auto updating"), whatever left it behind.</remarks>
     internal bool TryInstallPendingUpdateAtLaunch(bool hasFilesToOpen, AutoUpdateStore store, AutoUpdateMode? modeOverride = null)
     {
         try
@@ -857,10 +906,13 @@ public sealed class UpdateService
             if (state?.Pending is not { } pending) return false;
 
             var mode = modeOverride ?? AutoMode;
+            // Missing file, missing key or a damaged file read as off.
+            var autoOn = PersistenceService.ReadBoolSettingAtLaunch(
+                Path.GetDirectoryName(store.FilePath)!, nameof(Noctis.Models.AppSettings.AutoInstallUpdates));
             var path = pending.InstallerPath;
             var owned = IsOwnedInstallerFile(path);
             var now = DateTimeOffset.UtcNow;
-            var action = AutoUpdatePolicy.DecideLaunchAction(pending, CurrentVersion, mode, hasFilesToOpen, owned, now, out var reason);
+            var action = AutoUpdatePolicy.DecideLaunchAction(pending, CurrentVersion, mode, autoOn, hasFilesToOpen, owned, now, out var reason);
 
             switch (action)
             {
@@ -878,7 +930,7 @@ public sealed class UpdateService
                     var exhausted = pending.LaunchAttempts >= AutoUpdatePolicy.MaxLaunchAttempts;
                     // A file that vanished (temp cleanup) counts as a failed download, so one that
                     // keeps vanishing ends up blocked instead of re-downloading after every launch.
-                    var vanished = !owned && mode != AutoUpdateMode.Off;
+                    var vanished = !owned && mode != AutoUpdateMode.Off && autoOn;
                     if (vanished) state = AutoUpdatePolicy.RecordDownloadFailure(state, pending.Tag, now, hard: false);
                     DiscardPending(store, state, pending, owned, reason, block: exhausted, notify: exhausted || (vanished && state.Blocked));
                     return false;
@@ -1173,5 +1225,12 @@ public enum InstallSource
     /// <summary>Running from a Scoop-managed directory; update via <c>scoop update</c>.</summary>
     Scoop,
     /// <summary>Portable / manually-extracted copy with no installer.</summary>
-    Portable
+    Portable,
+    /// <summary>Installed by the Linux .deb (GitHub #191): dpkg owns the files, so the
+    /// in-app updater must never extract a tarball over them.</summary>
+    DebPackage,
+    /// <summary>Installed from the Microsoft Store (MSIX package). The Store updates it,
+    /// and the package's registry writes are private to it, so the per-user Run key and
+    /// the file-type keys written from Settings would have no effect.</summary>
+    Store
 }

@@ -44,9 +44,23 @@ public class NoctisAccountLibraryTests : IDisposable
         frame[0] = 0xFF; frame[1] = 0xFB; frame[2] = 0x90; frame[3] = 0x00;
         using (var fs = File.Create(path))
             for (int i = 0; i < 40; i++) fs.Write(frame, 0, frame.Length);
-        using var f = TagLib.File.Create(path);
-        f.Tag.Title = title; f.Tag.Performers = new[] { "Tester" }; f.Tag.Album = "Fixture Album";
-        f.Save();
+        // A file just written is sometimes still held by another process for a moment (real-time
+        // virus scanning; seen 12-05 as "being used by another process" in a different test each
+        // run, at the base commit too): TagLib then cannot open it for writing. Try again shortly.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var f = TagLib.File.Create(path);
+                f.Tag.Title = title; f.Tag.Performers = new[] { "Tester" }; f.Tag.Album = "Fixture Album";
+                TestTagFiles.Save(f);
+                return;
+            }
+            catch (IOException) when (attempt < 40)
+            {
+                Thread.Sleep(50);
+            }
+        }
     }
 
     internal static Track Remote(Guid id, string title, string album = "Desk Album", string artist = "Desk Artist") => new()
@@ -280,6 +294,40 @@ public class NoctisAccountLibraryTests : IDisposable
         await scan;
         Assert.False(library.IsScanning);
         Assert.Single(library.Tracks);
+    }
+
+    [Fact]
+    public async Task Replace_TakesTheDesktopsNewReplayGain_ForAKnownSong()
+    {
+        // A ReplayGain scan on the computer changes nothing else about the song: the phone must still
+        // take the new values (the phone's player levels desktop songs by them).
+        var library = NewLibrary(out _);
+        var song = Remote(Guid.NewGuid(), "Quiet one");
+        await library.ReplaceRemoteTracksAsync(new[] { song });
+        var scanned = Remote(song.Id, "Quiet one");
+        scanned.ReplayGainTrackDb = -7.25;
+        scanned.ReplayGainTrackPeak = 0.97;
+        scanned.ReplayGainAlbumDb = -6.5;
+        await library.ReplaceRemoteTracksAsync(new[] { scanned });
+        var now = library.GetTrackById(song.Id)!;
+        Assert.Equal(-7.25, now.ReplayGainTrackDb);
+        Assert.Equal(0.97, now.ReplayGainTrackPeak);
+        Assert.Equal(-6.5, now.ReplayGainAlbumDb);
+    }
+
+    [Fact]
+    public async Task Replace_TakesTheExplicitFlag_ForAKnownSong()
+    {
+        // Songs synced before the computer sent the flag: nothing else about them changes, and the
+        // next sync must still mark them (the E badge that tells an explicit copy from a clean one).
+        var library = NewLibrary(out _);
+        var song = Remote(Guid.NewGuid(), "Loud one");
+        await library.ReplaceRemoteTracksAsync(new[] { song });
+        Assert.False(library.GetTrackById(song.Id)!.IsExplicit);
+        var marked = Remote(song.Id, "Loud one");
+        marked.IsExplicit = true;
+        await library.ReplaceRemoteTracksAsync(new[] { marked });
+        Assert.True(library.GetTrackById(song.Id)!.IsExplicit);
     }
 
     /// <summary>Holds the scan at one audit event until released.</summary>

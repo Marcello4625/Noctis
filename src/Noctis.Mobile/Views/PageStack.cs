@@ -26,7 +26,9 @@ public sealed class PageStack : Panel
         AvaloniaProperty.Register<PageStack, IBrush?>(nameof(PageBackground));
 
     /// <summary>Behind each page, so a page sliding over another hides it (the tab pages draw on
-    /// the shell's colour); null for sheets, whose rounded tops show what lies behind.</summary>
+    /// the shell's colour); none behind a page that draws its own backdrop
+    /// (<see cref="MobilePage.DrawsOwnBackdrop"/>: Settings, Account), whose rounded top shows what
+    /// lies behind.</summary>
     public IBrush? PageBackground
     {
         get => GetValue(PageBackgroundProperty);
@@ -44,6 +46,9 @@ public sealed class PageStack : Panel
     public bool IsDismissing { get; private set; }
 
     private readonly Dictionary<MobilePage, ContentControl> _views = new();
+    /// <summary>The view of a closed page that keeps its view (<see cref="MobilePage.KeepsView"/>),
+    /// hidden in the tree, so it keeps its styles; the next page of its kind gets it.</summary>
+    private ContentControl? _spare;
     private readonly Border _shade = new() { Background = Brushes.Black, Opacity = 0, IsHitTestVisible = false, IsVisible = false };
     private int _z;
 
@@ -199,6 +204,15 @@ public sealed class PageStack : Panel
     {
         Motion.Stop(view);
         if (view.Content is MobilePage page && _views.TryGetValue(page, out var v) && v == view) _views.Remove(page);
+        if (view.Content is MobilePage { KeepsView: true } && (_spare == null || _spare == view))
+        {
+            // Out of sight and out of reach, but still in the tree: no restyle when it comes back.
+            Rest(view);
+            view.IsVisible = false;
+            view.IsHitTestVisible = false;
+            _spare = view;
+            return;
+        }
         Children.Remove(view);
         view.Content = null;
     }
@@ -208,16 +222,76 @@ public sealed class PageStack : Panel
     private ContentControl ViewFor(MobilePage page, int? z = null)
     {
         if (_views.TryGetValue(page, out var view)) return view;
-        view = new ContentControl
+        if (_spare is { Content: { } kept } spare && kept.GetType() == page.GetType())
+        {
+            // Same DataTemplate, so the presenter recycles the view: it only gets the new page.
+            _spare = null;
+            spare.Content = page;
+            spare.ZIndex = z ?? (_z += 2);
+            spare.IsVisible = true;
+            spare.IsHitTestVisible = true;
+            _views[page] = spare;
+            return spare;
+        }
+        view = new PageView
         {
             Content = page,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Stretch,
             ZIndex = z ?? (_z += 2),
         };
-        view.Bind(BackgroundProperty, this.GetObservable(PageBackgroundProperty));
+        if (!page.DrawsOwnBackdrop) view.Bind(PageView.BackdropProperty, this.GetObservable(PageBackgroundProperty));
         _views[page] = view;
         Children.Add(view);
         return view;
+    }
+}
+
+/// <summary>A page's view in a <see cref="PageStack"/>: the page with the stack's page brush behind
+/// it, drawn by the view itself so a Background's mesh is drawn directly (<see cref="BackdropPaint"/>)
+/// rather than as a brush through the template. Styled as ContentControl.</summary>
+public sealed class PageView : ContentControl
+{
+    public static readonly StyledProperty<IBrush?> BackdropProperty =
+        AvaloniaProperty.Register<PageView, IBrush?>(nameof(Backdrop));
+
+    static PageView() => AffectsRender<PageView>(BackdropProperty);
+
+    private readonly BackdropPaint.Watch _watch;
+
+    public PageView() => _watch = new BackdropPaint.Watch(InvalidateVisual);
+
+    protected override Type StyleKeyOverride => typeof(ContentControl);
+
+    /// <summary>The page brush behind the page (none for a page that draws its own backdrop).</summary>
+    public IBrush? Backdrop
+    {
+        get => GetValue(BackdropProperty);
+        set => SetValue(BackdropProperty, value);
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == BackdropProperty) _watch.Brush(Backdrop);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _watch.Attached(true);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _watch.Attached(false);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    public override void Render(DrawingContext context)
+    {
+        var rect = new Rect(Bounds.Size);
+        if (Backdrop is { } brush && !BackdropPaint.TryPaint(context, brush, rect)) context.FillRectangle(brush, rect);
+        base.Render(context);
     }
 }

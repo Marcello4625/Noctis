@@ -97,7 +97,12 @@ public static class ArtistCredit
     /// right after a separator, and end at the credit's end or right before one, so
     /// "Now, Now" never bites into "Now, Now Every Children".
     /// </summary>
-    private sealed record Protection(Regex Find, Regex Whole);
+    private sealed record Protection(Regex Find, Regex Whole, IReadOnlyList<KeptName> Pieces);
+
+    /// <summary>A "never split" name the active separators cut into pieces ("Leo/need" → "Leo",
+    /// "need"): <c>Keys</c> compare the pieces (case and spaces ignored), <c>Joins</c> are the
+    /// separators between them as the name writes them. See <see cref="MergeProtectedNames"/>.</summary>
+    private sealed record KeptName(string[] Keys, string[] Joins);
 
     /// <summary>Active separators, normalized (trimmed, de-duplicated, never empty).</summary>
     public static IReadOnlyList<string> Separators => _separators;
@@ -163,7 +168,27 @@ public static class ArtistCredit
     }
 
     /// <summary>Restores the shipped defaults (used by Settings' reset and by tests).</summary>
-    public static void ResetToDefaults() => Configure(ArtistGroupMode.Artist, DefaultSeparators, DefaultProtectedNames);
+    public static void ResetToDefaults()
+    {
+        Configure(ArtistGroupMode.Artist, DefaultSeparators, DefaultProtectedNames);
+        ShowAsTagged = false;
+    }
+
+    private static volatile bool _showAsTagged;
+
+    /// <summary>
+    /// GitHub #187: Settings › Library › "Show artists as written in the tags". Off (default):
+    /// <see cref="Display(string?)"/> reads active symbol separators as the join text. On: a
+    /// credit is shown exactly as tagged ("Kraak &amp; Smaak", "A x B", "A; B"). Display only —
+    /// <see cref="Split(string?)"/>, the artist index and artist links are unchanged, and the
+    /// shown text still splits into the same names, so a click resolves per artist. Mirrored
+    /// from AppSettings by SettingsViewModel (static for the same reason as the separators).
+    /// </summary>
+    public static bool ShowAsTagged
+    {
+        get => _showAsTagged;
+        set => _showAsTagged = value;
+    }
 
     /// <summary>
     /// Trims, drops blanks, and de-duplicates case-insensitively. Unlike the separators an
@@ -220,6 +245,7 @@ public static class ArtistCredit
     public static string Display(string? value)
     {
         if (string.IsNullOrEmpty(value)) return value ?? string.Empty;
+        if (_showAsTagged) return value.Trim();
         Regex? regex;
         string join;
         Rules rules;
@@ -241,6 +267,16 @@ public static class ArtistCredit
             return join;
         }).Trim();
     }
+
+    /// <summary>
+    /// A track credit as shown, given the credit Noctis indexes (<paramref name="credit"/>,
+    /// which may carry names merged in from the title) and the tag's own text
+    /// (<paramref name="asTagged"/>, null when it is the same). With
+    /// <see cref="ShowAsTagged"/> on the tag's text is shown as written; off, the indexed
+    /// credit goes through <see cref="Display(string?)"/>.
+    /// </summary>
+    public static string Display(string? credit, string? asTagged)
+        => _showAsTagged && !string.IsNullOrWhiteSpace(asTagged) ? asTagged.Trim() : Display(credit);
 
     private static Regex? _displayRegex;
 
@@ -400,7 +436,89 @@ public static class ArtistCredit
         const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
         var find = new Regex("(?:" + alternation + ")", options);
         var whole = new Regex(@"\G(?<=(?:^|" + sep + @")\s*)(?:" + alternation + @")(?=\s*(?:\z|" + sep + "))", options);
-        return new Protection(find, whole);
+        return new Protection(find, whole, BuildKeptNames(names, separators));
+    }
+
+    /// <summary>The names the separators cut into two or more pieces, the most pieces first so a
+    /// longer name wins over one inside it ("A/B/C" over "A/B").</summary>
+    private static IReadOnlyList<KeptName> BuildKeptNames(IReadOnlyList<string> names, IReadOnlyList<string> separators)
+    {
+        // "/" always counts: TagLib# cuts an ID3v2.3 frame there whatever the user's list says.
+        var split = BuildSplitRegex(separators.Contains("/") ? separators : separators.Append("/").ToArray());
+        var list = new List<KeptName>();
+        foreach (var name in names)
+        {
+            var keys = new List<string>();
+            var joins = new List<string>();
+            var start = 0;
+            foreach (Match m in split.Matches(name))
+            {
+                keys.Add(PieceKey(name[start..m.Index]));
+                joins.Add(m.Value);
+                start = m.Index + m.Length;
+            }
+            keys.Add(PieceKey(name[start..]));
+            if (keys.Count >= 2 && keys.All(k => k.Length > 0))
+                list.Add(new KeptName(keys.ToArray(), joins.ToArray()));
+        }
+        return list.OrderByDescending(n => n.Keys.Length).ToArray();
+    }
+
+    private static string PieceKey(string? piece)
+        => string.IsNullOrEmpty(piece) ? string.Empty : string.Concat(piece.Where(c => !char.IsWhiteSpace(c)));
+
+    /// <summary>
+    /// Joins back the values of a multi-value artist tag that together make up an active "never
+    /// split" name, in a row and as the name writes its separators: ["Leo", "need", "X"] with
+    /// "Leo/need" kept → ["Leo/need", "X"]. TagLib# splits an ID3v2.2/2.3 artist frame at every
+    /// "/" (that version's own multi-value separator), so "Leo/need" or "AC/DC" reached the
+    /// library as two values, were stored joined with <see cref="JoinText"/> ("Leo, need") and
+    /// the name, matched as written, never applied (Discord, Riri 12-15). The tag's own text and
+    /// case are kept; values outside a name are returned as given.
+    /// </summary>
+    public static string[] MergeProtectedNames(IReadOnlyList<string?>? values)
+    {
+        if (values == null || values.Count == 0) return Array.Empty<string>();
+        var kept = Volatile.Read(ref _rules).Protection?.Pieces;
+        if (kept == null || kept.Count == 0 || values.Count < 2)
+            return values.Select(v => v ?? string.Empty).ToArray();
+
+        var keys = values.Select(PieceKey).ToArray();
+        var result = new List<string>(values.Count);
+        for (var i = 0; i < values.Count;)
+        {
+            var hit = kept.FirstOrDefault(n => n.Keys.Length <= values.Count - i && InARow(n.Keys, keys, i));
+            if (hit == null)
+            {
+                result.Add(values[i] ?? string.Empty);
+                i++;
+                continue;
+            }
+            var sb = new StringBuilder(values[i]!.Trim());
+            for (var k = 1; k < hit.Keys.Length; k++)
+                sb.Append(hit.Joins[k - 1]).Append(values[i + k]!.Trim());
+            result.Add(sb.ToString());
+            i += hit.Keys.Length;
+        }
+        return result.ToArray();
+    }
+
+    private static bool InARow(string[] name, string[] keys, int at)
+    {
+        for (var k = 0; k < name.Length; k++)
+            if (!string.Equals(name[k], keys[at + k], StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="credit"/> splits into the pieces of an active "never split" name
+    /// in a row: a credit stored before the name was added (or by 1.8.0 and earlier, from a
+    /// slash-split ID3v2.3 frame) that only a re-read of the file can join back.
+    /// </summary>
+    public static bool HasSplitProtectedName(string? credit)
+    {
+        var parts = Split(credit);
+        return parts.Length >= 2 && MergeProtectedNames(parts).Length != parts.Length;
     }
 
     /// <summary>

@@ -419,6 +419,39 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
     }
 }
 
+/// <summary>A plugin's <see cref="ILyricsRenderer"/> (plugin API 1.8) as the lyrics lists use it.</summary>
+public sealed class PluginLyricsRenderer
+{
+    internal PluginLyricsRenderer(PluginHost host, LoadedPlugin plugin, ILyricsRenderer renderer, string name)
+    {
+        Host = host;
+        Plugin = plugin;
+        Renderer = renderer;
+        Name = name;
+    }
+
+    public PluginHost Host { get; }
+    public LoadedPlugin Plugin { get; }
+    public ILyricsRenderer Renderer { get; }
+    public string Name { get; }
+
+    /// <summary>What <see cref="AppSettings.LyricsRenderer"/> stores for it.</summary>
+    public string Key => PluginHost.LyricsRendererKey(Plugin.Id, Name);
+
+    /// <summary>The picker's row: the renderer's name, and its plugin's when they differ.</summary>
+    public string Label
+    {
+        get
+        {
+            var plugin = PluginHost.CleanLyricsRendererName(Plugin.Name);
+            return string.Equals(Name, plugin, StringComparison.OrdinalIgnoreCase) || plugin.Length == 0 ? Name : $"{Name} ({plugin})";
+        }
+    }
+
+    /// <summary>It threw: it is no longer used, whatever Settings says.</summary>
+    public bool Failed { get; internal set; }
+}
+
 /// <summary>A plugin's lyrics provider as the lyrics search sees it: bounded in time, errors contained.</summary>
 public sealed class PluginLyricsSource
 {
@@ -510,6 +543,33 @@ public sealed class PluginTrackCommand
 
     /// <summary>Runs the handler with a copy of <paramref name="track"/>; failures mark the plugin Failed.</summary>
     public void Execute(Track track) => _owner.RunTrackCommand(this, track);
+}
+
+/// <summary>API 1.7: a plugin's entry on a library page (artist page menu, Songs page top bar).</summary>
+public sealed class PluginLibraryCommand
+{
+    private readonly PluginHost _owner;
+    internal readonly LoadedPlugin Plugin;
+    internal readonly Action<LibraryCommandContext> Handler;
+
+    internal PluginLibraryCommand(PluginHost owner, LoadedPlugin plugin, string label, string? icon, LibraryCommandPlaces places, Action<LibraryCommandContext> handler)
+    {
+        _owner = owner;
+        Plugin = plugin;
+        Label = label;
+        Icon = icon;
+        Places = places;
+        Handler = handler;
+    }
+
+    public string Label { get; }
+    /// <summary>SVG path data, or null.</summary>
+    public string? Icon { get; }
+    public LibraryCommandPlaces Places { get; }
+    public string PluginName => Plugin.Name;
+
+    /// <summary>Runs the handler for a click in <paramref name="place"/>; a throw marks the plugin Failed.</summary>
+    public void Execute(LibraryCommandPlaces place, string? artist = null) => _owner.RunLibraryCommand(this, place, artist);
 }
 
 /// <summary>API 1.3: a view a plugin registered, as Settings and the view window see it.</summary>
@@ -645,17 +705,51 @@ public sealed class PluginHost
     public bool CommunityPluginsEnabled => _settings().CommunityPluginsEnabled == true;
 
     /// <summary>
-    /// The verified copy of an official plugin: it credits Noctis, and the zip installed for this
-    /// exact version was checked against the official list (<see cref="RecordOfficialInstall"/>).
-    /// Such a plugin runs whatever the Community switch says; a zip that only claims to be by
-    /// Noctis has no record and stays a community plugin.
+    /// The verified copy of an official plugin (<see cref="IsVerifiedOfficial"/> against the
+    /// listing of its id in <see cref="OfficialList"/>). Such a plugin runs whatever the Community
+    /// switch says; anything else, a zip that only claims to be by Noctis or a copy whose recorded
+    /// hash is not the list's, is a community plugin.
     /// </summary>
     public bool IsTrustedOfficial(LoadedPlugin plugin)
+        => IsVerifiedOfficialCore(plugin, OfficialList.Plugins.FirstOrDefault(e => SameId(e.Id, plugin.Id)));
+
+    private PluginCatalog? _officialList;
+
+    /// <summary>
+    /// The official list the install-time record is checked against: the copy built into the app
+    /// (so the check holds offline, from startup), replaced by the live list once the Plugins page
+    /// has fetched it (<see cref="SetOfficialList"/>). It used to be asked only by the Plugins page:
+    /// the loader trusted the record's version alone, so a copy whose recorded zip hash was no
+    /// longer the list's (A-B Loop 1.0.1, rebuilt at the same version) showed as "Local copy · not
+    /// verified" and still ran with Community plugins off. With a NOCTIS_PLUGIN_INDEX test list
+    /// the built-in copy is not used: until that list is loaded, the record alone decides.
+    /// </summary>
+    public PluginCatalog OfficialList => _officialList ??=
+        string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(PluginCatalog.OverrideVariable))
+            ? PluginCatalog.LoadEmbedded()
+            : PluginCatalog.Empty;
+
+    /// <summary>
+    /// The Plugins page loaded a list (live, or the built-in copy when that failed): trust follows
+    /// it at once. With Community plugins off, a copy that is no longer verified stops and one
+    /// that now is starts.
+    /// </summary>
+    public void SetOfficialList(PluginCatalog list)
     {
-        if (!PluginTrust.IsOfficialAuthor(plugin.Author)) return false;
-        var record = (_settings().VerifiedOfficialPlugins ?? new()).FirstOrDefault(kv => SameId(kv.Key, plugin.Id)).Value;
-        var bar = record?.IndexOf('|') ?? -1;
-        return bar > 0 && PluginVersion.Compare(record![..bar], plugin.Version) == 0;
+        var before = Plugins.Where(p => !p.IsContentPack).ToDictionary(p => p, IsTrustedOfficial);
+        _officialList = list;
+        if (CommunityPluginsEnabled) return;
+        var changed = false;
+        foreach (var (plugin, trusted) in before)
+        {
+            if (IsTrustedOfficial(plugin) == trusted || !Plugins.Contains(plugin)) continue;
+            Stop(plugin);
+            Activate(plugin);
+            changed = true;
+        }
+        if (!changed) return;
+        RebuildContent();
+        VisualLayersChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>The Community switch allows this plugin's code to run.</summary>
@@ -686,6 +780,22 @@ public sealed class PluginHost
     public IReadOnlyList<PluginTrackCommand> TrackCommands
         => Plugins.Where(p => p.Adapter is not null && p.Instance is not null).SelectMany(p => p.Adapter!.TrackCommands).ToList();
 
+    /// <summary>API 1.7: library-page commands of every running plugin that show in <paramref name="place"/>, in load order.</summary>
+    public IReadOnlyList<PluginLibraryCommand> LibraryCommands(LibraryCommandPlaces place)
+        => Plugins.Where(p => p.Adapter is not null && p.Instance is not null)
+            .SelectMany(p => p.Adapter!.LibraryCommands).Where(c => (c.Places & place) != 0).ToList();
+
+    /// <summary>A plugin registered or withdrew a library command. Loads and unloads raise
+    /// <see cref="VisualLayersChanged"/> instead (listen to both).</summary>
+    public event EventHandler? LibraryCommandsChanged;
+
+    internal void RaiseLibraryCommandsChanged()
+    {
+        void Raise() => LibraryCommandsChanged?.Invoke(this, EventArgs.Empty);
+        if (Dispatcher.UIThread.CheckAccess()) Raise();
+        else Dispatcher.UIThread.Post(Raise);
+    }
+
     /// <summary>True when some running plugin listens for scrobbles (so the player computes them even without Last.fm).</summary>
     public bool HasScrobbleListeners => Plugins.Any(p => p.Instance is not null && p.Adapter?.HasScrobbleHandlers == true);
 
@@ -710,6 +820,10 @@ public sealed class PluginHost
     /// Set by the app; null = false.</summary>
     public Func<Guid, bool>? AlbumOpener { get; set; }
 
+    /// <summary>API 1.10: opens a library song's album page scrolled to the song
+    /// (<see cref="IPluginHost.ShowTrack"/>). Set by the app; null = false.</summary>
+    public Func<Guid, bool>? TrackOpener { get; set; }
+
     /// <summary>API 1.4: the user's playlists, in sidebar order (<see cref="ILibraryReader.GetPlaylists"/>).
     /// Set by the app; null (tests, headless) = no playlists. Plugins may call it off the UI
     /// thread, so the adapter copies what it reads.</summary>
@@ -718,6 +832,15 @@ public sealed class PluginHost
     /// <summary>API 1.6: where ffmpeg is (<see cref="IAudioConverterService.GetFfmpegPath"/>), for
     /// <see cref="IPluginHost.AudioDecoder"/>. Set by the app; null (tests, headless) = no decoder.</summary>
     public Func<string?>? FfmpegPathSource { get; set; }
+
+    /// <summary>API 1.9: the user's media servers (<see cref="ILibraryReader.GetServerAlbumsAsync"/>,
+    /// <see cref="IPlaybackControl.PlayServerAlbumAsync"/>). Set by the app; null (tests,
+    /// headless) = no server albums.</summary>
+    public Services.MediaServer.IMediaServerService? MediaServer { get; set; }
+
+    /// <summary>The play log (<see cref="IPlayHistoryService.Events"/>), so a server album's plays
+    /// include the ones made in Noctis (GitHub #268). Set by the app; null (tests, headless) = none.</summary>
+    public Func<IReadOnlyList<PlayHistoryEvent>>? PlayHistorySource { get; set; }
 
     /// <summary>A plain copy of a playlist for plugins: its library tracks in order (a smart
     /// playlist's current matches), ids the library no longer has left out.</summary>
@@ -1032,6 +1155,11 @@ public sealed class PluginHost
             dirty = true;
         }
 
+        if (PinLegacyRecords(found)) dirty = true;
+        // Each load reads the official copies' files afresh; the checks until the next load reuse it.
+        foreach (var plugin in found.Where(p => !p.IsContentPack && RecordOf(p.Id) is not null))
+            PayloadOf(plugin, fresh: true);
+
         if (settings.CommunityPluginsEnabled is null)
         {
             // Plugins already installed ran before this switch existed: keep them running and
@@ -1311,7 +1439,9 @@ public sealed class PluginHost
         {
             parts.AddRange(a.LyricsSources.Select(l => "Lyrics: " + l.Name));
             parts.AddRange(a.TrackCommands.Select(c => "Menu: " + c.Label));
+            parts.AddRange(a.LibraryCommands.Select(c => "Menu: " + c.Label));
             parts.AddRange(a.LyricsEffects.Select(e => "Lyrics motion: " + e.Name));
+            parts.AddRange(a.LyricsRenderers.Select(r => "Lyrics renderer: " + r.Name));
         }
         plugin.Extensions = string.Join(" · ", parts);
     }
@@ -1334,6 +1464,12 @@ public sealed class PluginHost
         Task? pending = null;
         if (!Guard(command.Plugin, $"menu command '{command.Label}'", () => pending = command.Handler(info)) || pending is null) return;
         _ = ObserveCommandAsync(command, pending);
+    }
+
+    internal void RunLibraryCommand(PluginLibraryCommand command, LibraryCommandPlaces place, string? artist)
+    {
+        var context = new LibraryCommandContext(place, place == LibraryCommandPlaces.ArtistPage ? artist?.Trim() : null);
+        Guard(command.Plugin, $"menu command '{command.Label}'", () => command.Handler(context));
     }
 
     private async Task ObserveCommandAsync(PluginTrackCommand command, Task pending)
@@ -1428,6 +1564,132 @@ public sealed class PluginHost
         Dispatcher.UIThread.Post(Stop); // never mid-frame
     }
 
+    // ── Lyrics renderers (API 1.8) ──
+
+    private readonly List<PluginLyricsRenderer> _lyricsRenderers = new();
+
+    /// <summary>Lyrics renderers of running plugins, oldest first (UI thread).</summary>
+    public IReadOnlyList<PluginLyricsRenderer> LyricsRenderers => _lyricsRenderers;
+
+    /// <summary>A renderer came or went (UI thread): the Settings picker rebuilds its list.</summary>
+    public event EventHandler? LyricsRenderersChanged;
+
+    /// <summary>The key a renderer is stored under in <see cref="AppSettings.LyricsRenderer"/>.</summary>
+    public static string LyricsRendererKey(string pluginId, string name) => pluginId + "/" + name;
+
+    /// <summary>The longest renderer name Noctis keeps (as plugin.json's "name").</summary>
+    public const int MaxLyricsRendererNameLength = 60;
+
+    /// <summary>
+    /// A renderer's name as the picker shows it and the key stores it: line breaks, tabs and other
+    /// control characters become one space, invisible format characters (bidi overrides, zero-width
+    /// joiners) go, and it is cut to <see cref="MaxLyricsRendererNameLength"/>. "" when nothing is left.
+    /// </summary>
+    internal static string CleanLyricsRendererName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var sb = new System.Text.StringBuilder(Math.Min(raw.Length, MaxLyricsRendererNameLength));
+        var space = false;
+        foreach (var c in raw)
+        {
+            var category = char.GetUnicodeCategory(c);
+            if (category == System.Globalization.UnicodeCategory.Format) continue;
+            if (char.IsWhiteSpace(c) || char.IsControl(c)
+                || category is System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator)
+            {
+                space = sb.Length > 0;
+                continue;
+            }
+            if (space) sb.Append(' ');
+            space = false;
+            sb.Append(c);
+            if (sb.Length >= MaxLyricsRendererNameLength) break;
+        }
+        if (sb.Length > MaxLyricsRendererNameLength) sb.Length = MaxLyricsRendererNameLength;
+        // Never end on half a surrogate pair.
+        if (sb.Length > 0 && char.IsHighSurrogate(sb[^1])) sb.Length--;
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Whether <paramref name="key"/> can be a renderer's key: a plugin id (letters, digits, '.', '-',
+    /// '_'; at most 100), '/', and a name as <see cref="CleanLyricsRendererName"/> leaves it. Anything
+    /// else in the settings file is not a choice Noctis made, and is dropped.
+    /// </summary>
+    public static bool IsValidLyricsRendererKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key) || key.Length > 101 + MaxLyricsRendererNameLength) return false;
+        var slash = key.IndexOf('/');
+        if (slash is <= 0 or > 100 || slash == key.Length - 1) return false;
+        for (var i = 0; i < slash; i++)
+            if (!(char.IsAsciiLetterOrDigit(key[i]) || key[i] is '.' or '-' or '_')) return false;
+        var name = key[(slash + 1)..];
+        return string.Equals(CleanLyricsRendererName(name), name, StringComparison.Ordinal);
+    }
+
+    /// <summary>The key as stored: itself when valid, else "" (Noctis's own lines).</summary>
+    public static string NormalizeLyricsRendererKey(string? key) => IsValidLyricsRendererKey(key) ? key! : "";
+
+    /// <summary>The stored choice ("" = Noctis's own), whether or not its plugin runs now.</summary>
+    public string SelectedLyricsRenderer => _settings().LyricsRenderer ?? "";
+
+    /// <summary>Stores the user's choice and puts it to use (UI thread). Only Settings calls
+    /// this: nothing switches the renderer on its own.</summary>
+    public void SelectLyricsRenderer(string? key)
+    {
+        _settings().LyricsRenderer = NormalizeLyricsRendererKey(key);
+        RefreshLyricsRenderer();
+    }
+
+    internal void AddLyricsRenderer(PluginLyricsRenderer renderer)
+    {
+        if (_lyricsRenderers.Count == 0) Controls.PluginLyricLines.RendererFailed += OnLyricsRendererFailed;
+        _lyricsRenderers.Add(renderer);
+        RefreshLyricsRenderer();
+        LyricsRenderersChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void RemoveLyricsRenderer(PluginLyricsRenderer renderer)
+    {
+        if (!_lyricsRenderers.Remove(renderer)) return;
+        if (_lyricsRenderers.Count == 0) Controls.PluginLyricLines.RendererFailed -= OnLyricsRendererFailed;
+        RefreshLyricsRenderer();
+        LyricsRenderersChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Puts the chosen renderer in the app-wide slot when its plugin runs and it has not
+    /// failed, else empties it (Noctis's own lines).</summary>
+    internal void RefreshLyricsRenderer()
+    {
+        var key = SelectedLyricsRenderer;
+        PluginLyricsRenderer? current = null;
+        if (key.Length > 0)
+            for (var i = _lyricsRenderers.Count - 1; i >= 0 && current is null; i--)
+                if (!_lyricsRenderers[i].Failed && string.Equals(_lyricsRenderers[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                    current = _lyricsRenderers[i];
+        // Only touch the app-wide slot when it is ours (or empty): another host (tests) may own it.
+        var slot = Controls.PluginLyricLines.Current;
+        if (slot is null || slot.Host == this)
+            Controls.PluginLyricLines.Set(current);
+    }
+
+    /// <summary>A renderer threw: its lines stop drawing at once, and right after the frame Noctis's
+    /// own lines come back, the plugin is stopped (Failed, with the reason on its card) and a notice
+    /// says so. The choice stays stored.</summary>
+    private void OnLyricsRendererFailed(PluginLyricsRenderer renderer, Exception ex)
+    {
+        if (!_lyricsRenderers.Contains(renderer) || renderer.Failed) return;
+        renderer.Failed = true; // no new line is built with it from here on
+        void Stop()
+        {
+            // Swapping the lists' templates re-dirties visuals: never during a layout or render pass.
+            RemoveLyricsRenderer(renderer);
+            RaiseNotice(renderer.Plugin, Loc.T("Plugins.LyricsRendererFailed"));
+            Fault(renderer.Plugin, $"Lyrics renderer: {ex.GetType().Name}: {ex.Message}");
+        }
+        Dispatcher.UIThread.Post(Stop); // never mid-layout or mid-frame
+    }
+
     // ── Settings declared in plugin.json ──
 
     private Dictionary<string, string>? StoredValues(string id, bool create)
@@ -1439,6 +1701,18 @@ public sealed class PluginHost
         var fresh = new Dictionary<string, string>();
         all[id] = fresh;
         return fresh;
+    }
+
+    /// <summary>
+    /// Settings › Reset: every plugin's settings back to its plugin.json defaults, live (each
+    /// plugin hears of the keys that changed), and no stored values left, as on a fresh install.
+    /// </summary>
+    public void ResetSettingValues()
+    {
+        foreach (var plugin in Plugins.ToList())
+            foreach (var item in plugin.SettingItems.ToList())
+                item.ResetToDefault();
+        _settings().PluginSettingValues?.Clear();
     }
 
     private void OnSettingChanged(LoadedPlugin plugin, PluginSettingItem item)
@@ -1528,7 +1802,7 @@ public sealed class PluginHost
             return new PluginInstallResult(PluginInstallOutcome.Failed, "Could not move the plugin into place: " + moveError);
         }
 
-        RecordOfficialInstall(zipPath, manifest, officialListing);
+        RecordOfficialInstall(zipPath, manifest, officialListing, target);
         var plugin = LoadFrom(target);
         DebugLogger.Info(DebugLogger.Category.State, "Plugins", $"{(existing is null ? "installed" : "updated")} {manifest.Id} {manifest.Version}");
         return existing is null
@@ -1540,9 +1814,11 @@ public sealed class PluginHost
     /// Writes (or drops) the verified-official record for the copy just installed: only a zip
     /// whose SHA-256 is the official listing's, for that listing's id and version, with Noctis
     /// credited in both the listing and the zip's plugin.json. Every other install clears it, so
-    /// a later hand-installed zip of the same id loses the mark.
+    /// a later hand-installed zip of the same id loses the mark. The record is
+    /// "version|zip SHA-256|payload hash": the last is <see cref="PluginPayloadHash"/> of the folder
+    /// just extracted, checked again at every load.
     /// </summary>
-    private void RecordOfficialInstall(string zipPath, PluginManifest manifest, PluginCatalogEntry? listing)
+    private void RecordOfficialInstall(string zipPath, PluginManifest manifest, PluginCatalogEntry? listing, string installedDirectory)
     {
         var settings = _settings();
         settings.VerifiedOfficialPlugins ??= new();
@@ -1560,9 +1836,116 @@ public sealed class PluginHost
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sha = ""; }
             if (sha.Length > 0 && string.Equals(sha, listing.Sha256, StringComparison.Ordinal))
-                settings.VerifiedOfficialPlugins[manifest.Id] = manifest.Version + "|" + sha;
+            {
+                string? payload;
+                try { payload = PluginPayloadHash.OfFolder(installedDirectory, PluginPayloadHash.KeepsDataInFolder(manifest, isLegacy: false), fresh: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { payload = null; }
+                if (payload is not null)
+                    settings.VerifiedOfficialPlugins[manifest.Id] = manifest.Version + "|" + sha + "|" + payload;
+            }
         }
         _saveSettings();
+    }
+
+    /// <summary>The parts of a <see cref="AppSettings.VerifiedOfficialPlugins"/> record: version, zip
+    /// SHA-256, payload hash (empty in a record written by 1.7.3 or older) and whether that payload
+    /// hash was only taken from the folder found at first load (<see cref="PinLegacyRecords"/>).</summary>
+    private static (string Version, string ZipSha, string Payload, bool Pinned)? ParseRecord(string? record)
+    {
+        if (record is null) return null;
+        var parts = record.Split('|');
+        if (parts.Length < 2 || parts[0].Length == 0) return null;
+        return (parts[0], parts[1], parts.Length > 2 ? parts[2] : "", parts.Length > 3 && parts[3] == PinnedMark);
+    }
+
+    private const string PinnedMark = "pinned";
+
+    private string? RecordOf(string id)
+        => (_settings().VerifiedOfficialPlugins ?? new()).FirstOrDefault(kv => SameId(kv.Key, id)).Value;
+
+    private void WriteRecord(string id, string version, string zipSha, string payload, bool pinned)
+    {
+        var settings = _settings();
+        settings.VerifiedOfficialPlugins ??= new();
+        foreach (var key in settings.VerifiedOfficialPlugins.Keys.Where(k => SameId(k, id)).ToList())
+            settings.VerifiedOfficialPlugins.Remove(key);
+        settings.VerifiedOfficialPlugins[id] = version + "|" + zipSha + "|" + payload + (pinned ? "|" + PinnedMark : "");
+    }
+
+    private static string PayloadOf(LoadedPlugin plugin, bool fresh = false)
+    {
+        try { return PluginPayloadHash.OfFolder(plugin.Directory, PluginPayloadHash.KeepsDataInFolder(plugin.Manifest, plugin.IsLegacy), fresh); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DebugLogger.Error(DebugLogger.Category.State, "Plugins", $"hash {plugin.Id}: {ex.Message}");
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// Records from before the payload hash (1.7.3 and older) say which zip was installed, not what
+    /// the folder holds now, and nothing kept from that install can tell (the zip was deleted
+    /// after it). So the folder found at the first load with this version is taken as the
+    /// installed one and marked pinned: trust on first use, once. <see cref="ConfirmPinnedInstall"/>
+    /// then checks it against the listed zip when the Plugins page can download it. Only a record
+    /// for the installed version is pinned; any other was not this copy's and stays unverified.
+    /// </summary>
+    private bool PinLegacyRecords(IReadOnlyCollection<LoadedPlugin> found)
+    {
+        var dirty = false;
+        foreach (var plugin in found)
+        {
+            if (plugin.IsContentPack || !PluginTrust.IsOfficialAuthor(plugin.Author)) continue;
+            if (ParseRecord(RecordOf(plugin.Id)) is not { Payload.Length: 0 } record) continue;
+            if (PluginVersion.Compare(record.Version, plugin.Version) != 0) continue;
+            var payload = PayloadOf(plugin, fresh: true);
+            if (payload.Length == 0) continue;
+            WriteRecord(plugin.Id, record.Version, record.ZipSha, payload, pinned: true);
+            dirty = true;
+            DebugLogger.Info(DebugLogger.Category.State, "Plugins",
+                $"{plugin.Id} {plugin.Version}: install record had no folder hash, pinned the folder found now (trust on first use)");
+        }
+        return dirty;
+    }
+
+    /// <summary>
+    /// The copy's record was pinned at first load (<see cref="PinLegacyRecords"/>) and
+    /// <paramref name="listing"/> lists the same version and zip, so downloading that zip can
+    /// settle whether the folder is what it installed.
+    /// </summary>
+    public bool NeedsPinnedConfirmation(LoadedPlugin plugin, PluginCatalogEntry listing)
+        => listing.IsOfficial && SameId(plugin.Id, listing.Id)
+           && ParseRecord(RecordOf(plugin.Id)) is { Pinned: true } record
+           && PluginVersion.Compare(record.Version, listing.Version) == 0
+           && string.Equals(record.ZipSha, listing.Sha256, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Settles a pinned record with the listed zip (downloaded and checked against the list by the
+    /// caller): the zip's payload hash replaces the pinned one. A folder that matches it stays
+    /// verified, no longer pinned; one that does not is a local copy from now on and, with
+    /// Community plugins off, stops.
+    /// </summary>
+    public void ConfirmPinnedInstall(LoadedPlugin plugin, string verifiedZipPath)
+    {
+        if (ParseRecord(RecordOf(plugin.Id)) is not { Pinned: true } record) return;
+        var wasTrusted = IsTrustedOfficial(plugin);
+        string expected;
+        try { expected = PluginPayloadHash.OfZip(verifiedZipPath); }
+        catch (Exception ex) when (ex is PluginInstallException or IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            DebugLogger.Error(DebugLogger.Category.State, "Plugins", $"confirm {plugin.Id}: {ex.Message}");
+            return;
+        }
+        WriteRecord(plugin.Id, record.Version, record.ZipSha, expected, pinned: false);
+        _saveSettings();
+        var matches = string.Equals(expected, record.Payload, StringComparison.Ordinal);
+        DebugLogger.Info(DebugLogger.Category.State, "Plugins",
+            $"{plugin.Id} {record.Version}: pinned folder {(matches ? "matches" : "does not match")} the listed zip");
+        if (wasTrusted == IsTrustedOfficial(plugin) || CommunityPluginsEnabled || !Plugins.Contains(plugin)) return;
+        Stop(plugin);
+        Activate(plugin);
+        RebuildContent();
+        VisualLayersChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
@@ -1572,17 +1955,25 @@ public sealed class PluginHost
     /// Never decided by plugin.json alone.
     /// </summary>
     public bool IsVerifiedOfficial(LoadedPlugin plugin, PluginCatalogEntry listing)
+        => SameId(plugin.Id, listing.Id) && IsVerifiedOfficialCore(plugin, listing);
+
+    /// <summary>
+    /// The one trust check behind <see cref="IsVerifiedOfficial"/> (the card) and
+    /// <see cref="IsTrustedOfficial"/> (the loader). <paramref name="listing"/> is the list's entry
+    /// for the plugin's id, or null when the list has none (a plugin taken off the list keeps the
+    /// record it was installed with).
+    /// </summary>
+    private bool IsVerifiedOfficialCore(LoadedPlugin plugin, PluginCatalogEntry? listing)
     {
-        if (!listing.IsOfficial || !SameId(plugin.Id, listing.Id) || !PluginTrust.IsOfficialAuthor(plugin.Author)) return false;
-        var record = (_settings().VerifiedOfficialPlugins ?? new()).FirstOrDefault(kv => SameId(kv.Key, plugin.Id)).Value;
-        if (record is null) return false;
-        var bar = record.IndexOf('|');
-        if (bar <= 0) return false;
-        var version = record[..bar];
-        var sha = record[(bar + 1)..];
-        if (PluginVersion.Compare(version, plugin.Version) != 0) return false;
+        if (listing is { IsOfficial: false } || !PluginTrust.IsOfficialAuthor(plugin.Author)) return false;
+        if (ParseRecord(RecordOf(plugin.Id)) is not { } record) return false;
+        if (PluginVersion.Compare(record.Version, plugin.Version) != 0) return false;
         // Same version as the list: the hash must be the list's too (a corrected listing wins).
-        return PluginVersion.Compare(version, listing.Version) != 0 || string.Equals(sha, listing.Sha256, StringComparison.Ordinal);
+        if (listing is not null && PluginVersion.Compare(record.Version, listing.Version) == 0
+            && !string.Equals(record.ZipSha, listing.Sha256, StringComparison.Ordinal)) return false;
+        // The folder must still be what was installed: a build copied over it, even at the same
+        // version, is a local copy. A record without a payload hash was not pinned (yet).
+        return record.Payload.Length > 0 && string.Equals(PayloadOf(plugin), record.Payload, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -1700,6 +2091,7 @@ public sealed class PluginHost
         private readonly object _gate = new();
         private readonly List<PluginLyricsSource> _lyrics = new();
         private readonly List<PluginTrackCommand> _commands = new();
+        private readonly List<PluginLibraryCommand> _libraryCommands = new();
         private readonly List<Action<TrackInfo, DateTimeOffset>> _scrobbled = new();
         private bool _disposed;
 
@@ -1723,6 +2115,7 @@ public sealed class PluginHost
 
         internal IReadOnlyList<PluginLyricsSource> LyricsSources { get { lock (_gate) return _lyrics.ToList(); } }
         internal IReadOnlyList<PluginTrackCommand> TrackCommands { get { lock (_gate) return _commands.ToList(); } }
+        internal IReadOnlyList<PluginLibraryCommand> LibraryCommands { get { lock (_gate) return _libraryCommands.ToList(); } }
         internal bool HasScrobbleHandlers { get { lock (_gate) return _scrobbled.Count > 0; } }
 
         public void Dispose()
@@ -1743,13 +2136,16 @@ public sealed class PluginHost
             {
                 _lyrics.Clear();
                 _commands.Clear();
+                _libraryCommands.Clear();
                 _scrobbled.Clear();
             }
-            // The plugin's lyrics effects go with it (Noctis's own motion comes back).
+            // The plugin's lyrics effects and renderers go with it (Noctis's own motion and lines come back).
             void DropEffects()
             {
                 foreach (var e in _effects) _owner.RemoveWordEffect(e);
                 _effects.Clear();
+                foreach (var r in _renderers) _owner.RemoveLyricsRenderer(r);
+                _renderers.Clear();
             }
             if (Dispatcher.UIThread.CheckAccess()) DropEffects();
             else Dispatcher.UIThread.Post(DropEffects);
@@ -1784,6 +2180,45 @@ public sealed class PluginHost
                 {
                     if (!_effects.Remove(entry)) return;
                     _owner.RemoveWordEffect(entry);
+                    _owner.UpdateExtensions(_plugin);
+                }
+                if (Dispatcher.UIThread.CheckAccess()) Drop();
+                else Dispatcher.UIThread.Post(Drop);
+            });
+        }
+
+        // ── Lyrics renderers (API 1.8) ──
+
+        private readonly List<PluginLyricsRenderer> _renderers = new();
+
+        internal IReadOnlyList<PluginLyricsRenderer> LyricsRenderers => _renderers;
+
+        public IDisposable RegisterLyricsRenderer(ILyricsRenderer renderer)
+        {
+            ArgumentNullException.ThrowIfNull(renderer);
+            if (_disposed) return Registration.None;
+            string name;
+            // Cleaned and bounded: it is shown in Settings and stored as part of the user's choice.
+            try { name = CleanLyricsRendererName(renderer.Name); }
+            catch { name = ""; }
+            if (name.Length == 0) name = CleanLyricsRendererName(_plugin.Name);
+            if (name.Length == 0) name = _plugin.Id;
+            var entry = new PluginLyricsRenderer(_owner, _plugin, renderer, name);
+            void Add()
+            {
+                if (_disposed) return;
+                _renderers.Add(entry);
+                _owner.AddLyricsRenderer(entry);
+                _owner.UpdateExtensions(_plugin);
+            }
+            if (Dispatcher.UIThread.CheckAccess()) Add();
+            else Dispatcher.UIThread.Post(Add);
+            return new Registration(() =>
+            {
+                void Drop()
+                {
+                    if (!_renderers.Remove(entry)) return;
+                    _owner.RemoveLyricsRenderer(entry);
                     _owner.UpdateExtensions(_plugin);
                 }
                 if (Dispatcher.UIThread.CheckAccess()) Drop();
@@ -1835,6 +2270,71 @@ public sealed class PluginHost
                 foreach (var s in ids)
                     if (Guid.TryParse(s, out var id) && library.GetTrackById(id) is { } t) tracks.Add(t);
                 p.ReplaceUpNext(tracks);
+            });
+        }
+
+        // API 1.9: albums of the user's media servers (GitHub #268). Their songs are not
+        // library tracks, so they are fetched from the album's server and queued directly.
+        public async Task<bool> PlayServerAlbumAsync(string albumId, bool shuffle = false, CancellationToken ct = default)
+        {
+            var tracks = await ServerAlbumTracksAsync(albumId, ct).ConfigureAwait(false);
+            if (tracks.Count == 0 || _disposed || _player is null) return false;
+            OnUi(p =>
+            {
+                var player = p.WithSource(PlaySource.Section(PlaySourceKind.Server));
+                if (shuffle) player.PlayShuffled(tracks.ToList());
+                else player.PlayAll(tracks.ToList());
+            });
+            return true;
+        }
+
+        public async Task<bool> QueueServerAlbumAsync(string albumId, bool playNext, CancellationToken ct = default)
+        {
+            var tracks = await ServerAlbumTracksAsync(albumId, ct).ConfigureAwait(false);
+            if (tracks.Count == 0 || _disposed || _player is null) return false;
+            OnUi(p =>
+            {
+                if (playNext) p.AddNextRange(tracks.ToList());
+                else p.AddRangeToQueue(tracks.ToList());
+            });
+            return true;
+        }
+
+        private async Task<IReadOnlyList<Track>> ServerAlbumTracksAsync(string albumId, CancellationToken ct)
+        {
+            if (_disposed || _owner.MediaServer is not { IsConfigured: true } server || string.IsNullOrEmpty(albumId))
+                return Array.Empty<Track>();
+            try
+            {
+                var album = server.FindAlbum(albumId);
+                if (album is null)
+                {
+                    // Not read yet in this session (Album of the Day picked it on an earlier day).
+                    await server.GetAllAlbumsAsync(ct).ConfigureAwait(false);
+                    album = server.FindAlbum(albumId);
+                }
+                return album is null ? Array.Empty<Track>() : await server.GetAlbumTracksAsync(album, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                DebugLogger.Error(DebugLogger.Category.State, "Plugins", $"{_plugin.Id} server album: {ex.Message}");
+                return Array.Empty<Track>();
+            }
+        }
+
+        public void QueueTracks(IReadOnlyList<string> trackIds, bool playNext)
+        {
+            if (_disposed || trackIds is null || _library is not { } library) return;
+            var ids = trackIds.ToArray();
+            OnUi(p =>
+            {
+                var tracks = new List<Track>(ids.Length);
+                foreach (var s in ids)
+                    if (Guid.TryParse(s, out var id) && library.GetTrackById(id) is { } t) tracks.Add(t);
+                if (tracks.Count == 0) return;
+                if (playNext) p.AddNextRange(tracks);
+                else p.AddRangeToQueue(tracks);
             });
         }
 
@@ -1908,7 +2408,7 @@ public sealed class PluginHost
             });
         }
 
-        // OpenView and ShowAlbum build windows and move the main window's page: from a plugin's
+        // OpenView, ShowAlbum and ShowTrack build windows and move the main window's page: from a plugin's
         // background task they run on the UI thread (waited for, as they answer), so CreateView, the
         // presenter and the album page never run off it (where Avalonia throws and the plugin failed).
         public bool OpenView(IPluginViewProvider provider)
@@ -1923,6 +2423,13 @@ public sealed class PluginHost
         {
             if (!Dispatcher.UIThread.CheckAccess()) return Dispatcher.UIThread.Invoke(() => ShowAlbum(albumId));
             if (_disposed || !Guid.TryParse(albumId, out var id) || _owner.AlbumOpener is not { } open) return false;
+            return open(id);
+        }
+
+        public bool ShowTrack(string trackId)
+        {
+            if (!Dispatcher.UIThread.CheckAccess()) return Dispatcher.UIThread.Invoke(() => ShowTrack(trackId));
+            if (_disposed || !Guid.TryParse(trackId, out var id) || _owner.TrackOpener is not { } open) return false;
             return open(id);
         }
 
@@ -1968,6 +2475,26 @@ public sealed class PluginHost
             lock (_gate) _commands.Add(command);
             _owner.UpdateExtensions(_plugin);
             return new Registration(() => { lock (_gate) _commands.Remove(command); _owner.UpdateExtensions(_plugin); });
+        }
+
+        public IDisposable RegisterLibraryCommand(string label, string? icon, LibraryCommandPlaces places, Action<LibraryCommandContext> handler)
+        {
+            ArgumentNullException.ThrowIfNull(handler);
+            Require(PluginPermissions.MenuCommands);
+            if (string.IsNullOrWhiteSpace(label)) throw new ArgumentException("A menu command needs a label.", nameof(label));
+            places &= LibraryCommandPlaces.ArtistPage | LibraryCommandPlaces.SongsPage;
+            if (places == LibraryCommandPlaces.None) throw new ArgumentException("Say where the command shows.", nameof(places));
+            if (_disposed) return Registration.None;
+            var command = new PluginLibraryCommand(_owner, _plugin, label.Trim(), icon, places, handler);
+            lock (_gate) _libraryCommands.Add(command);
+            _owner.UpdateExtensions(_plugin);
+            _owner.RaiseLibraryCommandsChanged();
+            return new Registration(() =>
+            {
+                lock (_gate) _libraryCommands.Remove(command);
+                _owner.UpdateExtensions(_plugin);
+                _owner.RaiseLibraryCommandsChanged();
+            });
         }
 
         public IDisposable OnTrackScrobbled(Action<TrackInfo, DateTimeOffset> handler)
@@ -2099,6 +2626,48 @@ public sealed class PluginHost
             try { snapshot = _library.Tracks.ToArray(); }
             catch (InvalidOperationException) { snapshot = _library.Tracks.ToArray(); } // mutated mid-copy by a scan: once more
             return snapshot.Select(ToTrackInfo).ToArray();
+        }
+
+        public async Task<IReadOnlyList<ServerAlbumInfo>> GetServerAlbumsAsync(CancellationToken ct = default)
+        {
+            if (_disposed || _owner.MediaServer is not { IsConfigured: true } server) return Array.Empty<ServerAlbumInfo>();
+            IReadOnlyList<Services.MediaServer.ServerAlbum> albums;
+            try { albums = await server.GetAllAlbumsAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                DebugLogger.Error(DebugLogger.Category.State, "Plugins", $"{_plugin.Id} server albums: {ex.Message}");
+                return Array.Empty<ServerAlbumInfo>();
+            }
+            if (_disposed) return Array.Empty<ServerAlbumInfo>();
+            IReadOnlyList<PlayHistoryEvent>? history = null;
+            try { history = _owner.PlayHistorySource?.Invoke(); }
+            catch (Exception ex) { DebugLogger.Error(DebugLogger.Category.State, "Plugins", $"{_plugin.Id} play history: {ex.Message}"); }
+            var noctisPlays = Services.MediaServer.NoctisAlbumPlays.Build(history, albums);
+            var result = new ServerAlbumInfo[albums.Count];
+            for (var i = 0; i < albums.Count; i++)
+            {
+                var a = albums[i];
+                var (playCount, lastPlayed) = Services.MediaServer.MediaServerService.WithNoctisPlays(
+                    Services.MediaServer.MediaServerService.CombinedPlayInfo(a), noctisPlays.For(a));
+                result[i] = new ServerAlbumInfo(a.Key, a.Name, a.Artist, a.Year, a.Genre, a.SongCount, a.ServerName)
+                {
+                    ArtworkPath = server.CachedArtworkPath(a),
+                    PlayCount = playCount,
+                    LastPlayed = lastPlayed,
+                };
+            }
+            return result;
+        }
+
+        public async Task<string?> GetServerAlbumArtworkAsync(string albumId, CancellationToken ct = default)
+        {
+            if (_disposed || _owner.MediaServer is not { IsConfigured: true } server
+                || string.IsNullOrEmpty(albumId) || server.FindAlbum(albumId) is not { } album)
+                return null;
+            try { return await server.EnsureAlbumArtworkAsync(album, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) { return null; }
         }
 
         public IReadOnlyList<string> GetLyricLines(string trackId)

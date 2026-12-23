@@ -119,7 +119,7 @@ public sealed class NavidromeMediaSourceConnector : IMediaSourceConnector
                 songArray.ValueKind == JsonValueKind.Array)
             {
                 foreach (var song in songArray.EnumerateArray())
-                    songs.Add(MapSong(connection, song, albumName, albumArtist));
+                    songs.Add(MapSong(connection, song, albumId, albumName, albumArtist));
             }
         }
         catch
@@ -130,12 +130,14 @@ public sealed class NavidromeMediaSourceConnector : IMediaSourceConnector
         return songs;
     }
 
-    private static Track MapSong(SourceConnection connection, JsonElement song, string albumName, string albumArtist)
+    private static Track MapSong(SourceConnection connection, JsonElement song, string albumId, string albumName, string albumArtist)
     {
         string songId = song.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N");
         string title = song.TryGetProperty("title", out var tEl) ? tEl.GetString() ?? "Unknown Title" : "Unknown Title";
         string artist = ResolveTrackArtist(song, albumArtist);
-        // Merge featured artists from title (e.g. "200 MPH (feat. Diplo)") into the artist field
+        // Merge featured artists from title (e.g. "200 MPH (feat. Diplo)") into the artist field,
+        // keeping the server's own credit for "Show artists as written" (GitHub #187)
+        string? artistAsTagged = MetadataService.ArtistAsTaggedFor(artist, title);
         artist = MetadataService.EnrichArtistFromTitle(artist, title);
         string genre = song.TryGetProperty("genre", out var gEl) ? gEl.GetString() ?? string.Empty : string.Empty;
         int trackNo = song.TryGetProperty("track", out var trEl) && trEl.TryGetInt32(out var trVal) ? trVal : 0;
@@ -150,6 +152,7 @@ public sealed class NavidromeMediaSourceConnector : IMediaSourceConnector
             FilePath = $"navidrome://{connection.Id:N}/{songId}",
             Title = title,
             Artist = artist,
+            ArtistAsTagged = artistAsTagged,
             AlbumArtist = string.IsNullOrWhiteSpace(albumArtist) ? artist : albumArtist,
             Album = string.IsNullOrWhiteSpace(albumName) ? "Unknown Album" : albumName,
             Genre = genre ?? string.Empty,
@@ -162,7 +165,11 @@ public sealed class NavidromeMediaSourceConnector : IMediaSourceConnector
             DateAdded = DateTime.UtcNow,
             SourceType = SourceType.Navidrome,
             SourceTrackId = songId,
-            SourceConnectionId = connection.Id.ToString("N")
+            SourceConnectionId = connection.Id.ToString("N"),
+            // The song's own album id, else the album it was listed under (GitHub #268: its
+            // plays count for that server album, not for every album of the same name).
+            SourceAlbumId = song.TryGetProperty("albumId", out var albumIdEl) && albumIdEl.ValueKind == JsonValueKind.String
+                && albumIdEl.GetString() is { Length: > 0 } songAlbumId ? songAlbumId : albumId
         };
 
         track.AlbumId = Track.ComputeAlbumId(track.AlbumArtist, track.Album);

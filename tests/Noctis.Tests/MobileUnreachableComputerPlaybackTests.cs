@@ -73,6 +73,50 @@ public class MobileUnreachableComputerPlaybackTests : IDisposable
         Assert.Equal(t[1].FilePath, player.PlayedPaths[^1]);
     }
 
+    /// <summary>S23, 12-17: the PC's Noctis was closed and the song stood at 2:00; Play failed and put
+    /// it back to 0:00. The place is kept, on screen and in the saved queue, for the next Play.</summary>
+    [Fact]
+    public async Task ComputerUnreachable_KeepsThePlaceInTheSong()
+    {
+        var t = Tracks("ss");
+        var (vm, player) = Make(t);
+        vm.PlayTracks(t, 0);
+        player.RaisePositionChanged(TimeSpan.FromSeconds(60));
+
+        player.RaisePlaybackError(Timeout);
+
+        Assert.Same(t[0], vm.CurrentTrack);
+        Assert.False(vm.IsPlaying);
+        Assert.Equal(TimeSpan.FromSeconds(60), vm.Position);
+        await vm.SaveStateAsync();
+        Assert.Equal(60, (await new PersistenceService(_root).LoadQueueStateAsync())!.PositionSeconds);
+        vm.TogglePlayPauseCommand.Execute(null);
+        Assert.Equal(60_000, player.PendingSeekMs);
+    }
+
+    /// <summary>
+    /// The song after a phone song streams from the computer, and the player loads it ahead
+    /// (gapless) while the phone song plays: a computer that went away is reported near that
+    /// song's end, while the phone song is still the current one. A phone song never reaches the
+    /// network, so the error is the stream's, yet it was taken for a broken phone file: the
+    /// queue went on to the desktop song, waited out the same timeout in silence, and showed
+    /// the raw error code instead of "Can't reach your computer".
+    /// </summary>
+    [Fact]
+    public void AConnectionError_WhileAPhoneSongPlays_IsTheComputersToo()
+    {
+        var t = Tracks("lsl");
+        var (vm, player) = Make(t);
+        vm.PlayTracks(t, 0);
+        player.RaisePositionChanged(TimeSpan.FromSeconds(95));
+
+        player.RaisePlaybackError(Timeout);                       // the prefetch of s1 failed
+
+        Assert.Same(t[2], vm.CurrentTrack);
+        Assert.DoesNotContain(t[1].FilePath, player.PlayedPaths);
+        Assert.Equal(NowPlayingViewModel.ComputerUnreachableSkipping, vm.Notice);
+    }
+
     [Fact]
     public void ErrorStreak_IsNotClearedByTicksThatNeverLeaveTheStart()
     {

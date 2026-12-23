@@ -10,6 +10,11 @@ namespace Noctis.Models;
 /// </summary>
 public partial class Track : ObservableObject
 {
+    /// <summary>Members a newer Noctis saved that this build does not know, written back
+    /// unchanged so an older build sharing the data folder does not erase them (GitHub #230).</summary>
+    [JsonExtensionData]
+    public Dictionary<string, System.Text.Json.JsonElement>? ExtensionData { get; set; }
+
     /// <summary>Stable unique identifier, generated on first scan.</summary>
     public Guid Id { get; set; } = Guid.NewGuid();
 
@@ -31,6 +36,29 @@ public partial class Track : ObservableObject
         set { _artist = value; _searchArtistKey = null; _primaryArtist = null; }
     }
     private string _artist = "Unknown Artist";
+
+    /// <summary>
+    /// GitHub #187: the artist tag's own credit, kept for "Show artists as written in the
+    /// tags" because <see cref="Artist"/> may carry names merged in from a "(feat. X)" title.
+    /// The scan stores it whenever the title names featured artists (the only case where the
+    /// two can differ); null means <see cref="Artist"/> is the tag's credit — or, for songs
+    /// indexed before this existed, not known yet (LibraryService.ResolveArtistTagTextAsync
+    /// re-reads those). Not written to the library file while null, so old files load as is.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ArtistAsTagged { get; set; }
+
+    /// <summary>
+    /// The artist tag's credit as written: <see cref="ArtistAsTagged"/> while
+    /// <see cref="Artist"/> still starts with it (title merging only appends names), else
+    /// <see cref="Artist"/> — so an edit of the credit that missed clearing the stored value
+    /// never shows a stale one.
+    /// </summary>
+    [JsonIgnore]
+    public string ArtistTagText =>
+        ArtistAsTagged is { Length: > 0 } tagged && _artist.StartsWith(tagged, StringComparison.Ordinal)
+            ? tagged
+            : _artist;
 
     /// <summary>Album artist (TPE2), used to group "Various Artists" compilations.</summary>
     public string AlbumArtist
@@ -84,6 +112,32 @@ public partial class Track : ObservableObject
 
     /// <summary>Genre as shown in "Genre · Year" lines: "Rock · Pop" (see <see cref="DotGenres"/>).</summary>
     [JsonIgnore] public string GenreDisplay => DotGenres(_genre);
+
+    private ShownGenreKey? _shownGenreKey;
+
+    private sealed record ShownGenreKey(string Genre, int Separators, int Rules, string Text, string Key);
+
+    /// <summary>
+    /// <see cref="GenreDisplay"/> and its search key while genre renames or merges apply
+    /// (<see cref="GenreRules"/>), so search finds "Hip-Hop" in a song tagged "Hip Hop" that shows
+    /// under it. Cached like <see cref="SearchGenreKey"/>, again only when the genre, the
+    /// separators or the rules changed.
+    /// </summary>
+    internal (string Text, string Key) SearchShownGenre
+    {
+        get
+        {
+            var cached = _shownGenreKey;
+            var separators = GenreSeparators.Version;
+            var rules = GenreRules.Version;
+            if (cached == null || !ReferenceEquals(cached.Genre, _genre) || cached.Separators != separators || cached.Rules != rules)
+            {
+                var text = DotGenres(_genre);
+                _shownGenreKey = cached = new ShownGenreKey(_genre, separators, rules, text, Helpers.SearchText.Normalize(text));
+            }
+            return (cached.Text, cached.Key);
+        }
+    }
 
     /// <summary>Track number within the disc (TRCK tag).</summary>
     public int TrackNumber { get; set; }
@@ -150,6 +204,56 @@ public partial class Track : ObservableObject
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? AlbumArtistFromTag { get; set; }
 
+    /// <summary>
+    /// GitHub #193: <see cref="Album"/> is the file's folder name, filled in by
+    /// <see cref="Helpers.FolderMetadata"/> because the file has no album tag. Such a name says
+    /// where the file sits, not which album it belongs to, so <see cref="Services.AlbumGrouping"/>
+    /// never groups by it (a folder of loose singles became one album).
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AlbumFromFolder { get; set; }
+
+    /// <summary>
+    /// GitHub #193: the album artist <see cref="Services.AlbumGrouping"/> replaced when it
+    /// re-keyed this song into a grouped album (the file's own value), so switching the grouping
+    /// off can put the song back. Null when the song was never re-keyed.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UngroupedAlbumArtist { get; set; }
+
+    /// <summary>GitHub #193: the album name spelling the song had before the grouping re-keyed it
+    /// (see <see cref="UngroupedAlbumArtist"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UngroupedAlbum { get; set; }
+
+    /// <summary>
+    /// GitHub #201: "Group into One Album" put this song on an album (<see cref="Album"/> /
+    /// <see cref="AlbumArtist"/>) that its file does not name yet, because the file could not be
+    /// written then (read-only, missing, held open). The next pass writing the grouping into the
+    /// files (at startup, or Settings › Library › Save to Files Now) tries it again.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AlbumGroupingUnwritten { get; set; }
+
+    /// <summary>
+    /// Undo Grouping (Discord 11-27): what this song had before "Group into One Album" or "Move to
+    /// Album" changed it (<see cref="AlbumGroupUndo"/>). Null when no grouping changed it, or when
+    /// the song was edited since (see <see cref="Services.AlbumUndo"/>). Not written while null, so
+    /// old library files load as they are.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AlbumGroupUndo? GroupUndo { get; set; }
+
+    /// <summary>
+    /// The Group into One Album / Move to Album / Undo Grouping write this song's file has not
+    /// taken yet (it was read-only or held open; <see cref="AlbumGroupingUnwritten"/> is set too).
+    /// The next pass writes exactly it, then clears both; so does any other save of the file
+    /// before then, which writes it first (<see cref="Services.PendingAlbumWrites"/>). Null when
+    /// nothing is pending.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Services.AlbumFileWrite? PendingAlbumWrite { get; set; }
+
     /// <summary>File size in bytes, used for change detection during rescan.</summary>
     public long FileSize { get; set; }
 
@@ -168,6 +272,14 @@ public partial class Track : ObservableObject
 
     /// <summary>Source connection identifier for remote tracks.</summary>
     public string SourceConnectionId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The media server's id for the album this song belongs to (Subsonic <c>albumId</c>,
+    /// Jellyfin <c>AlbumId</c>); null for library songs. The play log keeps it with a server
+    /// song's play, so Album Roulette knows the album was played in Noctis (GitHub #268).
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceAlbumId { get; set; }
 
     /// <summary>
     /// True for tracks whose FilePath is not a local file: media-server streams
@@ -246,6 +358,13 @@ public partial class Track : ObservableObject
     [ObservableProperty]
     [property: System.Text.Json.Serialization.JsonIgnore]
     private bool _isFileMissing;
+
+    /// <summary>Transient flag (phone): a song downloaded from a computer that no longer has it
+    /// (Account › No longer on your computer). Song rows show a small mark for it. Stamped by the
+    /// phone's account service once per change, so rows never look it up. Not persisted.</summary>
+    [ObservableProperty]
+    [property: System.Text.Json.Serialization.JsonIgnore]
+    private bool _isNotOnComputer;
 
     /// <summary>Transient 1-based position within the list view currently displaying this track
     /// (set by the Folders pane). Drives the leading row-number column. Not persisted.</summary>
@@ -340,7 +459,7 @@ public partial class Track : ObservableObject
     public string Lyrics
     {
         get => _lyricsOverride ?? _legacyLyrics ?? ReadStoredLyrics().Plain;
-        set { _lyricsOverride = value ?? string.Empty; _lyricsAssigned = true; }
+        set { _lyricsOverride = value ?? string.Empty; _lyricsAssigned = true; LyricsEditVersion++; }
     }
 
     /// <summary>Time-synced lyrics in LRC format. See <see cref="Lyrics"/>.</summary>
@@ -348,8 +467,44 @@ public partial class Track : ObservableObject
     public string SyncedLyrics
     {
         get => _syncedLyricsOverride ?? _legacySyncedLyrics ?? ReadStoredLyrics().Synced;
-        set { _syncedLyricsOverride = value ?? string.Empty; _lyricsAssigned = true; }
+        set { _syncedLyricsOverride = value ?? string.Empty; _lyricsAssigned = true; LyricsEditVersion++; }
     }
+
+    /// <summary>Bumped by every lyric assignment, so the lyric search index
+    /// (<see cref="Services.LyricsSearchIndex"/>) re-reads only the songs whose lyrics changed.</summary>
+    internal int LyricsEditVersion { get; private set; }
+
+    /// <summary>
+    /// Both lyric fields for the lyric search index: pending/legacy values as the getters return
+    /// them, else the store entry read past the store's LRU (<see cref="Services.LyricsStore.Peek"/>).
+    /// <paramref name="storedIds"/> (<see cref="Services.LyricsStore.StoredIds"/>) skips the disk
+    /// probe for the many songs with nothing stored.
+    /// </summary>
+    internal (string Plain, string Synced) ReadLyricsForSearch(IReadOnlySet<Guid>? storedIds)
+    {
+        Services.LyricsStore.LyricsPair stored = Services.LyricsStore.LyricsPair.Empty;
+        var needStore = (_lyricsOverride ?? _legacyLyrics) == null || (_syncedLyricsOverride ?? _legacySyncedLyrics) == null;
+        if (needStore && _lyricsStore != null && (storedIds == null || storedIds.Contains(Id)))
+            stored = _lyricsStore.Peek(Id);
+        return (_lyricsOverride ?? _legacyLyrics ?? stored.Plain,
+                _syncedLyricsOverride ?? _legacySyncedLyrics ?? stored.Synced);
+    }
+
+    /// <summary>The store this track's lyrics live in (null until the library's first load/save
+    /// attaches one); the lyric search index lists it once per pass.</summary>
+    internal Services.LyricsStore? AttachedLyricsStore => _lyricsStore;
+
+    /// <summary>
+    /// The lyric line a Songs search matched ("Include lyrics" / "Lyrics only"), shown under the
+    /// title; null when the row matched on its tags or no lyric search is on. Session-only.
+    /// </summary>
+    [JsonIgnore]
+    public string? LyricsSearchSnippet
+    {
+        get => _lyricsSearchSnippet;
+        set => SetProperty(ref _lyricsSearchSnippet, value);
+    }
+    private string? _lyricsSearchSnippet;
 
     private Services.LyricsStore.LyricsPair ReadStoredLyrics()
         => _lyricsStore?.Read(Id) ?? Services.LyricsStore.LyricsPair.Empty;
@@ -581,6 +736,78 @@ public partial class Track : ObservableObject
     /// </summary>
     public void NotifyMetadataUpdated() => OnPropertyChanged(string.Empty);
 
+    /// <summary>
+    /// Takes the tags and Edit Info options of <paramref name="source"/>, the library's own
+    /// instance of this song, and returns whether anything changed (the caller then raises
+    /// <see cref="NotifyMetadataUpdated"/>). A rescan of a changed file (every tag save, through
+    /// the folder watcher) builds a new Track and the queue keeps the one it had, so the
+    /// playing song showed, and Edit Info opened on it wrote back, the tags from before the
+    /// edit (Discord, NJZ: "the metadata edits itself back"). Favorites, snooze and the
+    /// player's own flags have their own sync and are left alone.
+    /// </summary>
+    public bool CopyTagsFrom(Track source)
+    {
+        if (ReferenceEquals(source, this)) return false;
+        var changed = false;
+        void Set<T>(T current, T value, Action<T> assign)
+        {
+            if (EqualityComparer<T>.Default.Equals(current, value)) return;
+            assign(value);
+            changed = true;
+        }
+
+        Set(Title, source.Title, v => Title = v);
+        Set(Artist, source.Artist, v => Artist = v);
+        Set(ArtistAsTagged, source.ArtistAsTagged, v => ArtistAsTagged = v);
+        Set(AlbumArtist, source.AlbumArtist, v => AlbumArtist = v);
+        Set(AlbumArtistFromTag, source.AlbumArtistFromTag, v => AlbumArtistFromTag = v);
+        Set(Album, source.Album, v => Album = v);
+        Set(AlbumFromFolder, source.AlbumFromFolder, v => AlbumFromFolder = v);
+        Set(AlbumId, source.AlbumId, v => AlbumId = v);
+        Set(Genre, source.Genre, v => Genre = v);
+        Set(Composer, source.Composer, v => Composer = v);
+        Set(TrackNumber, source.TrackNumber, v => TrackNumber = v);
+        Set(TrackCount, source.TrackCount, v => TrackCount = v);
+        Set(DiscNumber, source.DiscNumber, v => DiscNumber = v);
+        Set(DiscCount, source.DiscCount, v => DiscCount = v);
+        Set(Bpm, source.Bpm, v => Bpm = v);
+        Set(MusicalKey, source.MusicalKey, v => MusicalKey = v);
+        Set(Year, source.Year, v => Year = v);
+        Set(ReleaseDate, source.ReleaseDate, v => ReleaseDate = v);
+        Set(IsCompilation, source.IsCompilation, v => IsCompilation = v);
+        Set(ReleaseType, source.ReleaseType, v => ReleaseType = v);
+        Set(IsReleaseTypeOverridden, source.IsReleaseTypeOverridden, v => IsReleaseTypeOverridden = v);
+        Set(ShowComposerInAllViews, source.ShowComposerInAllViews, v => ShowComposerInAllViews = v);
+        Set(Grouping, source.Grouping, v => Grouping = v);
+        Set(UseWorkAndMovement, source.UseWorkAndMovement, v => UseWorkAndMovement = v);
+        Set(WorkName, source.WorkName, v => WorkName = v);
+        Set(MovementName, source.MovementName, v => MovementName = v);
+        Set(MovementNumber, source.MovementNumber, v => MovementNumber = v);
+        Set(MovementCount, source.MovementCount, v => MovementCount = v);
+        Set(Comment, source.Comment, v => Comment = v);
+        Set(Copyright, source.Copyright, v => Copyright = v);
+        Set(Version, source.Version, v => Version = v);
+        Set(IsExplicit, source.IsExplicit, v => IsExplicit = v);
+        Set(PlayCount, source.PlayCount, v => PlayCount = v);
+        Set(LastPlayed, source.LastPlayed, v => LastPlayed = v);
+        Set(Rating, source.Rating, v => Rating = v);
+        Set(IsDisliked, source.IsDisliked, v => IsDisliked = v);
+        Set(SkipWhenShuffling, source.SkipWhenShuffling, v => SkipWhenShuffling = v);
+        Set(RememberPlaybackPosition, source.RememberPlaybackPosition, v => RememberPlaybackPosition = v);
+        Set(MediaKind, source.MediaKind, v => MediaKind = v);
+        Set(StartTimeMs, source.StartTimeMs, v => StartTimeMs = v);
+        Set(StopTimeMs, source.StopTimeMs, v => StopTimeMs = v);
+        Set(VolumeAdjust, source.VolumeAdjust, v => VolumeAdjust = v);
+        Set(EqPreset, source.EqPreset, v => EqPreset = v);
+        Set(ArtworkHash, source.ArtworkHash, v => ArtworkHash = v);
+        Set(AlbumArtworkPath, source.AlbumArtworkPath, v => AlbumArtworkPath = v);
+        Set(FileSize, source.FileSize, v => FileSize = v);
+        Set(LastModified, source.LastModified, v => LastModified = v);
+        Set(Lyrics, source.Lyrics, v => Lyrics = v);
+        Set(SyncedLyrics, source.SyncedLyrics, v => SyncedLyrics = v);
+        return changed;
+    }
+
     /// <summary>Cached artwork path, populated during index build: the track's OWN cover
     /// when its embedded art differs from its album's (<see cref="Services.TrackArtwork"/>),
     /// the album cover otherwise. Not persisted.</summary>
@@ -609,6 +836,15 @@ public partial class Track : ObservableObject
     /// file is read again (a rescan skips unchanged files).
     /// </summary>
     public string Label { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The song's version ("Acoustic", "Live at Wembley", "2011 Remaster"), from the file's
+    /// VERSION tag (<see cref="Services.ExtendedTagIO.ReadVersion"/>) — Discord, coleman 11-19:
+    /// so Other Versions can name a recording without the title saying it. Empty = none; the
+    /// menu then reads the version from the title. Tracks indexed before the field existed
+    /// get it from the v14 pass.
+    /// </summary>
+    public string Version { get; set; } = string.Empty;
 
     // ── Audio quality properties ──
 
@@ -654,45 +890,56 @@ public partial class Track : ObservableObject
     /// </summary>
     public const string GenreSeparator = "; ";
 
-    /// <summary>The single genres in <paramref name="value"/>: split on ';', trimmed, blanks
-    /// dropped, de-duplicated case-insensitively (first spelling wins).</summary>
+    /// <summary>The single genres in <paramref name="value"/>, as the library groups and shows
+    /// them: split on ';' and every <see cref="GenreSeparators"/> separator ("Rock, Pop" → Rock,
+    /// Pop; GitHub #260), each shown through <see cref="GenreRules"/> (renames, merges, one
+    /// spelling), trimmed, blanks dropped, de-duplicated case-insensitively (first spelling wins).
+    /// Read-time only: tag writes use <see cref="SplitStoredGenres"/>.</summary>
     public static string[] SplitGenres(string? value)
+        => string.IsNullOrWhiteSpace(value) ? Array.Empty<string>() : GenreSeparators.Split(value);
+
+    /// <summary>As <see cref="SplitGenres"/>, but the names the file holds: no rename, merge or
+    /// spelling rule (<see cref="GenreRules"/>). What tag dialogs show and offer.</summary>
+    public static string[] SplitTaggedGenres(string? value)
+        => string.IsNullOrWhiteSpace(value) ? Array.Empty<string>() : GenreSeparators.Split(value, applyRules: false);
+
+    /// <summary>As <see cref="DotGenres"/>, in the file's own names (<see cref="SplitTaggedGenres"/>).</summary>
+    public static string DotTaggedGenres(string? value) => string.Join(" · ", SplitTaggedGenres(value));
+
+    /// <summary>The separate genre values a stored <see cref="Genre"/> stands for: split on ';'
+    /// only, as the reader joined the file's values. What the tag writer and the editor compare
+    /// and write, so a "Rock, Pop" value shown as two genres is never rewritten as two
+    /// (GitHub #260). Trimmed, blanks dropped, de-duplicated case-insensitively.</summary>
+    public static string[] SplitStoredGenres(string? value)
         => string.IsNullOrWhiteSpace(value)
             ? Array.Empty<string>()
-            : value.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            : value.Split(GenreSeparators.Stored, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-    /// <summary>Tag genre values as one <see cref="Genre"/> string (see <see cref="SplitGenres"/>).</summary>
+    /// <summary>Tag genre values as one <see cref="Genre"/> string (see <see cref="SplitStoredGenres"/>).</summary>
     public static string JoinGenres(IEnumerable<string?>? values)
         => values == null
             ? string.Empty
-            : string.Join(GenreSeparator, SplitGenres(string.Join(";", values.Where(v => v != null))));
+            : string.Join(GenreSeparator, SplitStoredGenres(string.Join(";", values.Where(v => v != null))));
 
-    /// <summary>Typed genre text in the stored form: "rock ;Pop;" → "rock; Pop".</summary>
-    public static string NormalizeGenre(string? value) => string.Join(GenreSeparator, SplitGenres(value));
+    /// <summary>Typed genre text in the stored form: "rock ;Pop;" → "rock; Pop". Splits on ';'
+    /// only: "Rock, Pop" stays one value, as typed (GitHub #260).</summary>
+    public static string NormalizeGenre(string? value) => string.Join(GenreSeparator, SplitStoredGenres(value));
 
     /// <summary>Stored genres for display, joined with " · " like the artist page's GENRE fact:
     /// "Alternative Rock; Alt-Pop" → "Alternative Rock · Alt-Pop" (GitHub #136).</summary>
     public static string DotGenres(string? value) => string.Join(" · ", SplitGenres(value));
 
     /// <summary>True when <paramref name="value"/> holds any of <paramref name="genres"/>
-    /// (case-insensitive). Allocation-free: Autoplay and radio call it for every library track.</summary>
+    /// (case-insensitive; split like <see cref="SplitGenres"/>). Allocation-free: Autoplay and
+    /// radio call it for every library track.</summary>
     public static bool SharesGenre(string[] genres, string? value)
-    {
-        if (genres.Length == 0 || string.IsNullOrEmpty(value)) return false;
-        var rest = value.AsSpan();
-        while (true)
-        {
-            var cut = rest.IndexOf(';');
-            var part = (cut < 0 ? rest : rest[..cut]).Trim();
-            if (part.Length > 0)
-                foreach (var g in genres)
-                    if (part.Equals(g, StringComparison.OrdinalIgnoreCase)) return true;
-            if (cut < 0) return false;
-            rest = rest[(cut + 1)..];
-        }
-    }
+        => genres.Length > 0 && !string.IsNullOrEmpty(value)
+           && GenreSeparators.Contains(value, GenreRules.ShownTargets(genres), default, out _);
+
+    /// <summary>Raises <see cref="GenreDisplay"/> after the genre separators or rules changed.</summary>
+    public void NotifyGenreDisplayChanged() => OnPropertyChanged(nameof(GenreDisplay));
 
     /// <summary>
     /// Generates a deterministic album ID from AlbumArtist and Album name.
@@ -803,8 +1050,8 @@ public partial class Track : ObservableObject
 
     internal static bool IsDsdFile(string? filePath, string? codec)
     {
-        var ext = Path.GetExtension(filePath);
-        if (string.Equals(ext, ".dsf", StringComparison.OrdinalIgnoreCase) || string.Equals(ext, ".dff", StringComparison.OrdinalIgnoreCase))
+        var ext = Path.GetExtension(filePath.AsSpan());
+        if (ext.Equals(".dsf", StringComparison.OrdinalIgnoreCase) || ext.Equals(".dff", StringComparison.OrdinalIgnoreCase))
             return true;
         var c = codec ?? string.Empty;
         return c.StartsWith("DSD", StringComparison.OrdinalIgnoreCase) || c.StartsWith("DSF", StringComparison.OrdinalIgnoreCase);
@@ -837,31 +1084,49 @@ public partial class Track : ObservableObject
     /// (ALAC = lossless, AAC = lossy), with file extension as fallback.
     /// </summary>
     [JsonIgnore]
-    public bool IsLossless
-    {
-        get
-        {
-            // Check codec string first (most reliable for container formats like M4A)
-            var codecLower = (Codec ?? string.Empty).ToLowerInvariant();
-            if (codecLower.Contains("flac") || codecLower.Contains("alac") ||
-                codecLower.Contains("lossless") || codecLower.Contains("pcm") ||
-                codecLower.Contains("wavpack") || codecLower.Contains("monkey"))
-                return true;
-            // DSD is the 1-bit master format SACDs carry: lossless by definition.
-            if (IsDsd)
-                return true;
+    public bool IsLossless =>
+        // DSD is the 1-bit master format SACDs carry: lossless by definition.
+        IsDsd || IsLosslessCodec(Codec, Path.GetExtension(FilePath.AsSpan()));
 
-            // Fall back to file extension for explicitly lossless formats
-            var ext = Path.GetExtension(FilePath).ToLowerInvariant();
-            return ext switch
-            {
-                ".flac" or ".wav" or ".aiff" or ".aif" or ".aifc" or ".ape" or ".wv" or ".alac" => true,
-                // M4A/MP4 should only be considered lossless when codec parsing identifies ALAC.
-                ".m4a" or ".m4b" or ".mp4" => codecLower.Contains("alac") || codecLower.Contains("lossless"),
-                _ => false
-            };
-        }
+    /// <summary>
+    /// Lossless or not, from the codec the scan stored (TagLib's description, e.g. "Flac Audio",
+    /// "MPEG-4 Audio (alac)") and the file's extension when the codec says nothing. The scan
+    /// (MetadataService) and the library share this rule. Allocation-free: the Statistics rows,
+    /// the Lossy songs list and the Songs quality filter run it over every song.
+    /// </summary>
+    public static bool IsLosslessCodec(string? codec, ReadOnlySpan<char> extension)
+    {
+        var c = codec ?? string.Empty;
+        // Lossy codecs a WAV or AIFF file can carry. ADPCM's names hold "pcm" ("Intel ADPCM
+        // Audio", "Microsoft Adaptive PCM Audio"); G.711 A-law / mu-law keep 8 companded bits
+        // (GitHub #281: these counted as lossless and stayed out of the Lossy songs list).
+        if (Has(c, "adpcm") || Has(c, "adaptive pcm") || Has(c, "alaw") || Has(c, "mulaw"))
+            return false;
+        // A hybrid WavPack file without its correction file (the scan marks it, see
+        // MetadataService.IsWavPackHybrid).
+        if (Has(c, "hybrid"))
+            return false;
+        // Check codec string first (most reliable for container formats like M4A)
+        if (Has(c, "flac") || Has(c, "alac") || Has(c, "lossless") || Has(c, "pcm") ||
+            Has(c, "wavpack") || Has(c, "monkey"))
+            return true;
+        // A lossy stream named by its codec wins over a lossless container's extension: an MP3
+        // inside a WAV file ("ISO/MPEG Layer 3 Audio") showed under MP3 but counted as lossless.
+        if (Has(c, "mpeg") || Has(c, "layer") || Has(c, "mp3") || Has(c, "aac") || Has(c, "mp4a") ||
+            Has(c, "opus") || Has(c, "vorbis") || Has(c, "wma") || Has(c, "windows media"))
+            return false;
+
+        // Fall back to file extension for explicitly lossless formats. M4A/MP4 count as lossless
+        // only when the codec says ALAC (checked above).
+        return IsExt(extension, ".flac") || IsExt(extension, ".wav") || IsExt(extension, ".aiff") ||
+               IsExt(extension, ".aif") || IsExt(extension, ".aifc") || IsExt(extension, ".ape") ||
+               IsExt(extension, ".wv") || IsExt(extension, ".alac") || IsExt(extension, ".dsf") ||
+               IsExt(extension, ".dff");
     }
+
+    private static bool Has(string text, string part) => text.Contains(part, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsExt(ReadOnlySpan<char> extension, string ext) => extension.Equals(ext, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether this track is Hi-Res Lossless, by Apple Music's tiers (Apple Newsroom, 17 May 2021,
@@ -884,8 +1149,8 @@ public partial class Track : ObservableObject
     {
         get
         {
-            if (IsHiResLossless) return "Hi-Res Lossless";
-            if (IsLossless) return "Lossless";
+            if (IsHiResLossless) return QualityText("Statistics.HiResLossless");
+            if (IsLossless) return QualityText("Statistics.Lossless");
             return CodecShortName;
         }
     }
@@ -896,11 +1161,45 @@ public partial class Track : ObservableObject
     {
         get
         {
-            if (IsLossless) return LosslessDescription;
-            if (CodecShortName.Length > 0) return LossyDescription;
+            if (IsLossless) return QualityText("Statistics.LosslessMeaning");
+            if (CodecShortName.Length > 0) return QualityText("Statistics.LossyMeaning");
             return string.Empty;
         }
     }
+
+    /// <summary>
+    /// The title line of the desktop quality hover: none for Lossless / Hi-Res Lossless (owner
+    /// 12-11: the badge the hover sits on already says it), the badge otherwise ("AAC").
+    /// </summary>
+    [JsonIgnore]
+    public string AudioQualityHoverTitle => IsLossless ? string.Empty : AudioQualityBadge;
+
+    private static readonly Dictionary<string, string> EnglishQualityTexts = new()
+    {
+        ["Statistics.Lossless"] = "Lossless",
+        ["Statistics.HiResLossless"] = "Hi-Res Lossless",
+        ["Statistics.LosslessMeaning"] = LosslessDescription,
+        ["Statistics.LossyMeaning"] = LossyDescription,
+        ["Statistics.MixedQuality"] = Noctis.Models.Album.MixedQualityBadge,
+        ["Statistics.MixedMeaning"] = Noctis.Models.Album.MixedQualityDescription,
+        ["Statistics.MixedQualityDetail"] = "{0} lossless · {1} lossy ({2})",
+    };
+
+    private static string EnglishQualityText(string key, object[] args) =>
+        string.Format(System.Globalization.CultureInfo.CurrentCulture, EnglishQualityTexts[key], args);
+
+    private static Func<string, object[], string> s_qualityText = EnglishQualityText;
+
+    /// <summary>
+    /// How the quality badge and its tooltip read ("Lossless", "Mixed", the sentences under
+    /// them): the app passes its string lookup, as Album.SetDurationText (they were English in
+    /// every language, 12-06). The lookup reads the current language each time, so a switch
+    /// only needs Album.NotifyCaptionChanged. Null restores English.
+    /// </summary>
+    public static void SetQualityText(Func<string, object[], string>? text) =>
+        s_qualityText = text ?? EnglishQualityText;
+
+    internal static string QualityText(string key, params object[] args) => s_qualityText(key, args);
 
     public const string LosslessDescription =
         "Lossless audio preserves more detail from the original recording.";
@@ -913,46 +1212,44 @@ public partial class Track : ObservableObject
     {
         get
         {
-            var c = (Codec ?? string.Empty).ToLowerInvariant();
-            if (c.Contains("flac")) return "FLAC";
-            if (c.Contains("alac") || c.Contains("apple lossless")) return "ALAC";
-            if (c.Contains("aiff")) return "AIFF";
-            if (c.Contains("wavpack")) return "WV";
-            if (c.Contains("monkey")) return "APE";
-            if (c.Contains("pcm") || c.Contains("wav")) return "WAV";
-            if (c.Contains("layer 3") || c.Contains("mp3")) return "MP3";
-            if (c.Contains("aac") || c.Contains("mp4a")) return "AAC";
-            if (c.Contains("opus")) return "OPUS";
-            if (c.Contains("vorbis")) return "OGG";
-            if (c.Contains("wma") || c.Contains("windows media")) return "WMA";
+            var c = Codec ?? string.Empty;
+            if (Has(c, "flac")) return "FLAC";
+            if (Has(c, "alac") || Has(c, "apple lossless")) return "ALAC";
+            if (Has(c, "aiff")) return "AIFF";
+            if (Has(c, "wavpack")) return "WV";
+            if (Has(c, "monkey")) return "APE";
+            if (Has(c, "pcm") || Has(c, "wav")) return "WAV";
+            if (Has(c, "layer 3") || Has(c, "mp3")) return "MP3";
+            if (Has(c, "aac") || Has(c, "mp4a")) return "AAC";
+            if (Has(c, "opus")) return "OPUS";
+            if (Has(c, "vorbis")) return "OGG";
+            if (Has(c, "wma") || Has(c, "windows media")) return "WMA";
             if (IsDsd) return "DSD";
 
             // Fallback to file extension when the codec string matched nothing
-            var ext = Path.GetExtension(FilePath).ToLowerInvariant();
-            return ext switch
-            {
-                ".flac" => "FLAC",
-                // M4A/MP4 containers default to lossy AAC; only a codec string
-                // identifying lossless content means ALAC (mirrors IsLossless).
-                ".m4a" or ".m4b" or ".mp4" => c.Contains("lossless") ? "ALAC" : "AAC",
-                ".wav" => "WAV",
-                ".aiff" or ".aif" or ".aifc" => "AIFF",
-                ".ape" => "APE",
-                ".wv" => "WV",
-                ".alac" => "ALAC",
-                ".mp3" => "MP3",
-                ".aac" => "AAC",
-                ".opus" => "OPUS",
-                ".ogg" or ".oga" => "OGG",
-                ".wma" or ".asf" => "WMA",
-                _ => ""
-            };
+            var ext = Path.GetExtension(FilePath.AsSpan());
+            if (IsExt(ext, ".flac")) return "FLAC";
+            // M4A/MP4 containers default to lossy AAC; only a codec string
+            // identifying lossless content means ALAC (mirrors IsLossless).
+            if (IsExt(ext, ".m4a") || IsExt(ext, ".m4b") || IsExt(ext, ".mp4")) return Has(c, "lossless") ? "ALAC" : "AAC";
+            if (IsExt(ext, ".wav")) return "WAV";
+            if (IsExt(ext, ".aiff") || IsExt(ext, ".aif") || IsExt(ext, ".aifc")) return "AIFF";
+            if (IsExt(ext, ".ape")) return "APE";
+            if (IsExt(ext, ".wv")) return "WV";
+            if (IsExt(ext, ".alac")) return "ALAC";
+            if (IsExt(ext, ".mp3")) return "MP3";
+            if (IsExt(ext, ".aac")) return "AAC";
+            if (IsExt(ext, ".opus")) return "OPUS";
+            if (IsExt(ext, ".ogg") || IsExt(ext, ".oga")) return "OGG";
+            if (IsExt(ext, ".wma") || IsExt(ext, ".asf")) return "WMA";
+            return "";
         }
     }
 
-    /// <summary>Detailed audio quality info for tooltip (e.g. "16-bit/96 kHz ALAC").</summary>
+    /// <summary>Detailed audio quality info for tooltip (e.g. "16-bit/96 kHz ALAC"): the same line
+    /// as the album badge's (owner 12-05: the track tooltip said "24-bit/44.1kHz", unspaced).</summary>
     [JsonIgnore]
-    public string AudioQualityDetailedInfo => FormatQualityDetail().TrimStart();
+    public string AudioQualityDetailedInfo => QualityDetailLine;
 
     /// <summary>
     /// The technical line the album badge's detail shows for one track: "24-bit/48 kHz ALAC",
@@ -984,27 +1281,6 @@ public partial class Track : ObservableObject
 
             return string.Join(" ", parts);
         }
-    }
-
-    private string FormatQualityDetail()
-    {
-        var sb = new System.Text.StringBuilder();
-        if (!IsLossless && Bitrate > 0)
-            sb.Append($" {Bitrate} kbps");
-        if (DsdRateLabel is { } dsd)
-            return " " + dsd;
-        if (BitsPerSample > 0 && SampleRate > 0)
-            sb.Append($" {BitsPerSample}-bit/{SampleRate / 1000.0:0.#}kHz");
-        else if (BitsPerSample > 0)
-            sb.Append($" {BitsPerSample}-bit");
-        else if (SampleRate > 0)
-            sb.Append($" {SampleRate / 1000.0:0.#}kHz");
-
-        var codec = CodecShortName;
-        if (!string.IsNullOrEmpty(codec))
-            sb.Append($" {codec}");
-
-        return sb.ToString();
     }
 
     /// <summary>
@@ -1065,13 +1341,30 @@ public partial class Track : ObservableObject
 
     /// <summary>
     /// Artist text to show in list views. When ShowComposerInAllViews is set and a Composer exists,
-    /// returns "Artist — Composer". Separators read as commas (<see cref="ArtistCredit.Display"/>).
+    /// returns "Artist — Composer". The credit part is <see cref="ArtistCreditDisplay"/>.
     /// </summary>
     [JsonIgnore]
     public string ArtistDisplay =>
         ShowComposerInAllViews && !string.IsNullOrWhiteSpace(Composer)
-            ? $"{ArtistCredit.Display(Artist)} \u2014 {Composer}"
-            : ArtistCredit.Display(Artist);
+            ? $"{ArtistCreditDisplay} \u2014 {Composer}"
+            : ArtistCreditDisplay;
+
+    /// <summary>
+    /// The artist credit as every surface shows it (rows, island, lyrics page, mini player,
+    /// media controls, Discord): separators read as commas (<see cref="ArtistCredit.Display(string?)"/>),
+    /// or the tag's text exactly as written while <see cref="ArtistCredit.ShowAsTagged"/> is on
+    /// (GitHub #187). Never the composer.
+    /// </summary>
+    [JsonIgnore]
+    public string ArtistCreditDisplay => ArtistCredit.Display(Artist, ArtistTagText);
+
+    /// <summary>Re-reads the computed artist lines in bindings after the display mode flips
+    /// (<see cref="ArtistCredit.ShowAsTagged"/>), which no property of this track notices.</summary>
+    public void NotifyArtistDisplayChanged()
+    {
+        OnPropertyChanged(nameof(ArtistCreditDisplay));
+        OnPropertyChanged(nameof(ArtistDisplay));
+    }
 
     /// <summary>
     /// Title text to show in list views. When UseWorkAndMovement is set and a Work/Movement exists,

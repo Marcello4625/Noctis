@@ -7,11 +7,16 @@ using Noctis.Services.Sync;
 
 namespace Noctis.Mobile.Services.Account;
 
-/// <summary>What the phone last agreed with the desktop about a song: absent = not a favorite, no rating, not disliked.</summary>
-internal sealed record SyncedTrackState(bool Favorite, int Rating, bool Disliked);
+/// <summary>What the phone last agreed with the desktop about a song: absent = not a favorite, no rating, not disliked,
+/// never snoozed. <paramref name="Snoozed"/> is the snooze end last agreed (TrackSyncState.SnoozedUntil; a past
+/// date = not snoozed); null in a file from before it, or when no snooze was ever exchanged.</summary>
+internal sealed record SyncedTrackState(bool Favorite, int Rating, bool Disliked, DateTime? Snoozed = null);
 
-/// <summary>A phone-side favorite/rating/dislike change not yet pushed. Play counts never go this way (scrobbles do).</summary>
-internal sealed record PendingTrackState(bool Favorite, int Rating, bool Disliked, DateTime? FavoritedAt, DateTime UpdatedUtc);
+/// <summary>A phone-side favorite/rating/dislike/snooze change not yet pushed. Play counts never go this way (scrobbles do).
+/// <paramref name="SnoozedUntil"/>: the snooze end to send (TrackSyncState.SnoozedUntil), null to say nothing about it
+/// (and in a file from before it).</summary>
+internal sealed record PendingTrackState(bool Favorite, int Rating, bool Disliked, DateTime? FavoritedAt, DateTime UpdatedUtc,
+    DateTime? SnoozedUntil = null);
 
 /// <summary>A play of a desktop song, sent as a scrobble on the next sync. <paramref name="Scrobble"/>:
 /// null for a play recorded without a verdict (counted only), else a <see cref="PlayScrobble"/>'s wire
@@ -31,13 +36,40 @@ internal sealed class NoctisSyncState
     public Dictionary<string, SyncedTrackState> Baseline { get; set; } = new();
     /// <summary>Last agreed version of each desktop playlist (Guid "N" → state).</summary>
     public Dictionary<string, PlaylistSyncState> Playlists { get; set; } = new();
+    /// <summary>Of <see cref="Playlists"/>, the ones the phone made (sent to the computer) or had
+    /// a copy of its own merged into (Guid "N"): sign-out leaves them on the phone.</summary>
+    public HashSet<string> PhoneMade { get; set; } = new();
+    /// <summary>A sync has run under the same-name rule (NoctisAccountService.MergeSameName). False in
+    /// a file from before it: that sync may merge a phone playlist into any of the computer's, which
+    /// is how a pair made on both sides before this rule (Discord 12-03, two "Chill") becomes one.</summary>
+    public bool PlaylistsMerged { get; set; }
     /// <summary>Desktop songs the phone already has as its own files (desktop id "N" → the phone
     /// track's id "N"): one song in the library, the file plays, state syncs under the desktop id.</summary>
     public Dictionary<string, string> Links { get; set; } = new();
     /// <summary>Links that ended (the local file left, or the desktop dropped the song), phone id →
     /// desktop id, until the synced playlists are pointed back at the desktop song.</summary>
     public Dictionary<string, string> Retired { get; set; } = new();
+    /// <summary>The desktop songs here are dated by when they reached the phone. False in a file
+    /// from before that rule: those songs still carry the computer's date and are re-dated once.</summary>
+    public bool ArrivalDates { get; set; }
+    /// <summary>The computer's version of each album cover the phone has (album id "N" → its
+    /// noctisCover): a cover whose version changed there is downloaded again.</summary>
+    public Dictionary<string, string> Covers { get; set; } = new();
+    /// <summary>Plays of desktop songs kept on the phone (desktop id "N" → how many and the latest):
+    /// Share with Computer off, or sent and not counted there. The computer's count never holds
+    /// them, so a desktop song's count on the phone adds them (NoctisAccountService.PhoneCount).</summary>
+    public Dictionary<string, KeptPlays> Kept { get; set; } = new();
+    /// <summary>Plays of desktop songs the phone counts and knows no time of (desktop id "N" → how
+    /// many): a file's own from before its link, and what a phone from before this rule counted
+    /// past the computer (read once, see <see cref="CountsKnown"/>).</summary>
+    public Dictionary<string, int> Extra { get; set; } = new();
+    /// <summary>A settled catalog was read under this rule. False in a file from before it: the
+    /// next catalog read takes what the phone counts past the computer as <see cref="Extra"/>.</summary>
+    public bool CountsKnown { get; set; }
 }
+
+/// <summary>A desktop song's plays kept on the phone: how many, and when the latest was.</summary>
+internal sealed record KeptPlays(int Count, DateTime Latest);
 
 /// <summary>Phone changes waiting for the next sync. Written on every change.</summary>
 internal sealed class NoctisPendingState
@@ -49,6 +81,9 @@ internal sealed class NoctisPendingState
     /// <summary>The computer's playlists deleted on the phone (Guid "N" → when), sent as
     /// tombstones on the next sync.</summary>
     public Dictionary<string, DateTime> DeletedPlaylists { get; set; } = new();
+    /// <summary>The computer's playlists whose custom cover was removed on the phone (Guid "N" →
+    /// when), sent as "no cover" with the next push of the playlist.</summary>
+    public Dictionary<string, DateTime> RemovedCovers { get; set; } = new();
 }
 
 /// <summary>The phone's own songs already sent to (or found on) the computer of one server + user,
@@ -61,12 +96,33 @@ internal sealed class NoctisUploadState
     public HashSet<string> Sent { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
+/// <summary>Downloads whose song the computer no longer has (a settled catalog without it, or a
+/// sign-out that kept them): the files stay and still play until the user removes them. Not tied to
+/// one server + user: signing in to another computer lists them, the original one takes them back.</summary>
+internal sealed class NoctisOfflineState
+{
+    /// <summary>Desktop song ids (Guid "N").</summary>
+    public HashSet<string> NotOnComputer { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>Songs a download run asked for and has not finished (the app ended mid-way, or the system
+/// paused it): the next start resumes them, on the computer they were asked from only.</summary>
+internal sealed class NoctisUnfinishedDownloads
+{
+    public string ServerUrl { get; set; } = string.Empty;
+    public string UserName { get; set; } = string.Empty;
+    /// <summary>Desktop song ids (Guid "N").</summary>
+    public List<string> Songs { get; set; } = new();
+}
+
 /// <summary>
 /// The account's files in the platform's no-backup directory (Android NoBackupFilesDir; tests a
 /// temp folder): <c>device.json</c> (this install's id, kept across sign-outs),
 /// <c>account.json</c> (server, user, device key, pinned fingerprint — never the password),
 /// <c>sync.json</c> (checkpoint + last agreed state), <c>pending.json</c> (unpushed edits and
-/// queued plays) and <c>uploads.json</c> (phone songs already sent). Every write goes to a temp file first and is then moved over the old one, so a
+/// queued plays), <c>uploads.json</c> (phone songs already sent), <c>offline.json</c> (downloads
+/// the computer no longer has, kept across sign-outs) and <c>downloads.json</c> (downloads still
+/// asked for, resumed at the next start; there only while some are). Every write goes to a temp file first and is then moved over the old one, so a
 /// crash mid-write leaves the previous version. Unreadable files read as empty.
 /// </summary>
 public sealed class NoctisAccountStore
@@ -91,6 +147,8 @@ public sealed class NoctisAccountStore
     private string SyncPath => Path.Combine(Directory, "sync.json");
     private string PendingPath => Path.Combine(Directory, "pending.json");
     private string UploadsPath => Path.Combine(Directory, "uploads.json");
+    private string OfflinePath => Path.Combine(Directory, "offline.json");
+    private string UnfinishedPath => Path.Combine(Directory, "downloads.json");
 
     /// <summary>This install's device id: 16 random bytes as hex, created on first use and kept for good.</summary>
     public string LoadOrCreateDeviceId()
@@ -149,8 +207,31 @@ public sealed class NoctisAccountStore
         lock (_writeGate) WriteAtomic(UploadsPath, json);
     }
 
+    internal NoctisOfflineState LoadOffline() => Read<NoctisOfflineState>(OfflinePath) ?? new NoctisOfflineState();
+
+    internal void SaveOffline(NoctisOfflineState offline)
+    {
+        var json = JsonSerializer.Serialize(offline, Json);
+        lock (_writeGate) WriteAtomic(OfflinePath, json);
+    }
+
+    internal NoctisUnfinishedDownloads? LoadUnfinishedDownloads() => Read<NoctisUnfinishedDownloads>(UnfinishedPath);
+
+    /// <summary>Writes the songs still asked for; none: the file goes.</summary>
+    internal void SaveUnfinishedDownloads(NoctisUnfinishedDownloads unfinished)
+    {
+        if (unfinished.Songs.Count == 0)
+        {
+            lock (_writeGate) NoctisServerClient.TryDelete(UnfinishedPath);
+            return;
+        }
+        var json = JsonSerializer.Serialize(unfinished, Json);
+        lock (_writeGate) WriteAtomic(UnfinishedPath, json);
+    }
+
     /// <summary>Sign-out: forgets the checkpoint, the agreed state, anything unsent and the record of
-    /// songs sent (the computer's own check finds them again). The device id stays.</summary>
+    /// songs sent (the computer's own check finds them again). The device id stays, and so does
+    /// offline.json (the downloads a sign-out keeps).</summary>
     internal void DeleteSyncData()
     {
         lock (_writeGate)

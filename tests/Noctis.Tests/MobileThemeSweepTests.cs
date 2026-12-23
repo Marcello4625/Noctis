@@ -61,6 +61,27 @@ public class MobileThemeSweepTests
         Dispatcher.UIThread.RunJobs();
     }
 
+    /// <summary>
+    /// Frames until every arrival (Appear: Home's rail tiles) under <paramref name="view"/> has
+    /// landed fully shown. A fixed stretch of wall time was not enough on a loaded machine: a page
+    /// whose first layout took most of it started its tiles' fade at the end, and the sweep read
+    /// a label a third of the way in ("M83" at 2.85:1, 11-23).
+    /// </summary>
+    internal static void SettleArrivals(Window window, Visual view)
+    {
+        bool Arriving() => view.GetVisualDescendants().OfType<Control>()
+            .Any(c => Appear.GetIsEnabled(c) && c.IsEffectivelyVisible && c.Opacity < 1);
+        var deadline = Environment.TickCount64 + 30_000;
+        while (Arriving() && Environment.TickCount64 < deadline)
+        {
+            Dispatcher.UIThread.RunJobs();
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+            Thread.Sleep(2);
+            MobileFixtures.Land(window);
+        }
+        Assert.False(Arriving(), "an arrival never landed");
+    }
+
     /// <summary>The device's resource and style stack (AndroidApp.axaml), torn down after.</summary>
     internal sealed class PhoneStack : IDisposable
     {
@@ -288,10 +309,10 @@ public class MobileThemeSweepTests
     private static readonly Color?[] Tints = { null, Color.FromRgb(0x7A, 0x12, 0x14), Color.FromRgb(0xE8, 0xB4, 0xC0) };
 
     /// <summary>Each theme with one of the accents hardest on it (a pale Gold on Light's white, Indigo
-    /// on Smoke's slate...), Ink with the default Crimson.</summary>
+    /// on Smoke's slate, the dark neutral Slate on Midnight's blue-black...), Ink with the default Crimson.</summary>
     private static readonly Dictionary<string, string> Accents = new()
     {
-        ["Light"] = "#F4D24B", ["Ink"] = MobileTheme.DefaultAccent, ["Smoke"] = "#4338CA", ["Dark"] = "#FF8547", ["Midnight"] = "#12C76F",
+        ["Light"] = "#F4D24B", ["Ink"] = MobileTheme.DefaultAccent, ["Smoke"] = "#4338CA", ["Dark"] = "#FF8547", ["Midnight"] = "#5B6C8F",
         // A colour theme wears its own accent (Match Theme), or the user's: Indigo on Cobalt is the hardest.
         ["rose"] = PhoneThemes.EffectiveAccent("rose", MobileTheme.DefaultAccent, true), ["amber"] = "#F4D24B",
         ["forest"] = PhoneThemes.EffectiveAccent("forest", MobileTheme.DefaultAccent, true), ["cobalt"] = "#4338CA",
@@ -331,6 +352,7 @@ public class MobileThemeSweepTests
                     // Rail tiles fade in (Appear) and a menu's rows settle one after another: read them landed.
                     Pump(700);
                     MobileFixtures.Land(window);
+                    SettleArrivals(window, view);
                     var page = ((ISolidColorBrush)view.FindResource(view.ActualThemeVariant, "PhoneBackgroundBrush")!).Color;
                     var verbose = Environment.GetEnvironmentVariable("NOCTIS_SWEEP_VERBOSE");
                     foreach (var r in Read(view, page))

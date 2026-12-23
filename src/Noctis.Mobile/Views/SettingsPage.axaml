@@ -218,8 +218,8 @@
             <Setter Property="Opacity" Value="1" />
         </Style>
 
-        <!-- Accent swatches: nine dots, five over four centred under them, each cell a full
-             touch target (a fifth of the card by 48); the chosen one gets a ring and a tick. -->
+        <!-- Accent swatches: seventeen dots and Match Artwork, three rows of six, each cell a full
+             touch target (a sixth of the card by 48); the chosen one gets a ring and a tick. -->
         <Style Selector="ListBox.swatches">
             <Setter Property="Margin" Value="8,10" />
         </Style>
@@ -240,6 +240,10 @@
         </Style>
         <Style Selector="ListBox.swatches ListBoxItem:selected Ellipse.swatch-ring, ListBox.swatches ListBoxItem:selected PathIcon.swatch-tick">
             <Setter Property="Opacity" Value="1" />
+        </Style>
+        <!-- Match Artwork's note gives way to the tick when it is chosen. -->
+        <Style Selector="ListBox.swatches ListBoxItem:selected PathIcon.swatch-glyph">
+            <Setter Property="Opacity" Value="0" />
         </Style>
 
         <!-- Music Folders: a folder whose access was lost, or that the last scan could not reach, reads as a warning. -->
@@ -263,6 +267,18 @@
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="RenderTransform" Value="scale(1)" />
+            <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <DoubleTransition Property="Opacity" Duration="0:0:0.12">
+                        <DoubleTransition.Easing><CubicEaseOut /></DoubleTransition.Easing>
+                    </DoubleTransition>
+                    <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.16">
+                        <TransformOperationsTransition.Easing><CubicEaseOut /></TransformOperationsTransition.Easing>
+                    </TransformOperationsTransition>
+                </Transitions>
+            </Setter>
         </Style>
         <Style Selector="Button.folder-remove views|GridIcon">
             <Setter Property="Width" Value="22" />
@@ -273,7 +289,34 @@
             <Setter Property="Background" Value="Transparent" />
         </Style>
         <Style Selector="Button.folder-remove:pressed">
-            <Setter Property="Opacity" Value="0.5" />
+            <Setter Property="Opacity" Value="0.6" />
+            <Setter Property="RenderTransform" Value="scale(0.96)" />
+        </Style>
+        <!-- Settings › Hidden: a row's Unhide, the accent's text at the row's end, a full finger tall. -->
+        <Style Selector="Button.unhide">
+            <Setter Property="MinHeight" Value="44" />
+            <Setter Property="Padding" Value="12,0" />
+            <Setter Property="Margin" Value="8,0,-12,0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+            <Setter Property="FontSize" Value="16" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <DoubleTransition Property="Opacity" Duration="0:0:0.12">
+                        <DoubleTransition.Easing><CubicEaseOut /></DoubleTransition.Easing>
+                    </DoubleTransition>
+                </Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="Button.unhide:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.unhide:pressed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="Button.unhide:pressed">
+            <Setter Property="Opacity" Value="0.6" />
         </Style>
         <!-- The Windows Settings slider (SettingsView's accent-slider): an 8 dp round-ended track,
              the accent filling up to a round thumb, the rest a soft grey. A SmoothSlider, as on
@@ -286,6 +329,7 @@
              circle, so at the minimum the accent bar is 0 wide (at 9 dp it was 1 dp, a red sliver
              left of the circle) and at the maximum the grey one is. -->
         <Style Selector="Slider.accent-slider">
+            <Setter Property="views:SliderScrollGuard.IsEnabled" Value="True" />
             <Setter Property="Foreground" Value="{DynamicResource AccentColorBrush}" />
             <Setter Property="Height" Value="44" />
             <Setter Property="BorderThickness" Value="0" />
@@ -403,13 +447,13 @@
     </UserControl.Resources>
 
     <Panel Classes="grouped-root">
-        <Border Name="PageBackdrop" Classes="grouped-backdrop" />
+        <views:PageBackdrop Name="PageBackdrop" Classes="grouped-backdrop" />
         <Grid RowDefinitions="Auto,*">
             <Panel Grid.Row="0">
                 <Grid Classes="sheet-header settings-header" ColumnDefinitions="46,*,46">
                     <Button Name="BackButton" Classes="sheet-close" AutomationProperties.Name="{loc:T Mobile.BackToSettings}"
                             IsVisible="{Binding IsSubPane}" Command="{Binding ShowMainCommand}">
-                        <views:GridIcon Data="{DynamicResource PhBack}" />
+                        <views:GridIcon Classes="dir" Data="{DynamicResource PhBack}" />
                     </Button>
                     <TextBlock Grid.Column="1" Name="SettingsTitle" Classes="sheet-title" Text="{Binding HeaderTitle}" />
                     <Button Grid.Column="2" Name="CloseButton" Classes="sheet-close" AutomationProperties.Name="{loc:T Common.Close}"
@@ -536,6 +580,16 @@
                                         </views:SettingRow>
                                     </Button>
                                     <Border Classes="row-separator chipped" />
+                                    <!-- Tab Bar: which tabs are on the bottom bar and in what order (Discord #mobile-beta 11-17). -->
+                                    <Button Name="TabBarRow" Classes="row" Command="{Binding OpenPaneCommand}"
+                                            CommandParameter="{x:Static vm:SettingsPane.TabBar}" AutomationProperties.Name="{loc:T Mobile.Settings.TabBar}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconPlayerBar}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.TabBar}" />
+                                            <views:GridIcon Grid.Column="2" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <Border Classes="row-separator chipped" />
                                     <!-- Now Playing Artwork: Cover / Vinyl / CD on the glass menu, as Theme. -->
                                     <Button Name="NowPlayingArtworkRow" Classes="row" Command="{Binding ShowNowPlayingArtworkMenuCommand}"
                                             AutomationProperties.Name="{Binding NowPlayingArtworkRowName}">
@@ -545,6 +599,25 @@
                                             <TextBlock Grid.Column="2" Name="NowPlayingArtworkValueLabel" Classes="row-value" Text="{Binding NowPlayingArtworkValue}" />
                                             <views:GridIcon Grid.Column="3" Classes="row-trailing" StrokeThickness="2" Data="{DynamicResource SetIconUpDown}" />
                                         </views:SettingRow>
+                                    </Button>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Animated Covers: Off / Wi-Fi Only / Always on the glass menu (Discord beta 11-23). -->
+                                    <Button Name="AnimatedCoversRow" Classes="row" Command="{Binding ShowAnimatedCoversMenuCommand}"
+                                            AutomationProperties.Name="{Binding AnimatedCoversRowName}">
+                                        <StackPanel>
+                                            <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                                <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconAnimatedCover}" /></Border>
+                                                <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.AnimatedCovers}" />
+                                                <TextBlock Grid.Column="2" Name="AnimatedCoversValueLabel" Classes="row-value" Text="{Binding AnimatedCoversValue}" />
+                                                <views:GridIcon Grid.Column="3" Classes="row-trailing" StrokeThickness="2" Data="{DynamicResource SetIconUpDown}" />
+                                            </views:SettingRow>
+                                            <!-- Where loops come from and where they show: without it, the setting on
+                                                 and nothing moving told a tester nothing (Discord #mobile-beta 11-27).
+                                                 Under the row at its full width (60 = the row's margin, chip and gap):
+                                                 beside the value it wrapped to eight short lines. -->
+                                            <TextBlock Name="AnimatedCoversHintLabel" Classes="row-sub" Margin="60,-6,16,10"
+                                                       Text="{loc:T Mobile.Settings.AnimatedCoversHint}" />
+                                        </StackPanel>
                                     </Button>
                                     <Border Classes="row-separator chipped" />
                                     <!-- Language: System (the phone's) or one of the shipped translations, on a page of its own. -->
@@ -557,6 +630,32 @@
                                             <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
                                         </views:SettingRow>
                                     </Button>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Reduce Glass: menus, bars and header buttons as a plain fill (testers 11-22). -->
+                                    <ToggleButton Name="ReduceGlassSwitch" Classes="switch-row" IsChecked="{Binding Shell.ReduceGlass}"
+                                                  AutomationProperties.Name="{loc:T Mobile.Settings.ReduceGlass}">
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconBackground}" /></Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.ReduceGlass}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Mobile.Settings.ReduceGlassHint}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </ToggleButton>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Liquid Glass Tab Pill: the selected tab's pill stays clear glass (testers 11-06).
+                                         Disabled under Reduce Glass, where the pill is a plain fill. -->
+                                    <ToggleButton Name="GlassTabPillSwitch" Classes="switch-row" IsChecked="{Binding Shell.GlassTabPill}"
+                                                  IsEnabled="{Binding !Shell.ReduceGlass}"
+                                                  AutomationProperties.Name="{loc:T Mobile.Settings.GlassTabPill}">
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconPlayerBar}" /></Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.GlassTabPill}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Mobile.Settings.GlassTabPillHint}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </ToggleButton>
                                     <Border Classes="row-separator chipped" />
                                     <!-- Smooth Motion: up to 120 Hz on, 60 Hz off (AndroidFrameRate). -->
                                     <ToggleButton Name="SmoothMotionSwitch" Classes="switch-row" IsChecked="{Binding SmoothMotion}"
@@ -572,6 +671,57 @@
                                 </StackPanel>
                             </Border>
                             <TextBlock Name="SmoothMotionFootnoteLabel" Classes="group-footnote" Text="{loc:T Mobile.Settings.SmoothMotionFootnote}" />
+                        </StackPanel>
+
+                        <!-- Now Playing Background: the style (the wash, or the cover blurred: Discord
+                             #mobile-beta), then the wash darker or brighter (beta 2 request), or the
+                             Blurred Cover's Blur and Dim. All live. -->
+                        <StackPanel>
+                            <Border Name="NowPlayingBrightnessCard" Classes="group-card">
+                                <StackPanel>
+                                    <Button Name="NowPlayingBackgroundRow" Classes="row" Command="{Binding ShowNowPlayingBackgroundMenuCommand}"
+                                            AutomationProperties.Name="{Binding NowPlayingBackgroundRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.NowPlayingBrightness}" />
+                                            <TextBlock Grid.Column="1" Name="NowPlayingBackgroundValueLabel" Classes="row-value" Text="{Binding NowPlayingBackgroundValue}" />
+                                            <views:GridIcon Grid.Column="2" Classes="row-trailing" StrokeThickness="2" Data="{DynamicResource SetIconUpDown}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <StackPanel Name="NowPlayingWashOptions" IsVisible="{Binding !Shell.IsBlurredCoverBackground}">
+                                        <Border Classes="row-separator plain" />
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.NowPlayingBrightnessLevel}" />
+                                            <TextBlock Grid.Column="1" Name="NowPlayingBrightnessLabel" Classes="row-value"
+                                                       Text="{Binding Shell.NowPlayingBrightnessLabel}" />
+                                        </views:SettingRow>
+                                        <controls:SmoothSlider Name="NowPlayingBrightnessSlider" Classes="accent-slider" Margin="7,-12,7,6"
+                                                               Minimum="-50" Maximum="50" Step="5" SteppedValue="{Binding Shell.NowPlayingBrightness}"
+                                                               AutomationProperties.Name="{loc:T Mobile.Settings.NowPlayingBrightnessName}" />
+                                    </StackPanel>
+                                    <StackPanel Name="NowPlayingBlurOptions" IsVisible="{Binding Shell.IsBlurredCoverBackground}">
+                                        <Border Classes="row-separator plain" />
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.NowPlayingBlur}" />
+                                            <TextBlock Grid.Column="1" Name="NowPlayingBlurLabel" Classes="row-value" Text="{Binding Shell.NowPlayingBlurLabel}" />
+                                        </views:SettingRow>
+                                        <controls:SmoothSlider Name="NowPlayingBlurSlider" Classes="accent-slider" Margin="7,-12,7,6"
+                                                               Minimum="0" Maximum="100" Step="5" SteppedValue="{Binding Shell.NowPlayingBlur}"
+                                                               AutomationProperties.Name="{loc:T Mobile.Settings.NowPlayingBlurName}" />
+                                        <Border Classes="row-separator plain" />
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.NowPlayingDim}" />
+                                            <TextBlock Grid.Column="1" Name="NowPlayingDimLabel" Classes="row-value" Text="{Binding Shell.NowPlayingDimLabel}" />
+                                        </views:SettingRow>
+                                        <controls:SmoothSlider Name="NowPlayingDimSlider" Classes="accent-slider" Margin="7,-12,7,6"
+                                                               Minimum="0" Maximum="60" Step="5" SteppedValue="{Binding Shell.NowPlayingDim}"
+                                                               AutomationProperties.Name="{loc:T Mobile.Settings.NowPlayingDimName}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                            <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Settings.NowPlayingBrightnessHint}"
+                                       IsVisible="{Binding !Shell.IsBlurredCoverBackground}" />
+                            <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Settings.NowPlayingBlurHint}"
+                                       IsVisible="{Binding Shell.IsBlurredCoverBackground}" />
                         </StackPanel>
 
                         <!-- Library: Music Folders and Downloads are pages; Rescan is an action, its state under it. -->
@@ -601,6 +751,52 @@
                                             </views:SettingRow>
                                         </Button>
                                     </StackPanel>
+                                    <!-- Hidden: what Hide Song left out of the library (Discord #mobile-beta), with Unhide. -->
+                                    <Border Classes="row-separator chipped" />
+                                    <Button Name="HiddenRow" Classes="row" Command="{Binding OpenPaneCommand}"
+                                            CommandParameter="{x:Static vm:SettingsPane.Hidden}" AutomationProperties.Name="{Binding HiddenRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconHidden}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.Hidden}" />
+                                            <TextBlock Grid.Column="2" Name="HiddenValueLabel" Classes="row-value" Text="{Binding HiddenValue}" />
+                                            <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <!-- Artist Separators: what splits one artist tag into several artists (the desktop's
+                                         Artist Tag Separators; Discord beta feedback). -->
+                                    <Border Classes="row-separator chipped" />
+                                    <Button Name="ArtistSeparatorsRow" Classes="row" Command="{Binding OpenPaneCommand}"
+                                            CommandParameter="{x:Static vm:SettingsPane.ArtistSeparators}" AutomationProperties.Name="{Binding ArtistSeparatorsRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconSeparators}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.ArtistSeparators}" />
+                                            <TextBlock Grid.Column="2" Name="ArtistSeparatorsValueLabel" Classes="row-value" Text="{Binding ArtistSeparators.Summary}" />
+                                            <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <!-- Genre Separators: what splits one genre tag into several genres (the desktop's
+                                         Genre Tag Separators; GitHub #260). -->
+                                    <Border Classes="row-separator chipped" />
+                                    <Button Name="GenreSeparatorsRow" Classes="row" Command="{Binding OpenPaneCommand}"
+                                            CommandParameter="{x:Static vm:SettingsPane.GenreSeparators}" AutomationProperties.Name="{Binding GenreSeparatorsRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconGenreSeparators}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.GenreSeparators}" />
+                                            <TextBlock Grid.Column="2" Name="GenreSeparatorsValueLabel" Classes="row-value" Text="{Binding GenreSeparators.Summary}" />
+                                            <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <!-- Scan Library: whether a start rescans every time, daily, weekly or never
+                                         (Discord #mobile-beta, beta 6); Rescan Library below always scans. -->
+                                    <Border Classes="row-separator chipped" />
+                                    <Button Name="ScanScheduleRow" Classes="row" Command="{Binding ShowScanScheduleMenuCommand}" AutomationProperties.Name="{Binding ScanScheduleRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconSchedule}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Mobile.Settings.ScanSchedule}" />
+                                            <TextBlock Grid.Column="2" Name="ScanScheduleValueLabel" Classes="row-value" Text="{Binding ScanScheduleValue}" />
+                                            <views:GridIcon Grid.Column="3" Classes="row-trailing" StrokeThickness="2" Data="{DynamicResource SetIconUpDown}" />
+                                        </views:SettingRow>
+                                    </Button>
                                     <Border Classes="row-separator chipped" />
                                     <Button Name="RescanButton" Classes="row" Command="{Binding Shell.Library.RescanCommand}"
                                             IsEnabled="{Binding CanRescan}" AutomationProperties.Name="{Binding RescanRowName}">
@@ -634,7 +830,7 @@
                             <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Settings.SongRowsHint}" />
                         </StackPanel>
 
-                        <!-- Listening: Lyrics, Scrobbling and Listening History are pages; Pick Up on Computer a switch. -->
+                        <!-- Listening: Lyrics, Scrobbling, Listening History and ReplayGain are pages; Played Songs in Queue, Keep Shuffle On and Pick Up on Computer switches. -->
                         <StackPanel>
                             <TextBlock Classes="group-caption" Text="{loc:T Mobile.Settings.Listening}" />
                             <Border Name="ListeningCard" Classes="group-card">
@@ -668,6 +864,52 @@
                                             <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
                                         </views:SettingRow>
                                     </Button>
+                                    <Border Classes="row-separator chipped" />
+                                    <Button Name="ReplayGainRow" Classes="row" Command="{Binding OpenPaneCommand}"
+                                            CommandParameter="{x:Static vm:SettingsPane.ReplayGain}" AutomationProperties.Name="{Binding ReplayGainRowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="Auto,*,Auto,Auto">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconReplayGain}" /></Border>
+                                            <TextBlock Grid.Column="1" Classes="row-label" Text="{loc:T Settings.ReplayGain}" />
+                                            <TextBlock Grid.Column="2" Name="ReplayGainValueLabel" Classes="row-value" Text="{Binding ReplayGainValue}" />
+                                            <views:GridIcon Grid.Column="3" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Played Songs in Queue: the Queue page keeps a History above the current track (Discord 11-07). -->
+                                    <ToggleButton Name="QueueHistorySwitch" Classes="switch-row" IsChecked="{Binding Shell.ShowQueueHistory}"
+                                                  AutomationProperties.Name="{loc:T Mobile.Settings.QueueHistory}">
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconQueueHistory}" /></Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Mobile.Settings.QueueHistory}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Mobile.Settings.QueueHistoryHint}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </ToggleButton>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Keep Shuffle On: starting a list leaves Shuffle on and shuffles it (Discord 11-23, the desktop's setting). -->
+                                    <ToggleButton Name="KeepShuffleSwitch" Classes="switch-row" IsChecked="{Binding Shell.KeepShuffleOn}"
+                                                  AutomationProperties.Name="{loc:T Settings.KeepShuffleOn}">
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconShuffle}" /></Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Settings.KeepShuffleOn}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Settings.KeepShuffleOnHint}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </ToggleButton>
+                                    <Border Classes="row-separator chipped" />
+                                    <!-- Previous Restarts the Song (Discord 12-16, the desktop's setting). -->
+                                    <ToggleButton Name="PreviousRestartsSwitch" Classes="switch-row" IsChecked="{Binding Shell.PreviousRestartsSong}"
+                                                  AutomationProperties.Name="{loc:T Settings.PreviousRestartsSong}">
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Border Classes="row-chip"><views:GridIcon StrokeThickness="1.8" Data="{DynamicResource SetIconPrevious}" /></Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Settings.PreviousRestartsSong}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Settings.PreviousRestartsSongHint}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </ToggleButton>
                                     <StackPanel Name="PickUpGroup" IsVisible="{Binding ShowPickUp}">
                                         <Border Classes="row-separator chipped" />
                                         <ToggleButton Name="PickUpSwitch" Classes="switch-row" IsChecked="{Binding History.PickUpOnComputer}"
@@ -836,14 +1078,40 @@
                                 </Border>
                                 <TextBlock Name="FoldersFootnoteLabel" Classes="group-footnote" Text="{Binding FoldersFootnote}" />
                             </StackPanel>
+                            <!-- Scan on Startup moved to Settings › Library › Scan Library (Every Start,
+                                 Daily, Weekly, Manual Only). -->
+                        </StackPanel>
+
+                        <!-- Hidden: each hidden song (title, artist) or folder with Unhide, the note under them. -->
+                        <StackPanel Name="HiddenPane" Classes="grouped-content" IsVisible="{Binding ShowsHiddenPane}">
                             <StackPanel>
-                                <Border Classes="group-card">
-                                    <ToggleButton Name="ScanOnStartupSwitch" Classes="switch-row" AutomationProperties.Name="{loc:T Mobile.Folders.ScanOnStartup}"
-                                                  IsChecked="{Binding Shell.Library.ScanOnStartup}">
-                                        <TextBlock Classes="row-label" Text="{loc:T Mobile.Folders.ScanOnStartup}" />
-                                    </ToggleButton>
+                                <Border Name="HiddenCard" Classes="group-card">
+                                    <StackPanel>
+                                        <ItemsControl Name="HiddenList" ItemsSource="{Binding HiddenRows}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:HiddenItem">
+                                                    <StackPanel>
+                                                        <Border Classes="row-separator plain" />
+                                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto">
+                                                            <StackPanel VerticalAlignment="Center" Margin="0,10">
+                                                                <TextBlock Classes="row-label" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Classes="row-sub" Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
+                                                            <Button Grid.Column="1" Classes="unhide" Content="{loc:T Mobile.Hidden.Unhide}"
+                                                                    Command="{Binding $parent[ItemsControl].((vm:SettingsPageViewModel)DataContext).UnhideCommand}"
+                                                                    CommandParameter="{Binding}" AutomationProperties.Name="{Binding UnhideName}" />
+                                                        </views:SettingRow>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <views:SettingRow Name="NoHiddenRow" Classes="setting-row" IsVisible="{Binding !HasHidden}">
+                                            <TextBlock Classes="row-label" Foreground="{DynamicResource PhoneSecondaryTextBrush}"
+                                                       Text="{loc:T Mobile.Hidden.None}" />
+                                        </views:SettingRow>
+                                    </StackPanel>
                                 </Border>
-                                <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Folders.ScanOnStartupHint}" />
+                                <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Hidden.Hint}" />
                             </StackPanel>
                         </StackPanel>
 
@@ -858,8 +1126,17 @@
                         <Panel Name="HistoryHost" IsVisible="{Binding ShowsHistoryPane}">
                             <views:ListeningHistoryPane Name="HistoryPane" DataContext="{Binding History}" />
                         </Panel>
+                        <Panel Name="TabBarHost" IsVisible="{Binding ShowsTabBarPane}">
+                            <views:TabBarPane Name="TabBarPane" DataContext="{Binding TabBar}" />
+                        </Panel>
+                        <Panel Name="ArtistSeparatorsHost" IsVisible="{Binding ShowsArtistSeparatorsPane}">
+                            <views:ArtistSeparatorsPane Name="ArtistSeparatorsPane" DataContext="{Binding ArtistSeparators}" />
+                        </Panel>
+                        <Panel Name="GenreSeparatorsHost" IsVisible="{Binding ShowsGenreSeparatorsPane}">
+                            <views:GenreSeparatorsPane Name="GenreSeparatorsPane" DataContext="{Binding GenreSeparators}" />
+                        </Panel>
 
-                        <!-- Accent: the nine colours, then whether album and artist pages take the cover's colour. -->
+                        <!-- Accent: the colours and Match Artwork, then whether album and artist pages take the cover's colour. -->
                         <StackPanel Name="AccentPane" Classes="grouped-content" IsVisible="{Binding ShowsAccentPane}">
                             <!-- A colour theme's own accent (its hue), while on; a swatch below turns it off. -->
                             <StackPanel IsVisible="{Binding ShowsMatchTheme}">
@@ -873,10 +1150,10 @@
                             </StackPanel>
                             <StackPanel>
                                 <Border Classes="group-card">
-                                    <ListBox Name="AccentList" Classes="swatches" ItemsSource="{Binding AccentChoices}" SelectedItem="{Binding SelectedAccent}">
+                                    <ListBox Name="AccentList" Classes="swatches" ItemsSource="{Binding AccentChoices}" SelectedItem="{Binding ShownAccent}">
                                         <ListBox.ItemsPanel>
                                             <ItemsPanelTemplate>
-                                                <views:CenteredRowsPanel Columns="5" />
+                                                <views:CenteredRowsPanel Columns="6" />
                                             </ItemsPanelTemplate>
                                         </ListBox.ItemsPanel>
                                         <ListBox.ItemTemplate>
@@ -887,13 +1164,22 @@
                                                     <Ellipse Width="30" Height="30" Fill="{Binding Brush}"
                                                              Stroke="{DynamicResource PhoneChromeOutlineBrush}" StrokeThickness="1" />
                                                     <PathIcon Classes="swatch-tick" Data="{DynamicResource CheckmarkIcon}" Width="14" Height="14"
-                                                              Foreground="{DynamicResource AccentForegroundBrush}" />
+                                                              Foreground="{DynamicResource AccentForegroundBrush}" IsVisible="{Binding !IsArtwork}" />
+                                                    <!-- Match Artwork: a white note on the hue wheel, white tick once chosen. -->
+                                                    <PathIcon Classes="swatch-glyph" Data="{DynamicResource AppleMusicIcon}" Width="13" Height="13"
+                                                              Foreground="White" IsVisible="{Binding IsArtwork}" />
+                                                    <PathIcon Classes="swatch-tick" Data="{DynamicResource CheckmarkIcon}" Width="14" Height="14"
+                                                              Foreground="White" IsVisible="{Binding IsArtwork}" />
                                                 </Panel>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
                                 </Border>
-                                <TextBlock Classes="group-footnote" Text="{Binding AccentName, Converter={x:Static views:LocFormat.Text}, ConverterParameter=Mobile.Settings.AccentFootnote}" />
+                                <TextBlock Classes="group-footnote" IsVisible="{Binding !UsesArtworkAccent}"
+                                           Text="{Binding AccentName, Converter={x:Static views:LocFormat.Text}, ConverterParameter=Mobile.Settings.AccentFootnote}" />
+                                <!-- Match Artwork: what it does, and the colour worn when nothing plays. -->
+                                <TextBlock Name="AccentArtworkFootnote" Classes="group-footnote" IsVisible="{Binding UsesArtworkAccent}"
+                                           Text="{Binding FixedAccentName, Converter={x:Static views:LocFormat.Text}, ConverterParameter=Mobile.Settings.AccentArtworkFootnote}" />
                             </StackPanel>
                             <!-- Album and artist pages in a deep shade of the cover's colour (on by
                                  default); off, the theme's plain pages. The shell applies it at once
@@ -964,6 +1250,21 @@
                                     </StackPanel>
                                 </Border>
                                 <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Settings.RemoveDownloadsHint}" />
+                            </StackPanel>
+                            <!-- Notifications (Android 13+, GitHub #316): off, Android's dialog (or the app's
+                                 notification settings once it no longer asks); on, those settings. -->
+                            <StackPanel Name="NotificationsGroup" IsVisible="{Binding Shell.Notifications.ShowsRow}">
+                                <Border Name="NotificationsCard" Classes="group-card">
+                                    <Button Name="NotificationsRow" Classes="row" Command="{Binding Shell.Notifications.ChangeCommand}"
+                                            AutomationProperties.Name="{Binding Shell.Notifications.RowName}">
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.Notifications.Row}" />
+                                            <TextBlock Grid.Column="1" Name="NotificationsValueLabel" Classes="row-value" Text="{Binding Shell.Notifications.Value}" />
+                                            <views:GridIcon Grid.Column="2" Classes="row-chevron" Data="{DynamicResource PhChevronRight}" />
+                                        </views:SettingRow>
+                                    </Button>
+                                </Border>
+                                <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Notifications.RowHint}" />
                             </StackPanel>
                         </StackPanel>
 
@@ -1071,6 +1372,42 @@
                                 <TextBlock Classes="group-footnote" Text="{loc:T Mobile.Settings.LicenseFootnote}" />
                             </StackPanel>
                         </StackPanel>
+                        <!-- ReplayGain (the desktop's model): Mode on the glass menu (Off, Track, Album), the
+                             pre-amp, Prevent Clipping. All live: the playing song glides to its new level. -->
+                        <StackPanel Name="ReplayGainPane" Classes="grouped-content" IsVisible="{Binding ShowsReplayGainPane}">
+                            <StackPanel>
+                                <Border Name="ReplayGainCard" Classes="group-card">
+                                    <StackPanel>
+                                        <Button Name="ReplayGainModeRow" Classes="row" Command="{Binding ShowReplayGainModeMenuCommand}"
+                                                AutomationProperties.Name="{Binding ReplayGainModeRowName}">
+                                            <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto,Auto">
+                                                <TextBlock Classes="row-label" Text="{loc:T Settings.Mode}" />
+                                                <TextBlock Grid.Column="1" Name="ReplayGainModeLabel" Classes="row-value" Text="{Binding ReplayGainValue}" />
+                                                <views:GridIcon Grid.Column="2" Classes="row-trailing" StrokeThickness="2" Data="{DynamicResource SetIconUpDown}" />
+                                            </views:SettingRow>
+                                        </Button>
+                                        <Border Classes="row-separator plain" />
+                                        <views:SettingRow Classes="setting-row" ColumnDefinitions="*,Auto">
+                                            <TextBlock Classes="row-label" Text="{loc:T Mobile.ReplayGain.Preamp}" />
+                                            <TextBlock Grid.Column="1" Name="ReplayGainPreampLabel" Classes="row-value" Text="{Binding Shell.Player.ReplayGainPreampLabel}" />
+                                        </views:SettingRow>
+                                        <controls:SmoothSlider Name="ReplayGainPreampSlider" Classes="accent-slider" Margin="7,-12,7,6"
+                                                               Minimum="-12" Maximum="12" Step="0.5" SteppedValue="{Binding Shell.Player.ReplayGainPreampDb}"
+                                                               AutomationProperties.Name="{loc:T Mobile.ReplayGain.Preamp}" />
+                                        <Border Classes="row-separator plain" />
+                                        <ToggleButton Name="ReplayGainClippingSwitch" Classes="switch-row" AutomationProperties.Name="{loc:T Mobile.ReplayGain.PreventClipping}"
+                                                      IsChecked="{Binding Shell.Player.ReplayGainPreventClipping}">
+                                            <StackPanel VerticalAlignment="Center" Margin="0,8">
+                                                <TextBlock Classes="row-label" Text="{loc:T Mobile.ReplayGain.PreventClipping}" />
+                                                <TextBlock Classes="row-sub" Text="{loc:T Mobile.ReplayGain.PreventClippingHint}" />
+                                            </StackPanel>
+                                        </ToggleButton>
+                                    </StackPanel>
+                                </Border>
+                                <TextBlock Classes="group-footnote" Text="{loc:T Mobile.ReplayGain.Footnote}" />
+                            </StackPanel>
+                        </StackPanel>
+
                         <!-- Lyrics: the desktop's lyrics display settings that the phone's lyrics
                              page honours: the extra lines, the text size and the dimmed lines'
                              floor, joining split words, then the desktop's first online source

@@ -12,9 +12,18 @@
              Foreground="White">
 
     <UserControl.Resources>
-        <conv:PreBlurredArtworkConverter x:Key="PreBlur" />
         <!-- The quality badge's ink: a shade under the title's white, over the capsule's veil. -->
         <SolidColorBrush x:Key="NowPlayingBadgeText" Color="#E0FFFFFF" />
+        <!-- The wash's shade (the page's second layer, below); the Blurred Cover wears it too. -->
+        <LinearGradientBrush x:Key="NowPlayingShade" StartPoint="0%,0%" EndPoint="0%,100%">
+            <GradientStop Offset="0" Color="#4D000000" />
+            <GradientStop Offset="0.30" Color="#59000000" />
+            <GradientStop Offset="0.45" Color="#73000000" />
+            <GradientStop Offset="0.58" Color="#8F000000" />
+            <GradientStop Offset="0.72" Color="#A6000000" />
+            <GradientStop Offset="0.86" Color="#B5000000" />
+            <GradientStop Offset="1" Color="#BF000000" />
+        </LinearGradientBrush>
     </UserControl.Resources>
 
     <!-- Always dark (ruling 8): white controls over the blurred cover and scrim. Laid out as
@@ -24,7 +33,7 @@
         <Style Selector="Button.icon, Button.row">
             <Setter Property="Foreground" Value="White" />
         </Style>
-        <Style Selector="TextBlock.np-sub">
+        <Style Selector="controls|MarqueeTextBlock.np-sub">
             <Setter Property="Foreground" Value="#99FFFFFF" />
         </Style>
         <Style Selector="TextBlock.np-time">
@@ -33,7 +42,7 @@
             <Setter Property="FontWeight" Value="SemiBold" />
         </Style>
         <Style Selector="Button.transport">
-            <Setter Property="Width" Value="96" />
+            <Setter Property="Width" Value="80" />
             <Setter Property="Height" Value="72" />
             <Setter Property="CornerRadius" Value="36" />
         </Style>
@@ -52,6 +61,40 @@
             <Setter Property="CornerRadius" Value="12" />
             <Setter Property="Padding" Value="9,3,10,3" />
             <Setter Property="Height" Value="23" />
+        </Style>
+        <!-- Shuffle and Repeat at the transport's ends (beta 2: testers could not find them in
+             the Queue). Plain glyphs, dimmed while off; on, full white over a faint white square
+             (the Queue pill's on state, in Now Playing's always-white ink). 36 wide so the row
+             still fits a 360 dp phone: 3 x 80 + 2 x 36 = 312, the column between the margins. -->
+        <Style Selector="Button.icon.np-mode">
+            <Setter Property="Width" Value="36" />
+            <Setter Property="Height" Value="44" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        </Style>
+        <Style Selector="Button.icon.np-mode PathIcon">
+            <Setter Property="Width" Value="22" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="Foreground" Value="#8CFFFFFF" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="Button.icon.np-mode Border.np-mode-wash">
+            <Setter Property="Width" Value="34" />
+            <Setter Property="Height" Value="34" />
+            <Setter Property="CornerRadius" Value="9" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Background" Value="#2EFFFFFF" />
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="Button.icon.np-mode.on Border.np-mode-wash">
+            <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="Button.icon.np-mode.on PathIcon">
+            <Setter Property="Foreground" Value="White" />
         </Style>
         <!-- The bottom row = the desktop player bar's Lyrics, Volume and Queue buttons, their
              glyphs and proportions: Lyrics and Queue in one box, the speaker at 16 of their 18. -->
@@ -127,23 +170,39 @@
                 between the cover's foot and the screen's); gradient stops close together, so each
                 step is small (MobileNowPlayingPageTests checks the shade and the dither);
              3. a tile of faint noise (NowPlayingPage.axaml.cs, +-5/255): an 8-bit gradient this
-                long otherwise lands in visible bands; a hair of noise breaks them up. -->
-        <Image Name="Backdrop" Source="{Binding #Artwork.Source, Converter={StaticResource PreBlur}, ConverterParameter=wash}"
-               Stretch="Fill" IsHitTestVisible="False" />
-        <Border Name="WashShade" IsHitTestVisible="False">
-            <Border.Background>
-                <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
-                    <GradientStop Offset="0" Color="#4D000000" />
-                    <GradientStop Offset="0.30" Color="#59000000" />
-                    <GradientStop Offset="0.45" Color="#73000000" />
-                    <GradientStop Offset="0.58" Color="#8F000000" />
-                    <GradientStop Offset="0.72" Color="#A6000000" />
-                    <GradientStop Offset="0.86" Color="#B5000000" />
-                    <GradientStop Offset="1" Color="#BF000000" />
-                </LinearGradientBrush>
-            </Border.Background>
-        </Border>
-        <Border Name="WashDither" IsHitTestVisible="False" />
+                long otherwise lands in visible bands; a hair of noise breaks them up. Drawn by a
+                DitherLayer (one Skia shader), as the lyrics page's: a tiled image brush is redrawn
+                through a new surface every time anything over it moves. -->
+        <Panel Name="WashLayer" IsVisible="{Binding !#BlurCover.HasImage}">
+            <views:WashImage Name="Backdrop" Art="{Binding #Artwork.Source}" Stretch="Fill" IsHitTestVisible="False" />
+            <Border Name="WashShade" IsHitTestVisible="False" Opacity="{Binding NowPlayingShadeOpacity}"
+                    Background="{StaticResource NowPlayingShade}" />
+            <views:DitherLayer Name="WashDither" IsHitTestVisible="False" />
+            <!-- Settings › Appearance › Now Playing Background: darker lays black over the wash
+                 (ShellViewModel.NowPlayingDimOpacity), brighter thins the shade itself. -->
+            <Border Name="WashDim" Background="Black" IsHitTestVisible="False">
+                <Border.Opacity>
+                    <MultiBinding Converter="{x:Static views:WashContrast.Dim}">
+                        <Binding Path="NowPlayingDimOpacity" />
+                        <Binding Path="NowPlayingShadeOpacity" />
+                        <Binding ElementName="Backdrop" Path="Source" />
+                    </MultiBinding>
+                </Border.Opacity>
+            </Border>
+        </Panel>
+        <!-- Now Playing Background › Blurred Cover (Discord #mobile-beta): the cover itself, blurred
+             once per cover off the UI thread (BlurredCoverBackdrop) and filling the screen, the
+             stock shade over it at its brightest (40%, Brightness +50's), then the Dim's black: the
+             user's, or more on a light cover, as much as white text needs to read (EffectiveDim).
+             No cover: the wash above shows instead. -->
+        <Panel Name="BlurLayer" IsVisible="{Binding #BlurCover.HasImage}">
+            <views:BlurredCoverBackdrop Name="BlurCover" Source="{Binding #Artwork.Source}"
+                                        IsActive="{Binding IsBlurredCoverBackground}" BlurPercent="{Binding NowPlayingBlurPercent}"
+                                        Dim="{Binding NowPlayingCoverDimOpacity}" />
+            <Border Name="BlurShade" IsHitTestVisible="False" Opacity="0.4" Background="{StaticResource NowPlayingShade}" />
+            <views:DitherLayer Name="BlurDither" IsHitTestVisible="False" />
+            <Border Name="BlurDim" Background="Black" IsHitTestVisible="False" Opacity="{Binding #BlurCover.EffectiveDim}" />
+        </Panel>
 
         <Border Padding="{Binding SafeArea}">
             <!-- Portrait: one column. Landscape (the code-behind, on resize): the cover on the
@@ -156,8 +215,11 @@
                             HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Button>
 
-                <!-- A fixed 320 box scaled to the row: shrinks in landscape instead of pushing the transport off screen. -->
-                <Viewbox Grid.Row="1" Name="ArtworkBox" Stretch="Uniform" Margin="0,8">
+                <!-- A fixed 320 box scaled to the row: shrinks in landscape instead of pushing the transport off screen.
+                     Not clipped: the box is exactly the cover's size, and a Viewbox clips by default, which cut
+                     the cover's shadow off at its square bounds - only the slivers round the corners showed,
+                     square-cornered (beta 2, "the corners on the cover have a sharp edge shadow"). -->
+                <Viewbox Grid.Row="1" Name="ArtworkBox" Stretch="Uniform" Margin="0,8" ClipToBounds="False">
                   <Panel Width="320" Height="320">
                     <Border Name="ArtworkFrame" Width="320" Height="320" CornerRadius="10"
                             BoxShadow="0 10 28 0 #66000000" Classes.paused="{Binding !Player.IsPlaying}"
@@ -167,6 +229,10 @@
                                 <PathIcon Data="{DynamicResource SongsIcon}" Width="72" Height="72" Opacity="0.4" />
                                 <controls:CachedImage Name="Artwork" SourcePath="{Binding Player.CurrentTrack.AlbumArtworkPath}"
                                                       DecodeWidth="768" ClearOnSourceChange="False" Stretch="UniformToFill" />
+                                <!-- Settings › Appearance › Animated Covers: the album's loop, a native
+                                     video over the still cover while it is seen and still (the
+                                     code-behind feeds Source and IsSeen; AnimatedCoverPresenter). -->
+                                <views:AnimatedCoverView Name="MotionCover" />
                             </Panel>
                         </Border>
                     </Border>
@@ -200,33 +266,60 @@
                   </Panel>
                 </Viewbox>
 
-                <Grid Grid.Row="2" ColumnDefinitions="*,Auto" Margin="0,12,0,0">
+                <Grid Grid.Row="2" Name="TitleRow" ColumnDefinitions="*,Auto,Auto" Margin="0,12,0,0">
                     <StackPanel VerticalAlignment="Center">
+                        <!-- Beta 6 (#mobile-beta): the title opens the song's album, the artist the
+                             artist (several artists: a bubble out of it asks which, PopMenu). A song
+                             with no album has no link on its title. -->
                         <!-- Left-aligned so the explicit badge follows the title, not the row's end. -->
-                        <Grid ColumnDefinitions="*,Auto" HorizontalAlignment="Left">
-                            <TextBlock Name="TitleText" Text="{Binding Player.CurrentTrack.Title}" FontSize="20" FontWeight="Bold"
-                                       TextTrimming="CharacterEllipsis" MaxLines="1" VerticalAlignment="Center" />
-                            <Border Grid.Column="1" Name="TitleExplicit" Classes="explicit-badge" Margin="8,0,0,0"
-                                    IsVisible="{Binding Player.CurrentTrack.IsExplicit, FallbackValue=False}">
-                                <TextBlock Text="E" Classes="explicit-badge-text" FontSize="10" Opacity="0.9" />
-                            </Border>
-                        </Grid>
-                        <!-- Apple's: a tap pops Go to Album / Go to Artist out of the artist (PopMenu). -->
-                        <Button Name="ArtistButton" Classes="row" HorizontalAlignment="Left" Command="{Binding OpenCurrentLinksCommand}">
-                            <TextBlock Classes="np-sub" Text="{Binding Player.CurrentTrack.Artist}" FontSize="20" TextTrimming="CharacterEllipsis" />
+                        <!-- A title or artist too long for the row scrolls as the mini player's does
+                             (#mobile-beta 11-29: "Metro Boomin, Future, Don Tol..."); one that fits
+                             sits still, and nothing scrolls while the page is closed (MarqueeTextBlock
+                             stops when hidden). MaxDisplayWidth only lifts the control's 240 cap. -->
+                        <Button Name="TitleButton" Classes="row" HorizontalAlignment="Left" Command="{Binding GoToCurrentAlbumCommand}"
+                                IsHitTestVisible="{Binding Player.HasAlbum}" AutomationProperties.Name="{loc:T Mobile.GoToAlbum}">
+                            <controls:MarqueeTextBlock Name="TitleText" Text="{Binding Player.CurrentTrack.Title}" FontSize="20" FontWeight="Bold"
+                                                       MaxDisplayWidth="10000" HorizontalAlignment="Left">
+                                <controls:MarqueeTextBlock.InlineContent>
+                                    <Border Name="TitleExplicit" Classes="explicit-badge" Margin="2,0,0,0" VerticalAlignment="Center"
+                                            IsVisible="{Binding Player.CurrentTrack.IsExplicit, FallbackValue=False}">
+                                        <TextBlock Text="E" Classes="explicit-badge-text" FontSize="10" Opacity="0.9" />
+                                    </Border>
+                                </controls:MarqueeTextBlock.InlineContent>
+                            </controls:MarqueeTextBlock>
+                        </Button>
+                        <Button Name="ArtistButton" Classes="row" HorizontalAlignment="Left" Command="{Binding GoToCurrentArtistCommand}"
+                                AutomationProperties.Name="{loc:T Mobile.GoToArtist}">
+                            <controls:MarqueeTextBlock Name="ArtistText" Classes="np-sub" Text="{Binding Player.CurrentTrack.Artist}" FontSize="20"
+                                                       MaxDisplayWidth="10000" HorizontalAlignment="Left" />
                         </Button>
                     </StackPanel>
+                    <!-- A sleep timer is set: what is left, on the quality badge's capsule; a tap
+                         opens its choices (Turn Off Timer among them) out of it. -->
+                    <Button Grid.Column="1" Name="SleepTimerPill" Classes="row np-badge" Margin="8,0,0,0"
+                            Command="{Binding ShowSleepTimerMenuCommand}" IsVisible="{Binding Player.HasSleepTimer}"
+                            AutomationProperties.Name="{Binding Player.SleepTimerStatus}">
+                        <Border Classes="np-badge-pill">
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <PathIcon Data="{DynamicResource PhTimer}" Width="13" Height="13" VerticalAlignment="Center"
+                                          Foreground="{DynamicResource NowPlayingBadgeText}" />
+                                <TextBlock Name="SleepTimerText" Text="{Binding Player.SleepTimerRemainingText}" FontSize="12"
+                                           FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource NowPlayingBadgeText}" />
+                            </StackPanel>
+                        </Border>
+                    </Button>
                     <!-- Favourite and the rest live in the ⋯ menu (Apple's). -->
-                    <Button Grid.Column="1" Name="NowPlayingMore" Classes="icon" Margin="8,0,-10,0" VerticalAlignment="Center"
+                    <Button Grid.Column="2" Name="NowPlayingMore" Classes="icon" Margin="8,0,-10,0" VerticalAlignment="Center"
                             Command="{Binding OpenNowPlayingMenuCommand}" AutomationProperties.Name="{loc:T Mobile.More}">
                         <PathIcon Data="{DynamicResource PhMore}" Width="26" Height="26" />
                     </Button>
                 </Grid>
 
-                <Grid Grid.Row="3" RowDefinitions="Auto,Auto" Margin="0,10,0,0">
-                    <!-- Seeks on release only (the code-behind); the times follow the drag. -->
+                <Grid Grid.Row="3" Name="TimelineRow" RowDefinitions="Auto,Auto" Margin="0,10,0,0">
+                    <!-- Seeks on release only (the code-behind); the times follow the drag. While the
+                         page is hidden or the app is away the row is not fed (the code-behind). -->
                     <views:CapsuleSlider Name="SeekBar" Height="30" Minimum="0" Maximum="{Binding Player.Duration.TotalSeconds}"
-                                         Value="{Binding Player.Position.TotalSeconds, Mode=OneWay}"
+                                         Value="{Binding Player.PositionSeconds, Mode=OneWay}"
                                          AutomationProperties.Name="{loc:T Mobile.PlaybackPosition}" />
                     <Grid Grid.Row="1" ColumnDefinitions="*,Auto,*" Margin="0,-4,0,0">
                         <TextBlock Name="ElapsedText" Classes="np-time" Text="{Binding Player.ElapsedText}" HorizontalAlignment="Left" VerticalAlignment="Center" />
@@ -255,20 +348,37 @@
                 </Grid>
 
                 <!-- Filled glyphs, no circle, Play/Pause a little larger than the skips: the desktop
-                     player bar's 18 and 20, here 44 and 48 (the Queue pill: 30 and 33).
-                     Shuffle and Repeat are on the Queue page (Apple's). -->
-                <Grid Grid.Row="4" ColumnDefinitions="*,Auto,Auto,Auto,*" Margin="0,14">
+                     player bar's 18 and 20, here 36 and 40 (owner 11-08: a little smaller; the Queue pill: 30 and 33).
+                     Shuffle and Repeat at the row's ends (np-mode), as on the Queue pill too. -->
+                <Grid Grid.Row="4" Name="TransportRow" ColumnDefinitions="*,Auto,Auto,Auto,*" Margin="0,14">
+                    <Button Grid.Column="0" Name="ShuffleButton" Classes="icon np-mode" HorizontalAlignment="Left"
+                            Classes.on="{Binding Player.IsShuffleEnabled}"
+                            Command="{Binding Player.ToggleShuffleCommand}" AutomationProperties.Name="{loc:T Mobile.Shuffle}">
+                        <Panel>
+                            <Border Classes="np-mode-wash" />
+                            <PathIcon Data="{DynamicResource PhShuffle}" />
+                        </Panel>
+                    </Button>
                     <Button Grid.Column="1" Name="PreviousButton" Classes="icon transport tx"
                             Command="{Binding Player.PreviousCommand}" AutomationProperties.Name="{loc:T Mobile.Previous}">
-                        <controls:TransportGlyph Kind="Previous" Width="44" Height="44" />
+                        <controls:TransportGlyph Kind="Previous" Width="36" Height="36" />
                     </Button>
                     <Button Grid.Column="2" Name="PlayPauseButton" Classes="icon transport tx"
                             Command="{Binding Player.TogglePlayPauseCommand}" AutomationProperties.Name="{loc:T Mobile.PlayPause}">
-                        <controls:TransportGlyph Kind="PlayPause" Width="48" Height="48" IsPlaying="{Binding Player.IsPlaying}" />
+                        <controls:TransportGlyph Kind="PlayPause" Width="40" Height="40" IsPlaying="{Binding Player.IsPlaying}" />
                     </Button>
                     <Button Grid.Column="3" Name="NextButton" Classes="icon transport tx"
                             Command="{Binding Player.NextCommand}" AutomationProperties.Name="{loc:T Mobile.Next}">
-                        <controls:TransportGlyph Kind="Next" Width="44" Height="44" />
+                        <controls:TransportGlyph Kind="Next" Width="36" Height="36" />
+                    </Button>
+                    <Button Grid.Column="4" Name="RepeatButton" Classes="icon np-mode" HorizontalAlignment="Right"
+                            Classes.on="{Binding Player.IsRepeatOn}"
+                            Command="{Binding Player.CycleRepeatCommand}" AutomationProperties.Name="{loc:T Mobile.Repeat}">
+                        <Panel>
+                            <Border Classes="np-mode-wash" />
+                            <PathIcon Data="{DynamicResource PhRepeat}" IsVisible="{Binding !Player.IsRepeatOne}" />
+                            <PathIcon Name="RepeatOneGlyph" Data="{DynamicResource PhRepeatOne}" IsVisible="{Binding Player.IsRepeatOne}" />
+                        </Panel>
                     </Button>
                 </Grid>
 
@@ -280,9 +390,9 @@
                 </Grid>
 
                 <StackPanel Grid.Row="6">
-                    <TextBlock Name="ErrorLine" Text="{Binding Player.ErrorText}" Foreground="#E74856" FontSize="12" TextWrapping="Wrap"
+                    <TextBlock Name="ErrorLine" Text="{Binding Player.ErrorText}" Foreground="#E5484D" FontSize="12" TextWrapping="Wrap"
                                IsVisible="{Binding Player.ErrorText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-                    <Grid ColumnDefinitions="*,*,*" Margin="0,12,0,0">
+                    <Grid Name="BottomIcons" ColumnDefinitions="*,*,*" Margin="0,12,0,0">
                         <Button Grid.Column="0" Name="LyricsButton" Classes="icon bottom" HorizontalAlignment="Center"
                                 Command="{Binding ToggleLyricsCommand}" AutomationProperties.Name="{loc:T Tab.Lyrics}">
                             <PathIcon Data="{DynamicResource PhLyrics}" />
@@ -293,7 +403,7 @@
                         </Button>
                         <Button Grid.Column="2" Name="QueueButton" Classes="icon bottom" HorizontalAlignment="Center"
                                 Command="{Binding ToggleQueueCommand}" AutomationProperties.Name="{loc:T Tab.Queue}">
-                            <PathIcon Data="{DynamicResource PhQueue}" />
+                            <PathIcon Classes="dir" Data="{DynamicResource PhQueue}" />
                         </Button>
                     </Grid>
                 </StackPanel>

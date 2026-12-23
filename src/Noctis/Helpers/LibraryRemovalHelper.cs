@@ -56,6 +56,38 @@ public static class LibraryRemovalHelper
     }
 
     /// <summary>
+    /// Remove from Library for whole albums: their own files through <see cref="RemoveWithPromptAsync"/>.
+    /// A release kept by its links alone (Discord 12-17, <see cref="Album.IsLinkedOnly"/>) has no
+    /// file to keep or trash: it is forgotten with its links once the removal goes ahead (asked
+    /// plainly when nothing else is removed), and the songs it listed stay on their own releases.
+    /// Returns true when something was removed.
+    /// </summary>
+    public static async Task<bool> RemoveAlbumsWithPromptAsync(ILibraryService library, IReadOnlyList<Album> albums)
+    {
+        if (library == null || albums == null || albums.Count == 0) return false;
+        var linkedOnly = albums.Where(a => a != null && a.IsLinkedOnly).DistinctBy(a => a.Id).ToList();
+        var own = albums.Where(a => a != null && !a.IsLinkedOnly).SelectMany(a => a.Tracks ?? new()).Distinct().ToList();
+        if (own.Count > 0)
+        {
+            if (!await RemoveWithPromptAsync(library, own)) return false;
+        }
+        else
+        {
+            if (linkedOnly.Count == 0) return false;
+            var question = linkedOnly.Count == 1
+                ? Localization.Loc.T("RemoveFromLibrary.LinkedReleaseOne", linkedOnly[0].Name)
+                : Localization.Loc.T("RemoveFromLibrary.LinkedReleaseMany", linkedOnly.Count);
+            if (!await ConfirmLinkedReleaseRemoval(question)) return false;
+        }
+        if (linkedOnly.Count > 0)
+            await library.ForgetLinkedReleasesAsync(linkedOnly.Select(a => a.Id).ToList());
+        return true;
+    }
+
+    /// <summary>Asks before a release kept by its links alone leaves the library (test seam).</summary>
+    internal static Func<string, Task<bool>> ConfirmLinkedReleaseRemoval { get; set; } = ConfirmationDialog.ShowAsync;
+
+    /// <summary>
     /// Moves the tracks' files to the OS trash off the UI thread. Network/remote
     /// sources (SMB, WebDAV, Navidrome, …) are skipped — only
     /// <see cref="SourceType.Local"/> tracks own a deletable local file.
@@ -214,22 +246,31 @@ public static class LibraryRemovalHelper
     }
 
     /// <summary>Lyric sidecars living next to a track as
-    /// <c>Path.ChangeExtension(track, ext)</c>: synced .lrc/.ttml and plain .txt.</summary>
-    private static readonly string[] SidecarExtensions = { ".lrc", ".ttml", ".txt" };
+    /// <c>Path.ChangeExtension(track, ext)</c>: synced .lrc/.ttml, word-synced .elrc (LyricsWriter
+    /// writes it beside the .lrc), LRCGET's .lyricsfile and plain .txt.</summary>
+    internal static readonly string[] SidecarExtensions = { ".lrc", ".elrc", ".ttml", ".lyricsfile", ".txt" };
 
     /// <summary>Trashes each trashed audio file's same-basename lyric sidecars.</summary>
     internal static void TrashSidecarFiles(IEnumerable<string> trashedAudioPaths, Func<string, bool> tryTrash)
     {
         foreach (var audio in trashedAudioPaths)
         {
-            foreach (var ext in SidecarExtensions)
+            IReadOnlyList<string> lyricsDirs;
+            List<string> sidecars;
+            try
             {
-                string? sidecar;
-                try { sidecar = Path.ChangeExtension(audio, ext); }
-                catch { continue; }
+                // Every place the song's lyrics can be (Settings > Lyrics > Lyrics location).
+                lyricsDirs = LyricsSidecarLocator.SearchDirectories(audio);
+                sidecars = SidecarExtensions.SelectMany(ext => LyricsSidecarLocator.CandidatePaths(audio, ext)).ToList();
+            }
+            catch { continue; } // malformed path: nothing to find
+            foreach (var sidecar in sidecars)
+            {
                 if (!string.IsNullOrWhiteSpace(sidecar) && File.Exists(sidecar))
                     tryTrash(sidecar);
             }
+            // A lyrics subfolder this emptied would keep the album folder from being swept.
+            foreach (var dir in lyricsDirs) LyricsSidecarLocator.RemoveIfEmptied(dir);
         }
     }
 
@@ -238,7 +279,7 @@ public static class LibraryRemovalHelper
     // (.m3u/.m3u8 playlists, .cue sheets, .nfo/.txt/.log notes) deliberately
     // keep the folder alive — sweeping them trashed real user data unprompted.
     private static readonly HashSet<string> DisposableLeftoverExtensions = new(StringComparer.OrdinalIgnoreCase)
-    { ".lrc", ".ttml", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp" };
+    { ".lrc", ".elrc", ".ttml", ".lyricsfile", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp" };
 
     private static readonly HashSet<string> DisposableLeftoverNames = new(StringComparer.OrdinalIgnoreCase)
     { "Thumbs.db", "desktop.ini", ".DS_Store" };
@@ -297,6 +338,9 @@ public static class LibraryRemovalHelper
             // A trash that reported failure can still have landed — "already gone"
             // counts as success so the cascade continues to the parent.
             if (!Directory.Exists(dir)) return true;
+            // A protected root, a drive root or a folder that still holds subfolders stays
+            // that way however long we wait: the ladder is only for a handle being released.
+            if (CanNeverBeTrashed(dir, protectedDirs)) return false;
             if (!QualifiesForTrash(dir, protectedDirs)) continue;
             qualified = true;
             if (tryTrashDirectory(dir)) return true;
@@ -309,6 +353,20 @@ public static class LibraryRemovalHelper
             DebugLog.Write("Library", $"folder trash failed: {dir}");
         }
         return false;
+    }
+
+    private static bool CanNeverBeTrashed(string dir, ISet<string> protectedDirs)
+    {
+        try
+        {
+            if (protectedDirs.Contains(dir)) return true;
+            if (string.Equals(Path.GetPathRoot(dir), dir, StringComparison.OrdinalIgnoreCase)) return true;
+            return Directory.EnumerateDirectories(dir).Any();
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool QualifiesForTrash(string dir, ISet<string> protectedDirs)

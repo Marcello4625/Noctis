@@ -139,7 +139,8 @@ public class GlassUniform104Tests
             AppGlass.Clear();
             flyout.ShowAt(button);
             Dispatcher.UIThread.RunJobs();
-            Assert.False(flyout.Popup.ShouldUseOverlayLayer);
+            // Plain, but still in the overlay layer: it stays inside the window (11-06).
+            Assert.True(flyout.Popup.ShouldUseOverlayLayer);
             Assert.DoesNotContain(GlassMenus.GlassClass, presenter.Classes);
             flyout.Hide();
         }
@@ -223,7 +224,7 @@ public class GlassUniform104Tests
     {
         Assert.Equal("Glass Opacity", Noctis.Localization.Loc.English("Settings.PlayerBarOpacity"));
         Assert.Contains("queue", Noctis.Localization.Loc.English("Settings.HowSolidPlaybackBar"));
-        Assert.Equal("How solid the mini player's background looks.",
+        Assert.Equal("Sets how solid the mini player's background looks.",
             Noctis.Localization.Loc.English("Settings.HowMuchDesktopShows"));
     }
 }

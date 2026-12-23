@@ -144,6 +144,66 @@ public class LibraryRemovalHelperTests
         finally { Directory.Delete(dir, true); }
     }
 
+    /// <summary>LyricsWriter saves word timings as a .elrc beside the .lrc, and the lyrics page
+    /// reads LRCGET's .lyricsfile too; trashing a song left both behind, and the leftover then
+    /// kept its album folder from being swept (GitHub #186 review).</summary>
+    [Fact]
+    public void TrashSidecarFiles_AlsoTrashesWordSyncedAndLyricsfileSidecars()
+    {
+        var dir = MakeTempDir();
+        try
+        {
+            var elrc = Path.Combine(dir, "01 song.elrc");
+            var lyricsfile = Path.Combine(dir, "01 song.lyricsfile");
+            File.WriteAllText(elrc, "[00:01.00]<00:01.00>hi");
+            File.WriteAllText(lyricsfile, "x");
+
+            var trashed = new List<string>();
+            LibraryRemovalHelper.TrashSidecarFiles(new[] { Path.Combine(dir, "01 song.flac") },
+                p => { trashed.Add(p); return true; });
+
+            Assert.Equal(new[] { elrc, lyricsfile }.OrderBy(p => p), trashed.OrderBy(p => p));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData("01 song.elrc")]
+    [InlineData("01 song.lyricsfile")]
+    public void LyricSidecars_AreDisposableLeftovers(string name)
+        => Assert.True(LibraryRemovalHelper.IsDisposableLeftover(name));
+
+    // Owner 11-14: Remove from Library stayed greyed out for 5.5 s per folder after a
+    // removal. The cleanup walked up to a parent that can never be trashed (a protected
+    // music root, or a folder that still holds other albums) and waited out the whole
+    // retry ladder on it, although no retry can change that answer.
+    [Fact]
+    public async Task CleanupEmptiedFolders_DoesNotWaitOnAFolderThatCanNeverBeTrashed()
+    {
+        var root = MakeTempDir();
+        try
+        {
+            var artist = Path.Combine(root, "Artist");
+            var album = Path.Combine(artist, "Album");
+            Directory.CreateDirectory(album);
+            Directory.CreateDirectory(Path.Combine(artist, "Other Album")); // artist keeps another album
+            File.WriteAllText(Path.Combine(artist, "Other Album", "01.flac"), "audio");
+            File.WriteAllText(Path.Combine(album, "cover.png"), "img");
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            await LibraryRemovalHelper.CleanupEmptiedFoldersAsync(
+                new[] { album, root },
+                new HashSet<string>(new[] { root }, StringComparer.OrdinalIgnoreCase),
+                d => { Directory.Delete(d, true); return true; },
+                new[] { 0, 4000, 4000 });
+
+            Assert.False(Directory.Exists(album));
+            Assert.True(Directory.Exists(artist));
+            Assert.True(started.ElapsedMilliseconds < 3000, $"waited {started.ElapsedMilliseconds} ms");
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
     [Fact]
     public async Task CleanupEmptiedFolders_TrashesLeftoverOnlyFolderAndEmptiedParent()
     {

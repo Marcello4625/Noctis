@@ -18,6 +18,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Noctis.Controls;
+using Noctis.Localization;
 using Noctis.Helpers;
 using Noctis.Models;
 using Noctis.Services;
@@ -181,6 +182,34 @@ public class LyricsSearchDialogTests
             }
             finally { win.Close(); PumpUntil(() => !win.IsVisible); }
         });
+    }
+
+    /// <summary>Owner 12-16: scrolled to the end, the lyrics' scroll bar ran out through the box's
+    /// rounded corner. The whole bar stays inside the corner's curve.</summary>
+    [AvaloniaFact]
+    public async Task PreviewScrollBar_StaysInsideTheBoxsRoundedCorners()
+    {
+        EnsureAppStyles();
+        var text = string.Join("\n", Enumerable.Range(0, 120).Select(n => $"line {n}"));
+        var vm = Vm((_, _, _, _) => Task.FromResult<IReadOnlyList<LyricsSourceHit>>(new[] { new LyricsSourceHit("Kugou", Result(plain: text), false) }));
+        var win = new LyricsSearchDialog { DataContext = vm, Width = 1280, Height = 860 };
+        win.Show();
+        try
+        {
+            await vm.SearchCommand.ExecuteAsync(null);
+            Assert.True(PumpUntil(() => win.FindControl<ScrollViewer>("PreviewScroller") is { IsEffectivelyVisible: true } v && v.Extent.Height > v.Viewport.Height + 100));
+            var scroller = win.FindControl<ScrollViewer>("PreviewScroller")!;
+            scroller.Offset = new Vector(0, scroller.Extent.Height);
+            win.UpdateLayout();
+            var well = scroller.GetVisualAncestors().OfType<Border>().First(b => b.Classes.Contains("pill-well"));
+            var bar = scroller.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ScrollBar>().Single(b => b.Orientation == Avalonia.Layout.Orientation.Vertical);
+            var corner = bar.TranslatePoint(new Point(bar.Bounds.Width, bar.Bounds.Height), well)!.Value;
+            var r = well.CornerRadius.BottomRight;
+            var dx = corner.X - (well.Bounds.Width - r);
+            var dy = corner.Y - (well.Bounds.Height - r);
+            Assert.True(dx <= 0 || dy <= 0 || Math.Sqrt(dx * dx + dy * dy) <= r, $"bar corner {corner} leaves the curve of {well.Bounds.Size}");
+        }
+        finally { win.Close(); }
     }
 
     [AvaloniaFact]
@@ -354,11 +383,11 @@ public class LyricsSearchDialogTests
         Assert.True(PumpUntil(() => !vm.IsSearching));
     }
 
-    /// <summary>The footer's searching bar is a short 48 px dash before the status. Fluent gives
-    /// a horizontal ProgressBar MinWidth 200, which beat the Width, so a 200 px bar pushed
-    /// "Searching…" far to the right (real-Skia shots, lyrics-before/02-searching.png).</summary>
+    /// <summary>Owner 12-12: no footer. While it searches, the Search pill turns a small ring in
+    /// place of its magnifier and the preview pane says "Searching…"; the header carries the
+    /// round check (Use Lyrics, grey until a source with lyrics is picked) and the X.</summary>
     [AvaloniaFact]
-    public void SearchingBar_StaysAShortDash_BeforeTheStatus()
+    public void Searching_TurnsARingInTheSearchPill_AndThePaneSaysSo_NoFooter()
     {
         EnsureAppStyles();
         var vm = Vm(async (_, _, _, ct) => { await Task.Delay(Timeout.Infinite, ct); return Hits(); });
@@ -366,10 +395,14 @@ public class LyricsSearchDialogTests
         try
         {
             Assert.True(PumpUntil(() => CardSettledOpen(host) && vm.IsSearching));
-            var bar = win.GetVisualDescendants().OfType<ProgressBar>().Single();
-            Assert.True(bar.IsEffectivelyVisible);
-            _o.WriteLine($"bar {bar.Bounds}");
-            Assert.InRange(bar.Bounds.Width, 47.5, 48.5);
+            Assert.Empty(win.GetVisualDescendants().OfType<ProgressBar>());
+            Assert.True(win.FindControl<Noctis.Controls.LoadingSpinner>("SearchSpinner")!.IsEffectivelyVisible);
+            Assert.Equal(Loc.T("LyricsSearch.Searching"), win.FindControl<TextBlock>("PreviewPlaceholderText")!.Text);
+            var use = win.FindControl<Button>("SaveButton")!;
+            Assert.Contains("pill-round", use.Classes);
+            Assert.False(use.IsEffectivelyEnabled);
+            Assert.Contains("pill-round", win.FindControl<Button>("CloseButton")!.Classes);
+            RoundGlyphCentring1212Tests.AssertRoundButtonsHaveHoverRoom(win);
         }
         finally { win.Close(); PumpUntil(() => !win.IsVisible); }
     }
@@ -501,5 +534,62 @@ public class LyricsSearchDialogTests
         owner.Show();
         PumpUntil(() => false, 100);
         return owner;
+    }
+
+    private static LyricsSearchViewModel FullHeaderVm(Action? studio) =>
+        new(new Track { Title = "Test Song", Artist = "Test Artist" }, new[] { "LRCLIB", "Kugou", "NetEase" },
+            () => Task.FromResult<IReadOnlyList<string>>(new[] { "LRCLIB", "Kugou", "NetEase" }),
+            (_, _, _, _) => Task.FromResult(Hits()), (_, _) => { })
+        { OpenStudio = studio, AddOwnLyrics = () => { }, SetNoLyrics = _ => { } };
+
+    /// <summary>GitHub #317: the song goes to Lyrics Studio straight from the search.</summary>
+    [AvaloniaFact]
+    public void LyricsStudioButton_ClosesTheSearch_ThenOpensTheStudio()
+    {
+        EnsureAppStyles();
+        var opened = 0;
+        var (_, win, host) = Open(FullHeaderVm(() => opened++));
+        Assert.True(PumpUntil(() => CardSettledOpen(host)));
+        var closed = false;
+        win.Closed += (_, _) => closed = true;
+
+        Click(win, win.FindControl<Button>("StudioButton")!);
+
+        Assert.True(PumpUntil(() => closed));
+        Assert.Equal(1, opened);
+    }
+
+    [AvaloniaFact]
+    public void LyricsStudioButton_IsHidden_WhenTheStudioCannotTakeTheSong()
+    {
+        EnsureAppStyles();
+        var (_, win, _) = Open(FullHeaderVm(null));
+        Assert.False(win.FindControl<Button>("StudioButton")!.IsVisible);
+        win.Close();
+    }
+
+    [AvaloniaFact]
+    public void LyricsStudioButton_ShowsItsWholeName_InEveryLanguage()
+    {
+        if (!HeadlessTestApp.RealRendering) Assert.Skip("needs real Skia rendering (NOCTIS_TEST_SKIA=1)");
+        EnsureAppStyles();
+        var before = Loc.Instance.Culture;
+        try
+        {
+            foreach (var code in new[] { "en", "ar", "de", "es", "fa", "fr", "ja", "ko", "nl", "ru", "tr", "zh-Hans", "zh-Hant" })
+            {
+                Loc.Instance.SetCulture(code);
+                var (_, win, host) = Open(FullHeaderVm(() => { }));
+                PumpUntil(() => CardSettledOpen(host));
+                var button = win.FindControl<Button>("StudioButton")!;
+                var name = (TextBlock)button.Content!;
+                if (Environment.GetEnvironmentVariable("NOCTIS_SHOT_DIR") is { Length: > 0 } dir)
+                    win.CaptureRenderedFrame()?.Save(Path.Combine(dir, $"searchlyrics-{code}.png"));
+                Assert.Equal(200, button.Bounds.Width);
+                Assert.False(name.TextLayout.TextLines[0].HasCollapsed, $"{code}: \"{name.Text}\" is cut");
+                win.Close();
+            }
+        }
+        finally { Loc.Instance.SetCulture(before.Name); }
     }
 }

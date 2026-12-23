@@ -34,8 +34,9 @@ public sealed partial class ContextSheetViewModel : ObservableObject
         new(shell, Loc.Plural("Mobile.Count.Songs", tracks.Count), string.Empty,
             tracks.FirstOrDefault(t => !string.IsNullOrEmpty(t.AlbumArtworkPath))?.AlbumArtworkPath, tracks);
 
+    /// <summary>An album's sheet: its songs as its page lists them, linked ones included (Link Tracks From).</summary>
     public static ContextSheetViewModel ForAlbum(ShellViewModel shell, Album album, TrackSelection? selection = null) =>
-        new(shell, album.Name, album.Artist, album.ArtworkPath, album.Tracks.ToList()) { Album = album, SelectIn = selection };
+        new(shell, album.Name, album.Artist, album.ArtworkPath, album.EditionTracks.ToList()) { Album = album, SelectIn = selection };
 
     /// <summary>An artist's sheet, headed by the artist's photo when the phone has one, else
     /// <paramref name="artworkPath"/> (the cover the row showed).</summary>
@@ -43,9 +44,13 @@ public sealed partial class ContextSheetViewModel : ObservableObject
         new(shell, artist.Name, Loc.T("Mobile.Artist"), shell.ArtistPhotos?.CachedPhoto(artist.Name) ?? artworkPath,
             MobileLibrary.SongsBy(shell.Library.Service, artist.Name)) { Artist = artist };
 
-    public static ContextSheetViewModel ForPlaylist(ShellViewModel shell, Playlist playlist) =>
-        new(shell, playlist.Name, Loc.Plural("Mobile.Count.Songs", playlist.TrackIds.Count),
-            shell.Library.PlaylistArtwork(playlist), shell.ResolvePlaylist(playlist).ToList()) { Playlist = playlist };
+    /// <summary>A playlist's sheet: its count is the songs it acts on (those the phone has), as its page says.</summary>
+    public static ContextSheetViewModel ForPlaylist(ShellViewModel shell, Playlist playlist)
+    {
+        var tracks = shell.ResolvePlaylist(playlist).ToList();
+        return new(shell, playlist.Name, Loc.Plural("Mobile.Count.Songs", tracks.Count),
+            shell.Library.PlaylistArtwork(playlist), tracks) { Playlist = playlist };
+    }
 
     public string Title { get; }
     public string Subtitle { get; }
@@ -87,6 +92,17 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     /// <summary>A playlist's menu: Rename and Delete Playlist.</summary>
     public bool CanEditPlaylist => Playlist != null;
 
+    /// <summary>A playlist's menu: Add Songs, for a playlist the phone edits (not a smart one).</summary>
+    public bool CanAddSongs => Playlist != null && AddSongsPageViewModel.CanAddTo(_shell.CurrentPlaylist(Playlist));
+
+    [RelayCommand]
+    private void AddSongs()
+    {
+        var playlist = Playlist;
+        _shell.CloseSheet();
+        if (playlist != null) _shell.OpenAddSongs(playlist);
+    }
+
     [RelayCommand]
     private async Task RemoveFromPlaylistAsync()
     {
@@ -105,6 +121,61 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     private void DeletePlaylist()
     {
         if (Playlist is { } playlist) _shell.AskDeletePlaylist(playlist);
+    }
+
+    /// <summary>A playlist's menu: Change Cover (a picture from the phone), where there is a picker.</summary>
+    public bool CanChangeCover => Playlist != null && _shell.PlaylistFiles != null;
+
+    /// <summary>A playlist's menu: Remove Cover, while it has a custom one.</summary>
+    public bool CanRemoveCover => Playlist is { } p && LibraryViewModel.HasCustomCover(_shell.CurrentPlaylist(p));
+
+    [RelayCommand]
+    private async Task ChangeCoverAsync()
+    {
+        var playlist = Playlist;
+        _shell.CloseSheet();
+        if (playlist != null) await _shell.ChangePlaylistCoverAsync(playlist);
+    }
+
+    [RelayCommand]
+    private async Task RemoveCoverAsync()
+    {
+        var playlist = Playlist;
+        _shell.CloseSheet();
+        if (playlist != null) await _shell.RemovePlaylistCoverAsync(playlist);
+    }
+
+    /// <summary>A playlist's menu: Export Playlist (an .m3u8 saved where the user picks), where there is a picker.</summary>
+    public bool CanExportPlaylist => Playlist != null && _shell.PlaylistFiles != null;
+
+    [RelayCommand]
+    private async Task ExportPlaylistAsync()
+    {
+        var playlist = Playlist;
+        _shell.CloseSheet();
+        if (playlist != null) await _shell.ExportPlaylistAsync(playlist);
+    }
+
+    /// <summary>An album's menu: Choose Animated Cover (a video from the phone), where there is a picker.</summary>
+    public bool CanChooseAnimatedCover => Album != null && _shell.ChosenCovers != null;
+
+    /// <summary>An album's menu: Remove Animated Cover, while one is chosen for it.</summary>
+    public bool CanRemoveAnimatedCover => Album is { } album && _shell.ChosenCovers?.Has(album.Id) == true;
+
+    [RelayCommand]
+    private async Task ChooseAnimatedCoverAsync()
+    {
+        var album = Album;
+        _shell.CloseSheet();
+        if (album != null) await _shell.ChooseAnimatedCoverAsync(album);
+    }
+
+    [RelayCommand]
+    private void RemoveAnimatedCover()
+    {
+        var album = Album;
+        _shell.CloseSheet();
+        if (album != null) _shell.RemoveAnimatedCover(album);
     }
 
     /// <summary>An artist sheet is about the artist (play, queue, pin), not a heart on every song.</summary>
@@ -165,13 +236,32 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     public string DownloadTileLabel => IsAllDownloaded ? Loc.T("Mobile.Downloaded") : Loc.T("Mobile.Download");
     public string RemoveDownloadLabel => Track != null ? Loc.T("Mobile.RemoveDownload") : Loc.T("Mobile.Account.RemoveDownloads");
 
+    // ── Play on Computer (the Remote's computer plays them instead of the phone) ──
+
+    /// <summary>Signed in and at least one song here is the computer's own (it has nothing to play
+    /// for a phone file).</summary>
+    public bool CanPlayOnComputer => _shell.Account is { IsSignedIn: true } account && Tracks.Any(t => account.DesktopIdOf(t) is not null);
+
+    public string PlayOnComputerLabel => Loc.T("Mobile.Remote.PlayOn",
+        _shell.Account?.Account is { } a ? AccountPageViewModel.ServerLabel(a) : string.Empty);
+
+    /// <summary>The playing song's own menu moves the phone's queue over, at its place, and pauses
+    /// the phone; any other menu plays its songs there from the first.</summary>
+    [RelayCommand]
+    private async Task PlayOnComputerAsync()
+    {
+        var movePlayback = Track != null && _shell.Player.CurrentTrack?.Id == Track.Id;
+        _shell.CloseSheet();
+        await _shell.PlayOnComputerAsync(Tracks, movePlayback);
+    }
+
     /// <summary>The sheet's second page: pick a playlist or name a new one.</summary>
     [ObservableProperty] private bool _isPickingPlaylist;
 
     [ObservableProperty] private string _newPlaylistName = string.Empty;
 
     /// <summary>Manual playlists only: a smart playlist's contents come from its rules.</summary>
-    public IReadOnlyList<Playlist> Playlists => _shell.Library.Playlists.Where(p => !p.IsSmartPlaylist).ToList();
+    public IReadOnlyList<Playlist> Playlists => _shell.PickerPlaylists();
 
     [RelayCommand]
     private void PlayNext()
@@ -185,6 +275,22 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     {
         _shell.Player.AddToQueue(Tracks, Album?.Name ?? Playlist?.Name);
         _shell.CloseSheet();
+    }
+
+    /// <summary>Add Before Current Song shows while a song is loaded, and not on that song's own
+    /// menu (it would only go in before itself).</summary>
+    public bool CanAddBeforeCurrent => _shell.Player.CurrentTrack is { } current && Tracks.Count > 0
+        && !(Tracks.Count == 1 && Tracks[0].Id == current.Id);
+
+    /// <summary>The songs go in just before the playing one (Previous plays them), which keeps
+    /// playing; a short banner says so, since nothing on screen changes unless the Queue shows
+    /// its History.</summary>
+    [RelayCommand]
+    private void AddBeforeCurrent()
+    {
+        _shell.Player.AddBeforeCurrent(Tracks, Album?.Name ?? Playlist?.Name);
+        _shell.CloseSheet();
+        _shell.Player.Notice = Loc.T("Mobile.AddedBeforeCurrent");
     }
 
     [RelayCommand]
@@ -203,8 +309,14 @@ public sealed partial class ContextSheetViewModel : ObservableObject
 
     public bool IsRated => Rating > 0;
 
-    /// <summary>The Rate row's five stars, filled up to the song's rating.</summary>
-    public IReadOnlyList<RateStar> Stars => Enumerable.Range(1, 5).Select(n => new RateStar(n, n <= Rating)).ToList();
+    /// <summary>The Rate row's five stars, filled up to the song's rating. One list per rating,
+    /// shared by every menu: a new list each time made the row build its five star buttons again
+    /// on every open (the ⋯ menu kept its other rows, but not these).</summary>
+    public IReadOnlyList<RateStar> Stars => StarRows[Math.Clamp(Rating, 0, 5)];
+
+    private static readonly IReadOnlyList<RateStar>[] StarRows = Enumerable.Range(0, 6)
+        .Select(rating => (IReadOnlyList<RateStar>)Enumerable.Range(1, 5).Select(n => new RateStar(n, n <= rating)).ToArray())
+        .ToArray();
 
     /// <summary>A star (1-5) sets the rating, 0 clears it; the menu closes and the song's rows
     /// follow (Track.Rating notifies). A desktop song's rating goes to the computer on the next sync.</summary>
@@ -216,6 +328,50 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     }
 
     [RelayCommand] private Task ClearRatingAsync() => RateAsync(0);
+
+    // ── Sleep Timer (the playing song's menu: Now Playing's ⋯, the Queue's) ──
+
+    /// <summary>The playing song's menu offers the sleep timer, as Now Playing's ⋯ does in Apple Music.</summary>
+    public bool CanSleepTimer => Track != null && _shell.Player.CurrentTrack?.Id == Track.Id;
+
+    /// <summary>The row's second line while a timer is set ("Pauses in 29:54").</summary>
+    public string SleepTimerDetail => _shell.Player.SleepTimerStatus;
+
+    public bool HasSleepTimerDetail => _shell.Player.HasSleepTimer;
+
+    [RelayCommand]
+    private void ShowSleepTimer() => _shell.ShowSleepTimerMenuCommand.Execute(null);
+
+    // ── Hide Song (Settings › Hidden shows it again) ──
+
+    /// <summary>A song's menu: one file hidden from the library, the desktop's Hide Folder for a song.</summary>
+    public bool CanHide => Track is { FilePath.Length: > 0 };
+
+    [RelayCommand]
+    private async Task HideAsync()
+    {
+        var path = Track?.FilePath;
+        _shell.CloseSheet();
+        if (!string.IsNullOrEmpty(path)) await _shell.SetHiddenAsync(new[] { path }, hidden: true);
+    }
+
+    // ── Snooze for a Month (the desktop's song and album menus) ──
+
+    /// <summary>A song's or an album's menu: Shuffle and the mixes leave the songs out for a month.</summary>
+    public bool CanSnooze => (Track != null || Album != null) && Tracks.Count > 0;
+
+    /// <summary>Every song here is snoozed now: the row ends the snooze instead.</summary>
+    public bool IsSnoozed => Tracks.Count > 0 && Tracks.All(t => t.IsSnoozed);
+
+    public string SnoozeLabel => IsSnoozed ? Loc.T("Mobile.Unsnooze") : Loc.T("Mobile.SnoozeForMonth");
+
+    [RelayCommand]
+    private async Task ToggleSnoozeAsync()
+    {
+        var snooze = !IsSnoozed;
+        _shell.CloseSheet();
+        await _shell.SetSnoozedAsync(Tracks, snooze);
+    }
 
     /// <summary>The menu's Add to Playlist: the menu closes and the bottom sheet opens on the
     /// playlist list (with its keyboard-aware New playlist box), for whatever the menu was on.</summary>
@@ -233,6 +389,22 @@ public sealed partial class ContextSheetViewModel : ObservableObject
         _shell.CloseSheet();
         _shell.IsQueueOpen = false;
         _shell.IsLyricsOpen = true;
+    }
+
+    /// <summary>A song's Search Lyrics (Discord #mobile-beta, Duckyvictus 12-01: with the automatic
+    /// search off there was no way to get one song's lyrics): looked up online now, whatever Find
+    /// Lyrics Online says; the notice banner says what came of it.</summary>
+    public bool CanSearchLyrics => Track != null && _shell.Lyrics.Online != null;
+
+    [RelayCommand]
+    private async Task SearchLyricsAsync()
+    {
+        var track = Track;
+        _shell.CloseSheet();
+        if (track == null) return;
+        _shell.Player.Notice = Loc.T("Mobile.Lyrics.Searching");
+        var outcome = await _shell.Lyrics.SearchSongAsync(track);
+        _shell.Player.Notice = LyricsPageViewModel.OutcomeNotice(outcome, track.Title);
     }
 
     /// <summary>The second line under Go to Artist: the song's, or the album's, artists.</summary>
@@ -297,7 +469,7 @@ public sealed partial class ContextSheetViewModel : ObservableObject
     {
         var tracks = NotDownloaded.ToList();
         _shell.CloseSheet();
-        if (tracks.Count > 0) await _shell.DownloadTracksAsync(tracks);
+        if (tracks.Count > 0) await _shell.DownloadTracksAsync(tracks, Title);
     }
 
     /// <summary>Every desktop song here, not only the downloaded ones: the service removes the

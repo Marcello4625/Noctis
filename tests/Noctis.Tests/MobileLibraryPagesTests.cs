@@ -139,9 +139,9 @@ public class MobileLibraryPagesTests
     {
         using var rig = MobileFixtures.MakeRig(new[] { MobileFixtures.Song("Alpha", favourite: true) });
 
-        rig.Shell.FavoritesRoot.ShowFilterMenuCommand.Execute(null);
+        rig.Shell.FavoritesRoot!.ShowFilterMenuCommand.Execute(null);
         Assert.DoesNotContain(rig.Shell.OptionsMenu?.Items ?? Array.Empty<OptionsMenuItem>(), i => i.Label == "Favorites");
-        Assert.False(rig.Shell.FavoritesRoot.HasFilters);
+        Assert.False(rig.Shell.FavoritesRoot!.HasFilters);
 
         rig.Shell.OpenSongsCommand.Execute(null);
         var songs = Assert.IsType<SongListPageViewModel>(rig.Shell.CurrentPage);
@@ -182,6 +182,8 @@ public class MobileLibraryPagesTests
             if (e.Action == NotifyCollectionChangedAction.Reset) resets++; else other++;
         };
 
+        // A song more: an update with the same songs keeps the sorted list (no Reset at all).
+        rig.Library.TrackList.Add(MobileFixtures.Song("Song 10000"));
         rig.Library.RaiseLibraryUpdated();
         Assert.Equal(1, resets);
         Assert.Equal(0, other);
@@ -278,7 +280,7 @@ public class MobileLibraryPagesTests
         rig.Shell.SelectTabCommand.Execute(MobileTab.Playlists);
         window.UpdateLayout();
 
-        var page = rig.Shell.PlaylistsRoot;
+        var page = rig.Shell.PlaylistsRoot!;
         Assert.Equal(new[] { "Zed", "Duo", "Solo" }, page.Rows.Select(r => r.Name));
         Assert.Equal(new[] { "0 songs", "2 songs", "1 song" }, page.Rows.Select(r => r.Subtitle));
         var root = view.FindControl<Grid>("PlaylistsRoot")!;
@@ -294,12 +296,13 @@ public class MobileLibraryPagesTests
         Assert.Equal(new[] { "Zed", "Solo", "Duo" }, page.Playlists.Select(p => p.Name));
         page.ChooseSort(page.SortChoices.Single(c => c.Label == "Title"));
 
-        page.ToggleSearchCommand.Execute(null);
+        // "Find in Playlists": the list pages' shared field, always there (no toggle), as on Favorites.
+        Assert.True(MobileFixtures.Named<FindField>(root, "PlaylistFindField").IsEffectivelyVisible);
         page.FilterText = "so";
         Assert.Equal(new[] { "Solo" }, page.Playlists.Select(p => p.Name));
         page.FilterText = "nothing";
         Assert.True(page.ShowNoMatches);
-        page.ToggleSearchCommand.Execute(null);                  // closing the search clears it
+        page.FilterText = string.Empty;
         Assert.Equal(3, page.Playlists.Count);
         window.Close();
     }

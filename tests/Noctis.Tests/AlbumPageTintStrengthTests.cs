@@ -149,7 +149,8 @@ public class AlbumPageTintStrengthTests : IDisposable
         // Ships on (2026-10-18); start from off to watch the toggle open the slider.
         Assert.True(vm.AlbumPageTintEnabled);
         vm.AlbumPageTintEnabled = false;
-        vm.SelectedSettingsTab = SettingsViewModel.TabAppearance;
+        // Layout B (owner 12-19): the row moved to Pages › Album page.
+        vm.ShowSettingsTab(SettingsViewModel.TabPages, SettingsViewModel.SubPagesAlbumPage);
         var view = new SettingsView { DataContext = vm };
         var window = new Window { Width = 1000, Height = 720, Content = view };
         window.Show();
@@ -300,6 +301,7 @@ public class AlbumPageTintStrengthTests : IDisposable
                     Assert.True(AlbumTintPalette.Contrast(c.Label, c.Fill) >= 4.5, $"swapped label {c.Label} on {c.Fill}: {where}");
                 Assert.True(AlbumTintPalette.Contrast(c.Icon, page) >= AlbumTintPalette.MinFillContrast, $"dots {c.Icon}: {where}");
                 Assert.True(AlbumTintPalette.Contrast(c.Heart, page) >= AlbumTintPalette.MinFillContrast, $"heart {c.Heart}: {where}");
+                Assert.True(AlbumTintPalette.Contrast(c.Link, page) >= AlbumTintPalette.MinTextContrast, $"artist link {c.Link}: {where}");
             }
         }
     }
@@ -334,6 +336,25 @@ public class AlbumPageTintStrengthTests : IDisposable
         Assert.Equal(Colors.Transparent, c.Border);
     }
 
+    /// <summary>11-23 feedback: on a tint the album artist links lost the accent and took the
+    /// page text colour. They keep the accent where it reads as text on the page, else the
+    /// accent's hue moved until it does; with the accent taken from the same cover the link
+    /// is still the cover's hue, not plain white.</summary>
+    [Fact]
+    public void ArtistLink_KeepsAnAccentHueThatReadsOnTheTint()
+    {
+        var dark = Color.FromRgb(0x08, 0x08, 0x0A);
+        var teal = Color.Parse("#0FA3B1");
+        Assert.Equal(teal, AlbumTintPalette.ForPage(dark, teal, Colors.White, Colors.Transparent, teal).Link);
+
+        var page = Color.FromRgb(0xA6, 0x33, 0x4E);
+        var accent = Color.FromRgb(0xBA, 0x1C, 0x4B);
+        var link = AlbumTintPalette.ForPage(page, accent, Colors.White, Colors.Transparent, accent).Link;
+        Assert.True(AlbumTintPalette.Contrast(link, page) >= AlbumTintPalette.MinTextContrast);
+        Assert.NotEqual(Colors.White, link);
+        Assert.True(link.R > link.G && link.R > link.B, $"expected a red/pink link, got {link}");
+    }
+
     // ── Mounted view ──
 
     private static void EnsureAppStyles()
@@ -365,15 +386,20 @@ public class AlbumPageTintStrengthTests : IDisposable
             Dispatcher.UIThread.RunJobs();
             var play = view.GetVisualDescendants().OfType<Button>().First(b => b.Classes.Contains("album-header-action"));
             var dots = view.GetVisualDescendants().OfType<PathIcon>().First(i => i.Classes.Contains("album-dots"));
-            var heart = view.GetVisualDescendants().OfType<HeartIcon>().First(h => h.Classes.Contains("album-heart"));
+            var chip = view.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "AlbumOptionsButton");
+            // Owner 12-09: the header heart went; the "…" sits in the artist page's round chip.
+            Assert.DoesNotContain(view.GetVisualDescendants().OfType<HeartIcon>(), h => h.Classes.Contains("album-heart"));
+            Assert.Equal((38d, 38d), (chip.Bounds.Width, chip.Bounds.Height));
+            Assert.Equal(new CornerRadius(19), chip.CornerRadius);
 
-            // Plain page: the accent resources, untouched.
+            // Plain page: the accent resources, untouched; the header dots in the page's text colour.
+            Assert.Equal(((ISolidColorBrush)vm.PageForegroundBrush).Color, ((ISolidColorBrush)dots.Foreground!).Color);
             var accent = (ISolidColorBrush)view.FindResource(Application.Current!.ActualThemeVariant, "AccentButtonBackground")!;
             Assert.Null(vm.BackgroundBrush);
             Assert.Equal(accent.Color, PillFill(play));
 
-            // A tint the accent melts into: the pill, its label, the dots and the heart
-            // take the contrast-checked colours.
+            // A tint the accent melts into: the pill, its label and the dots take the
+            // contrast-checked colours; the chip a wash of the page's text colour.
             vm.ApplyTint(accent.Color);
             Dispatcher.UIThread.RunJobs();
             var page = ((ISolidColorBrush)vm.BackgroundBrush!).Color;
@@ -381,8 +407,14 @@ public class AlbumPageTintStrengthTests : IDisposable
             Assert.Equal(((ISolidColorBrush)vm.TintButtonBackground).Color, fill);
             Assert.Equal(((ISolidColorBrush)vm.TintButtonForeground).Color, ((ISolidColorBrush)play.Foreground!).Color);
             Assert.True(AlbumTintPalette.Contrast(fill, page) >= 3.0, $"pill {fill} on {page}");
-            Assert.Equal(((ISolidColorBrush)vm.TintIconBrush).Color, ((ISolidColorBrush)dots.Foreground!).Color);
-            Assert.Same(vm.TintHeartBrush, heart.OnBrush);
+            // Owner 12-09: the header chip's dots take the page's text colour, not the accent.
+            Assert.Equal(((ISolidColorBrush)vm.PageForegroundBrush).Color, ((ISolidColorBrush)dots.Foreground!).Color);
+            // The song rows' "…" in the page's text colour like the header's (owner 12-09).
+            var rowDots = view.GetVisualDescendants().OfType<PathIcon>().Where(i => i.Classes.Contains("row-dots-icon")).ToList();
+            Assert.NotEmpty(rowDots);
+            Assert.All(rowDots, d => Assert.Equal(((ISolidColorBrush)vm.PageForegroundBrush).Color, ((ISolidColorBrush)d.Foreground!).Color));
+            var wash = PillFill(chip);
+            Assert.Equal(vm.IsLightTint ? Color.Parse("#14000000") : Color.Parse("#1AFFFFFF"), wash);
 
             // The slider moves the page and the pills follow.
             settings.AlbumPageTintStrength = 25;

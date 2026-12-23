@@ -84,6 +84,11 @@
             <Setter Property="IsHitTestVisible" Value="True" />
             <Setter Property="RenderTransform" Value="scale(1)" />
         </Style>
+        <!-- Pressed: the phone's round-button press (MobileStyles), declared after the shown state. -->
+        <Style Selector="Grid#LibraryHeader.editing Button.edit-done:pressed">
+            <Setter Property="Opacity" Value="0.6" />
+            <Setter Property="RenderTransform" Value="scale(0.96)" />
+        </Style>
 
         <!-- Library rows (Apple's Library list): accent icon, name, grey ›, a hairline from the
              name to the edge. Under Edit a round check slides in from the left, the icon and
@@ -141,10 +146,12 @@
         <Style Selector="Panel.lib-row.editing Grid.row-body">
             <Setter Property="Margin" Value="62,0,20,0" />
         </Style>
+        <!-- Apple's Library list size: the glyph at 1:1 (about 21 dp drawn). It was 30 dp on a
+             24 slot (-3 margins), which read heavy next to the 18 dp label; the slot is the same,
+             so the label and the hairline keep their place. -->
         <Style Selector="PathIcon.row-icon">
-            <Setter Property="Width" Value="30" />
-            <Setter Property="Height" Value="30" />
-            <Setter Property="Margin" Value="-3" />
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Height" Value="24" />
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="Foreground" Value="{DynamicResource AccentTextExactBrush}" />
         </Style>
@@ -257,9 +264,18 @@
             <StackPanel Grid.Column="1" Name="HeaderActions" Orientation="Horizontal" Spacing="10">
                 <controls:GlassPanel Name="LibraryActionsGlass" Classes="header-glass" Width="NaN">
                     <StackPanel Orientation="Horizontal" Margin="4,0">
-                        <Button Name="LibraryEditButton" Classes="glass-round" Command="{Binding LibraryRows.EditCommand}"
+                        <!-- Which songs the lists show (All Music, On This Phone, From Computer), on
+                             the glass pop menu; lit, as a list's filter button, while it is not All.
+                             Only with a computer signed in (or its songs still listed). -->
+                        <Button Name="LibrarySourceButton" Classes="glass-round" Classes.on="{Binding Library.IsSourceFiltered}"
+                                Command="{Binding ShowLibrarySourceMenuCommand}"
+                                IsVisible="{Binding Library.CanChooseSource}"
+                                AutomationProperties.Name="{loc:T Mobile.Source.Name}">
+                            <PathIcon Data="{DynamicResource PhFilter}" />
+                        </Button>
+                        <Button Name="LibraryEditButton" Classes="glass-round" AutomationProperties.Name="{loc:T Settings.Edit}" Command="{Binding LibraryRows.EditCommand}"
                                 IsVisible="{Binding Library.HasMusic}">
-                            <PathIcon Data="{DynamicResource PhList}" />
+                            <PathIcon Classes="dir" Data="{DynamicResource PhList}" />
                         </Button>
                         <!-- Add Folder…, Rescan Library and Settings on the glass pop menu (PopMenu). -->
                         <Button Name="LibraryMoreButton" Classes="glass-round" Command="{Binding OpenLibraryMenuCommand}"
@@ -272,8 +288,8 @@
                 <views:ProfileButton Name="LibraryProfile" AvatarPath="{Binding ProfileAvatarPath}"
                                      Command="{Binding OpenSettingsCommand}" VerticalAlignment="Center" />
             </StackPanel>
-            <Button Grid.Column="1" Name="LibraryEditDoneButton" Classes="edit-done" Command="{Binding LibraryRows.DoneCommand}">
-                <PathIcon Data="{DynamicResource PhCheck}" />
+            <Button Grid.Column="1" Name="LibraryEditDoneButton" Classes="edit-done" AutomationProperties.Name="{loc:T Common.Done}" Command="{Binding LibraryRows.DoneCommand}">
+                <PathIcon Data="{DynamicResource PhRoundCheck}" />
             </Button>
         </Grid>
 

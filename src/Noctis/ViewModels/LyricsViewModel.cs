@@ -245,8 +245,19 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     partial void OnIsFullScreenPageActiveChanged(bool value)
     {
         OnPropertyChanged(nameof(IsLyricsFocusActive));
+        OnPropertyChanged(nameof(IsLyricsIslandHidden));
         RefreshFocusDimming();
     }
+
+    /// <summary>GitHub #211: the page hides its player island (Settings ▸ Lyrics ▸ Hide the
+    /// Player Island in Full Screen) — full screen only, so it is back the moment the window
+    /// leaves full screen or the page closes. The progress line stays either way.</summary>
+    public bool IsLyricsIslandHidden => IsFullScreenPageActive && Player.LyricsFullScreenHideIsland;
+
+    /// <summary>Discord (f7uh): the page hides its lyrics and shows the centred player
+    /// (island ⋯ ▸ Lyrics Display ▸ Hide Lyrics), lyrics or not. View-only: the lyrics stay
+    /// loaded and in sync, nothing is searched, and the side panel / mini player ignore it.</summary>
+    public bool IsLyricsHiddenOnPage => Player.LyricsPageHideLyrics;
 
     /// <summary>True while the opt-in fullscreen focus dimming is in effect (fullscreen
     /// lyrics page + Appearance toggle). The page view also anchors the active line
@@ -276,8 +287,21 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     public IEnumerable<LyricLine> ActiveLyricLines =>
         IsSyncTabSelected ? (IEnumerable<LyricLine>)LyricLines : UnsyncedLines;
 
-    partial void OnIsSyncTabSelectedChanged(bool value) =>
+    partial void OnIsSyncTabSelectedChanged(bool value)
+    {
         OnPropertyChanged(nameof(ActiveLyricLines));
+        // Only the Synced tab moves lines, so the switch itself starts and stops the sync timer
+        // (and with it the per-frame word clock). The island menu's Synced / Plain only flipped
+        // the tab: back on Synced after a pause on Plain, the timer stayed off and the sweep
+        // stepped with the 10 Hz position updates; on Plain it kept running for lines nobody sees.
+        if (!value)
+            _lyricsSyncTimer.Stop();
+        else if (_hasSyncedLyrics && IsAnyLyricsSurfaceVisible && _player.State == Models.PlaybackState.Playing)
+        {
+            _lyricsSyncTimer.Start();
+            UpdateWordClockSubscription();
+        }
+    }
 
     [RelayCommand]
     private void ToggleLyricsMode()
@@ -322,7 +346,14 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
     // Every reset/seek of the active line resets the scroll target with it; the early
     // lead is re-derived by the next UpdateActiveLine.
-    partial void OnActiveLineIndexChanged(int value) => ScrollLineIndex = value;
+    partial void OnActiveLineIndexChanged(int value)
+    {
+        if (_scrollFollowsActiveLine) ScrollLineIndex = value;
+    }
+
+    // Off while UpdateActiveLineCore sets the active line: it sets the scroll target itself,
+    // once, right after.
+    private bool _scrollFollowsActiveLine = true;
 
     // Apple Music brightens and un-blurs the incoming line as the list sets off toward
     // it, not when its first word starts — measured: incoming sharpness and brightness
@@ -452,12 +483,13 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     [ObservableProperty] private IBrush _lyricsBtnBgHover = new SolidColorBrush(Color.Parse("#55FFFFFF"));
     [ObservableProperty] private IBrush _lyricsSliderThumb = new SolidColorBrush(Color.Parse("#EEFFFFFF"));
 
-    private void UpdateForegroundsForBackground(IBrush bg)
+    /// <summary>The plain colour of <paramref name="bg"/>: a solid brush's colour, a gradient's
+    /// stops averaged; null for any other brush.</summary>
+    private static Color? PlainColorOf(IBrush? bg)
     {
-        Color bgColor;
-        if (bg is SolidColorBrush scb)
-            bgColor = scb.Color;
-        else if (bg is LinearGradientBrush lgb && lgb.GradientStops.Count > 0)
+        if (bg is ISolidColorBrush scb)
+            return scb.Color;
+        if (bg is LinearGradientBrush lgb && lgb.GradientStops.Count > 0)
         {
             // Average the gradient stops for luminance check
             double avgR = 0, avgG = 0, avgB = 0;
@@ -468,9 +500,14 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 avgB += stop.Color.B;
             }
             int count = lgb.GradientStops.Count;
-            bgColor = Color.FromRgb((byte)(avgR / count), (byte)(avgG / count), (byte)(avgB / count));
+            return Color.FromRgb((byte)(avgR / count), (byte)(avgG / count), (byte)(avgB / count));
         }
-        else
+        return null;
+    }
+
+    private void UpdateForegroundsForBackground(IBrush bg)
+    {
+        if (PlainColorOf(bg) is not { } bgColor)
             return;
 
         // Relative luminance (ITU-R BT.709)
@@ -648,6 +685,11 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private bool _isAutoFollowPaused;
 
+    /// <summary>Settings › Lyrics Page › "Return to the current line automatically": a
+    /// scrolled-away view follows the sung line again after a few seconds (on, the default),
+    /// or stays put until Follow is pressed (off). Set by the app from the settings.</summary>
+    public bool AutoReturnToCurrentLine { get; set; } = true;
+
     /// <summary>Name of the lyrics source currently displayed (e.g. "LRCLIB", "NetEase", "Local").</summary>
     [ObservableProperty]
     private string _lyricsSourceName = string.Empty;
@@ -699,14 +741,27 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// <summary>Opens the Search Lyrics (source picker) dialog; set by MainWindowViewModel.</summary>
     internal Func<LyricsSearchViewModel, Task>? ShowLyricsSearchDialog { get; set; }
 
+    /// <summary>Opens Lyrics Studio on one song (Search Lyrics' Lyrics Studio button, GitHub #317).</summary>
+    internal Func<Track, Task>? OpenLyricsStudio { get; set; }
+
+    /// <summary>GitHub #212: opens the lyrics editor (Edit Info on the song's lyrics) for a
+    /// track; set by MainWindowViewModel to MetadataHelper.OpenLyricsEditor, which calls
+    /// <see cref="OnLyricsEdited"/> after a save.</summary>
+    internal Func<Track, Task>? OpenLyricsEditor { get; set; }
+
     public LyricsViewModel(PlayerViewModel player, ILrcLibService lrcLib, INetEaseService netEase, IMetadataService metadata, IPersistenceService persistence, ILibraryService library)
     {
         _timeline = new LyricsTimeline(LyricLines, WordLookahead, LyricsLookahead);
         // First handler on the collection, ahead of every view's: a long document's lines are
         // set to rest before any view builds their word layers (see WordLayerWindowMinWords).
         LyricLines.CollectionChanged += (_, _) => OnLyricLinesChangedForWordLayers();
-        // Plugin API 1.5: a lyrics effect says which lines read right to left.
-        LyricLines.CollectionChanged += (_, _) => ApplyLineDirections();
+        // Any change the window did not make itself (a clear, a new song's lines) ends it.
+        LyricLines.CollectionChanged += (_, _) => { if (!_windowUpdating) _windowAll = null; };
+        UnsyncedLines.CollectionChanged += (_, _) => { if (!_windowUpdating) _windowMirrorsUnsynced = false; };
+        // Plugin API 1.5: a lyrics effect says which lines read right to left (without one,
+        // their script does). The plain-text tab's lines follow the same rule.
+        LyricLines.CollectionChanged += (_, _) => ApplyLineDirections(LyricLines);
+        UnsyncedLines.CollectionChanged += (_, _) => ApplyLineDirections(UnsyncedLines);
         Controls.LyricsWordEffect.Changed += OnLyricsWordEffectChanged;
         _player = player;
         _timeline.WordMotion = player.LyricsGlowAndLift;
@@ -740,6 +795,15 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 _lyricsSyncTimer.Stop();
                 return;
             }
+            // The same for a paused or stopped player (a song change while paused, the app
+            // starting with the last song loaded): lines only move while playing, and the
+            // timer woke the UI thread ten times a second for nothing (GitHub #283). The
+            // State handler in OnPlayerPropertyChanged starts it again on play.
+            if (_player.State != Models.PlaybackState.Playing)
+            {
+                _lyricsSyncTimer.Stop();
+                return;
+            }
             if (_hasSyncedLyrics && _player.State == Models.PlaybackState.Playing)
                 UpdateActiveLine(GetPlaybackPosition());
             UpdateWordClockSubscription();
@@ -750,13 +814,38 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         // CollectionChanged), so one hook covers local probes, online results,
         // removals, search failures and the queue-end clear.
         LyricLines.CollectionChanged += (_, _) => UpdateWrittenByCredit();
+        // Positions kept while covered belong to the lines they were sampled for (a track change
+        // or reload under the sheet starts the new lines from where the player is).
+        LyricLines.CollectionChanged += (_, _) =>
+        {
+            if (_replayingHeld) return;
+            _heldPositions.Clear();
+            Models.LyricRowNotifications.Flush();
+        };
         UnsyncedLines.CollectionChanged += (_, _) => UpdateWrittenByCredit();
 
         // Duet files force the lyric column to its full MaxWidth (view-side MinWidth
         // binding) so voice-2 lines right-align against a stable edge; single-voice
         // files keep today's content-hugging layout untouched.
         LyricLines.CollectionChanged += (_, _) =>
-            HasDuetLines = LyricLines.Any(l => l.Voice != LyricVoice.Default);
+            HasDuetLines = AllLyricLines.Any(l => l.Voice != LyricVoice.Default);
+
+        // GitHub #212: Add Lyrics / Edit Lyrics follow what the page shows and which song it is.
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(ShareAvailable))
+                OnPropertyChanged(nameof(EditLyricsLabel));
+            else if (e.PropertyName == nameof(IsPreviewActive))
+                OnPropertyChanged(nameof(CanEditLyrics));
+        };
+        _player.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(PlayerViewModel.CurrentTrack))
+            {
+                OnPropertyChanged(nameof(CanEditLyrics));
+                OnPropertyChanged(nameof(EditLyricsLabel));
+            }
+        };
 
         // Lines arriving is what ends a centred no-lyrics layout (see UpdateNoLyricsCentered).
         LyricLines.CollectionChanged += (_, _) => UpdateNoLyricsCentered();
@@ -778,7 +867,19 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         // during the wheel-scroll pause window left the view parked while every visible
         // line dimmed to opacity 0 (outside the ±9 window around the new active line).
         // The views re-anchor on the resulting IsAutoFollowPaused change.
-        _player.Seeked += (_, _) => IsAutoFollowPaused = false;
+        _player.Seeked += (_, target) =>
+        {
+            IsAutoFollowPaused = false;
+            _windowHeldUntil = 0;
+            // A seek is a new start: the clock anchors on it. Left running, a forward seek under
+            // LyricsPlaybackClock.SnapThresholdMs read as drift and was closed at its 8% slew, so a
+            // line clicked 0.3 s ahead lit seconds late. A drag's release (Seeked arrives after
+            // the debounce) already re-anchored when the slider moved: resetting again would step
+            // the clock back to the target it has since run past.
+            if (target.TotalMilliseconds != _dragTargetMs) _clock.Reset();
+            _dragTargetMs = double.NaN;
+            _seekFloor.Set(target.TotalMilliseconds);
+        };
 
         // React to accent colour changes so the artist/album text recolours live.
         _accentHandler = (_, _) => Dispatcher.UIThread.Post(RefreshAccentForegrounds);
@@ -965,8 +1066,46 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     private void RefreshLyricsForegrounds()
     {
         UpdateForegroundsForBackground(PageTintBrush);
-        OnPropertyChanged(nameof(PageTintBrush));
+        NotifyPageTint();
     }
+
+    private void NotifyPageTint()
+    {
+        OnPropertyChanged(nameof(PageTintBrush));
+        OnPropertyChanged(nameof(PageTintColor));
+        OnPropertyChanged(nameof(IslandBackdropColor));
+    }
+
+    /// <summary>
+    /// True while a video's picture covers the page behind the island (the lyrics background video
+    /// or the music video behind the lyrics, once its first frame shows). Set by LyricsView.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IslandBackdropColor))]
+    private bool _videoCoversPage;
+
+    /// <summary>
+    /// What the video layers show at their least known: their black scrim (#8C000000, LyricsView)
+    /// over a mid-grey frame. The frames change all the time, so the island assumes a neutral page.
+    /// </summary>
+    internal static readonly Color VideoPageColor =
+        AlbumTintPalette.Flatten(Color.FromArgb(0x8C, 0, 0, 0), Color.FromRgb(0x80, 0x80, 0x80));
+
+    /// <summary>
+    /// The page the island lies over (PlaybackBarView.BackdropColor): <see cref="PageTintColor"/>,
+    /// or <see cref="VideoPageColor"/> while a video covers the page. Owner 12-10: over a music
+    /// video, the volume pop-up (opaque with Liquid Glass off) took the cover's colour, a flat
+    /// brown capsule in a grey bar.
+    /// </summary>
+    public Color? IslandBackdropColor => VideoCoversPage ? VideoPageColor : PageTintColor;
+
+    /// <summary>
+    /// <see cref="PageTintBrush"/> as one colour: the backdrop the island on this page checks
+    /// its text against (PlaybackBarView.BackdropColor). Without it the island fell back to the
+    /// theme's page, white on the Light theme, and went dark-on-dark over the dark lyrics
+    /// background (owner 12-08).
+    /// </summary>
+    public Color? PageTintColor => PlainColorOf(PageTintBrush);
 
     /// <summary>The colour the page visibly shows: the scrimmed blurred artwork's average in
     /// artwork mode, else the solid/gradient background. "Tint Whole Window" paints it
@@ -989,9 +1128,9 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         }
     }
 
-    partial void OnFullBackgroundBrushChanged(IBrush value) => OnPropertyChanged(nameof(PageTintBrush));
+    partial void OnFullBackgroundBrushChanged(IBrush value) => NotifyPageTint();
 
-    partial void OnIsColorModeArtworkChanged(bool value) => OnPropertyChanged(nameof(PageTintBrush));
+    partial void OnIsColorModeArtworkChanged(bool value) => NotifyPageTint();
 
     [RelayCommand]
     private void ResumeAutoFollow()
@@ -1042,16 +1181,17 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         await PersistArtworkBackgroundPreferenceAsync(false, gradient: true);
     }
 
+    // Through UpdateSettingsAsync: a plain load-then-save let a Settings save or Reset's
+    // defaults land in between, and the stale copy saved after it undid them.
     private async Task PersistArtworkBackgroundPreferenceAsync(bool showArtwork, bool? gradient = null)
     {
         try
         {
-            var settings = await _persistence.LoadSettingsAsync();
-            if (settings.LyricsShowArtworkBackground == showArtwork
-                && (gradient is null || settings.LyricsBackgroundGradient == gradient)) return;
-            settings.LyricsShowArtworkBackground = showArtwork;
-            if (gradient is { } g) settings.LyricsBackgroundGradient = g;
-            await _persistence.SaveSettingsAsync(settings);
+            await _persistence.UpdateSettingsAsync(settings =>
+            {
+                settings.LyricsShowArtworkBackground = showArtwork;
+                if (gradient is { } g) settings.LyricsBackgroundGradient = g;
+            });
         }
         catch { }
     }
@@ -1107,14 +1247,29 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             }
         }
 
-        // Persist preference
+        // Persist preference (gated, as PersistArtworkBackgroundPreferenceAsync).
+        var savedHex = _selectedColorHex ?? "";
         try
         {
-            var settings = await _persistence.LoadSettingsAsync();
-            settings.LyricsBackgroundColorHex = _selectedColorHex ?? "";
-            await _persistence.SaveSettingsAsync(settings);
+            await _persistence.UpdateSettingsAsync(settings => settings.LyricsBackgroundColorHex = savedHex);
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Settings › Reset: the background back to a fresh install's (the artwork, Auto colours).
+    /// The reset wrote the defaults to settings.json, but this view-model read them once at
+    /// start, so a chosen colour stayed on the lyrics page until the next launch.
+    /// </summary>
+    public void ResetBackgroundToDefault()
+    {
+        IsColorModeArtwork = true;
+        IsColorModeSolid = false;
+        IsColorModeGradient = false;
+        _selectedColorHex = null;
+        ActiveSwatchKey = "";
+        ResetForegroundsToDefault();
+        UpdateAdaptiveBackground(_player.AlbumArt);
     }
 
     private async Task LoadSavedBackgroundColorAsync()
@@ -1213,6 +1368,33 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// <summary>Sets the action to navigate to the current track's album.</summary>
     public void SetViewAlbumAction(Action<Track> action) => _viewAlbumAction = action;
 
+    private Action<string>? _openGenreAction;
+
+    /// <summary>Sets the action to open a genre's page (the facts line's genre links).</summary>
+    public void SetOpenGenreAction(Action<string> action) => _openGenreAction = action;
+
+    /// <summary>The facts line's genres, one link each, like the album page's (11-23 feedback:
+    /// the genre was plain text here).</summary>
+    [ObservableProperty] private IReadOnlyList<ArtistTokenItem> _genreTokens = Array.Empty<ArtistTokenItem>();
+
+    [ObservableProperty] private bool _hasGenreTokens;
+
+    /// <summary>True when the facts line has a year after the genres.</summary>
+    [ObservableProperty] private bool _hasHeaderFacts;
+
+    [RelayCommand]
+    private void OpenGenre(string? genre)
+    {
+        if (!string.IsNullOrWhiteSpace(genre))
+            _openGenreAction?.Invoke(genre);
+    }
+
+    internal static ArtistTokenItem[] BuildGenreTokens(string? genre)
+    {
+        var genres = Track.SplitGenres(genre);
+        return genres.Select((g, i) => new ArtistTokenItem(g, i == genres.Length - 1, " · ")).ToArray();
+    }
+
     [RelayCommand]
     private void ViewArtist()
     {
@@ -1233,9 +1415,6 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// <summary>True when the credit splits into more than one artist (per-artist links shown).</summary>
     [ObservableProperty] private bool _hasMultipleArtists;
 
-    /// <summary>The album's track count across all discs, falling back to the tag's per-disc total.</summary>
-    [ObservableProperty] private int _albumTrackCount;
-
     [RelayCommand]
     private void ViewArtistNamed(string? name)
     {
@@ -1246,24 +1425,20 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     private void RefreshHeaderCredits()
     {
         var track = _player.CurrentTrack;
-        var tokens = BuildArtistTokens(track?.Artist);
+        var tokens = BuildArtistTokens(track?.ArtistCreditDisplay);
         ArtistTokens = tokens;
         HasMultipleArtists = tokens.Length > 1;
-        AlbumTrackCount = track is null ? 0 : ResolveAlbumTrackCount(track, _library.GetAlbumById(track.AlbumId));
+        var genres = BuildGenreTokens(track?.Genre);
+        if (!genres.SequenceEqual(GenreTokens))
+            GenreTokens = genres;
+        HasGenreTokens = genres.Length > 0;
+        // The facts are the year alone since owner 12-09 (the track count went).
+        HasHeaderFacts = track is not null && track.DisplayYear > 0;
     }
 
-    /// <summary>Splits a credit with the library's configured separators (Settings → Library).</summary>
-    internal static ArtistTokenItem[] BuildArtistTokens(string? artist)
-    {
-        if (string.IsNullOrWhiteSpace(artist)) return Array.Empty<ArtistTokenItem>();
-        var names = Track.ParseArtistTokens(artist);
-        if (names.Length == 0) names = new[] { artist.Trim() };
-        return names.Select((n, i) => new ArtistTokenItem(n, IsLast: i == names.Length - 1)).ToArray();
-    }
-
-    /// <summary>The album's grouped count (every disc) when the library knows it, else the tag's per-disc total.</summary>
-    internal static int ResolveAlbumTrackCount(Track track, Album? album)
-        => album is { TrackCount: > 0 } ? album.TrackCount : track.TrackCount;
+    /// <summary>Splits the shown credit (<see cref="Track.ArtistCreditDisplay"/>) with the library's
+    /// configured separators (Settings → Library), keeping its separators as written.</summary>
+    internal static ArtistTokenItem[] BuildArtistTokens(string? shown) => ArtistTokenItem.FromCredit(shown);
 
     [RelayCommand]
     private void ViewAlbum()
@@ -1286,6 +1461,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
         DebugLogger.Info(DebugLogger.Category.Lyrics, "SearchLyrics", $"artist={track.Artist}, title={track.Title}");
         var generation = ++_searchGeneration;
+        _searchedOnline.Add(track.Id);
         IsSearching = true;
         ShowSearchButton = false;
         SearchFailedMessage = string.Empty;
@@ -1353,6 +1529,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             // genuine miss, with no hint that the providers are disabled in Settings.
             if (tasks.Count == 0 && extraSources.Count == 0)
             {
+                // The settings read is awaited: another song may have loaded its lyrics since.
+                if (generation != _searchGeneration) return;
                 LyricLines.Clear();
                 UnsyncedLines.Clear();
                 SearchFailedMessage = Localization.Loc.T("Lyrics.ProvidersOff");
@@ -1376,7 +1554,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             {
                 try
                 {
-                    var result = await FetchFromLrcLibAsync(_lrcLib, artist, title, duration, CancellationToken.None);
+                    var result = await FetchFromLrcLibAsync(_lrcLib, artist, title, duration, CancellationToken.None, track.AlbumArtist);
                     if (result is { Instrumental: true })
                     {
                         // The exact match says this track is instrumental — that is an
@@ -1595,8 +1773,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// <summary>LRCLIB's lookup for one track (<see cref="LrcLibLookup.FetchAsync"/>, shared
     /// with the phone).</summary>
     internal static Task<LrcLibResult?> FetchFromLrcLibAsync(
-        ILrcLibService lrcLib, string artist, string title, double duration, CancellationToken ct) =>
-        LrcLibLookup.FetchAsync(lrcLib, artist, title, duration, ct);
+        ILrcLibService lrcLib, string artist, string title, double duration, CancellationToken ct, string? albumArtist = null) =>
+        LrcLibLookup.FetchAsync(lrcLib, artist, title, duration, ct, albumArtist);
 
     /// <summary>One extra source's search, time-boxed by <see cref="ExtraSourceTimeout"/>; a source
     /// that runs past it throws <see cref="LyricsProviderException"/> like any other failure.</summary>
@@ -1687,16 +1865,83 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
     // ── Search Lyrics with a source picker (issue #113) ──
 
+    // ── Add / edit the song's lyrics by hand (GitHub #212) ──
+    // Lyrics could already be typed or pasted in Edit Info's lyrics tabs, but nothing on the
+    // lyrics page led there: its ⋯ ▸ Lyrics menu had Search / Save / Share / Mark / Remove
+    // only, Edit Info opened on Details with a song's empty Plain Lyrics box switched off, and
+    // LRC could only come in by Import file. The page now offers Add Lyrics (no lyrics shown)
+    // or Edit Lyrics, opening Edit Info on the lyrics themselves.
+
+    /// <summary>The song on the page is a file whose lyrics can be written (not a stream, not a Studio preview).</summary>
+    public bool CanEditLyrics => _player.CurrentTrack is { IsRemoteStream: false } track
+                                 && !string.IsNullOrWhiteSpace(track.FilePath) && !IsPreviewActive;
+
+    /// <summary>"Add Lyrics" while the page shows none, else "Edit Lyrics".</summary>
+    public string EditLyricsLabel => Localization.Loc.T(ShareAvailable ? "Lyrics.EditLyrics" : "Lyrics.AddLyrics");
+
+    [RelayCommand]
+    private async Task EditLyrics()
+    {
+        if (!CanEditLyrics || OpenLyricsEditor == null || _player.CurrentTrack is not { } track) return;
+        await OpenLyricsEditor(track);
+    }
+
+    /// <summary>
+    /// The lyrics editor saved <paramref name="track"/>'s lyrics: show them now, not when the
+    /// library's re-index gets round to LibraryUpdated. A song marked as having no lyrics
+    /// that now has some loses the mark (it would hide them).
+    /// </summary>
+    public void OnLyricsEdited(Track track)
+    {
+        var hasLyrics = !string.IsNullOrWhiteSpace(track.SyncedLyrics) || !string.IsNullOrWhiteSpace(track.Lyrics);
+        if (hasLyrics && track.NoLyrics) SetNoLyricsMark(track, false);
+        if (_currentTrack is not { } current || current.Id != track.Id) return;
+        ReloadCurrentLyrics(current);
+    }
+
     /// <summary>Opens the Search Lyrics dialog for the track on the page.</summary>
     [RelayCommand]
     private async Task OpenLyricsSearch()
     {
-        if (_currentTrack == null || ShowLyricsSearchDialog == null) return;
-        var search = CreateLyricsSearchViewModel(_currentTrack);
+        if (_currentTrack == null) return;
+        await OpenLyricsSearchForTrackAsync(_currentTrack);
+    }
+
+    /// <summary>
+    /// Search Lyrics for <paramref name="track"/>, which need not be the song on the page: a pick
+    /// is saved for that song (<see cref="ApplySearchedLyrics"/>). GitHub #208: a song menu's
+    /// Search Lyrics on a song that isn't playing opens this, not the lyrics page, which always
+    /// shows the playing song.
+    /// </summary>
+    public async Task OpenLyricsSearchForTrackAsync(Track track)
+    {
+        if (ShowLyricsSearchDialog == null) return;
+        var search = CreateLyricsSearchViewModel(track);
         // Auto runs straight away, so the dialog opens on results rather than an empty list.
         _ = search.SearchAsync();
         await ShowLyricsSearchDialog(search);
     }
+
+    /// <summary>
+    /// Song menus' Search Lyrics (every page's, and the player island's ⋯ › Lyrics). For the
+    /// player's song: <paramref name="showLyricsPage"/> (which leaves an open page alone) and
+    /// <see cref="SearchLyricsForTrack"/>. For any other song (GitHub #208): the Search Lyrics
+    /// dialog for that song alone. The lyrics page follows the player, so opening it for another
+    /// song showed the playing song's page with the other song's lyrics loaded into it.
+    /// </summary>
+    public void SearchLyricsFromSongMenu(Track track, Action showLyricsPage)
+    {
+        if (!IsPlayerTrack(track))
+        {
+            _ = OpenLyricsSearchForTrackAsync(track);
+            return;
+        }
+        showLyricsPage();
+        SearchLyricsForTrack(track);
+    }
+
+    /// <summary>The song the player is on (playing or paused): the one the lyrics page follows.</summary>
+    public bool IsPlayerTrack(Track track) => _player.CurrentTrack is { } current && current.Id == track.Id;
 
     /// <summary>The source picker for <paramref name="track"/>, searching through this page's providers.</summary>
     internal LyricsSearchViewModel CreateLyricsSearchViewModel(Track track) => new(
@@ -1724,6 +1969,14 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             }
             : null,
         CanOfferLrcRedModel = async () => LrcRed != null && await LrcRedModelAllowedAsync(),
+        // GitHub #212: nothing found that fits — add the lyrics by hand.
+        AddOwnLyrics = OpenLyricsEditor is { } openEditor && !track.IsRemoteStream && !string.IsNullOrWhiteSpace(track.FilePath)
+            ? () => _ = openEditor(track)
+            : null,
+        // GitHub #317: the Studio takes local files only.
+        OpenStudio = OpenLyricsStudio is { } openStudio && track.SourceType == SourceType.Local && !string.IsNullOrWhiteSpace(track.FilePath)
+            ? () => _ = openStudio(track)
+            : null,
     };
 
     private IReadOnlyList<Services.Plugins.PluginLyricsSource> CurrentPluginSources()
@@ -2045,7 +2298,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// </summary>
     internal static string? SyncedToWrite(LrcLibResult result) =>
         (result.HasLyricsfile ? LyricsfileParser.ToElrc(result.Lyricsfile) : null)
-        ?? (string.IsNullOrWhiteSpace(result.SyncedLyrics) ? null : result.SyncedLyrics);
+        // Untimed text in the synced slot is plain lyrics, not synced ones (GitHub #215).
+        ?? (Noctis.Helpers.LyricsTextHelper.ContainsTimestamps(result.SyncedLyrics) ? result.SyncedLyrics : null);
 
     /// <summary>
     /// GitHub #115: saves the online lyrics on the page next to the song, under its name, and
@@ -2092,7 +2346,26 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         return lines.Count == 0 ? null : Services.LyricsStudio.TimedLyricsBuilder.BuildTtml(lines);
     }
 
+    /// <summary>Where a Save Lyrics to File is, for the menu row that started it: it stays open and
+    /// plays "Saved" itself (owner 12-16), instead of a line of text on the page.</summary>
+    internal event Action<LyricsSaveStep, bool>? LyricsSaveStepChanged;
+
+    private bool _savingLyricsToFile;
+
     private async Task SaveLyricsToFileCore(bool asTtml)
+    {
+        // The menu row stays open while it saves: a second click on it is not a second save.
+        if (_savingLyricsToFile) return;
+        _savingLyricsToFile = true;
+        try { await SaveLyricsToFileNow(asTtml); }
+        finally
+        {
+            _savingLyricsToFile = false;
+            LyricsSaveStepChanged?.Invoke(LyricsSaveStep.Ended, asTtml);
+        }
+    }
+
+    private async Task SaveLyricsToFileNow(bool asTtml)
     {
         if (_currentTrack is not { } track || IsPreviewActive) return;
         string synced, plain;
@@ -2137,6 +2410,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 var trash = OperatingSystem.IsWindows() ? "" : "Trash";
                 var message = Localization.Loc.T((changed.Count == 1 ? "Lyrics.SaveReplaceOne" : "Lyrics.SaveReplaceMany") + trash,
                     track.Title, string.Join(Localization.Loc.T("Lyrics.SaveFilesJoin"), changed));
+                LyricsSaveStepChanged?.Invoke(LyricsSaveStep.Asking, asTtml);
                 bool confirmed;
                 try { confirmed = await ConfirmReplaceLyrics(message); } catch { confirmed = false; }
                 if (!confirmed) return;
@@ -2155,14 +2429,18 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             DebugLogger.Info(DebugLogger.Category.Lyrics, "SaveLyricsToFile",
                 $"ttml={asTtml}, target={mode}, written={outcome.SidecarWritten}, tags={outcome.TagsQueued}, replacedForeign={outcome.ReplacedForeignSidecar}, keptForeign={outcome.KeptForeignSidecar}");
 
+            // Before the reload below, which takes the Save items away: the row holds its place for this.
+            var clean = outcome.Saved && !outcome.KeptForeignSidecar;
+            if (clean) LyricsSaveStepChanged?.Invoke(LyricsSaveStep.Saved, asTtml);
+
             // Show what is on disk now; the reload also ends the online state (and the Save item).
+            // The lines saved are the ones on screen: they stay put unless the file reads otherwise.
             if (ReferenceEquals(_currentTrack, track))
-                LoadLyricsForTrack(track);
-            ShowStatusText(
-                outcome.KeptForeignSidecar ? Localization.Loc.T(OperatingSystem.IsWindows() ? "Lyrics.SaveKeptOld" : "Lyrics.SaveKeptOldTrash")
-                : outcome.Saved ? Localization.Loc.T("Lyrics.Saved")
-                : Localization.Loc.T("Lyrics.SaveFailed"),
-                outcome.Saved && !outcome.KeptForeignSidecar ? 3000 : 5000);
+                ReloadSavedLyrics(track);
+            if (!clean)
+                ShowStatusText(
+                    outcome.KeptForeignSidecar ? Localization.Loc.T(OperatingSystem.IsWindows() ? "Lyrics.SaveKeptOld" : "Lyrics.SaveKeptOldTrash")
+                    : Localization.Loc.T("Lyrics.SaveFailed"), 5000);
         }
         catch (Exception ex)
         {
@@ -2205,8 +2483,6 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        var lrcPath = Path.ChangeExtension(trackPath, ".lrc");
-        var elrcPath = Path.ChangeExtension(trackPath, ".elrc");
         var canWriteSidecar = !string.IsNullOrWhiteSpace(synced);
         var isWordLevel = canWriteSidecar && EnhancedLrcParser.ContainsWordTags(synced);
         var lrcText = isWordLevel ? Services.Lyrics.LyricsWriter.LineLevelProjection(synced!) : synced;
@@ -2249,9 +2525,16 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                     return;
                 }
 
-                var sidecarExists = File.Exists(lrcPath);
+                // Settings ▸ Lyrics ▸ Lyrics location (GitHub #302): a file already on disk is
+                // replaced where it is, a new one goes to the chosen place. Writing the new
+                // file to the chosen place while the app's old one stayed elsewhere left two,
+                // and an old .elrc is read before a new .lrc, so the switch reverted.
+                var lrcPath = LyricsSidecarLocator.ForWrite(trackPath, ".lrc");
+                var elrcPath = LyricsSidecarLocator.ForWrite(trackPath, ".elrc");
+                var existingLrcs = LyricsSidecarLocator.CandidatePaths(trackPath, ".lrc").Where(File.Exists).ToList();
+                var sidecarExists = existingLrcs.Count > 0;
                 var replaceAppSidecar = canWriteSidecar && sidecarExists && allowReplaceAppSidecar
-                    && SidecarRegistry.Contains(lrcPath);
+                    && existingLrcs.All(SidecarRegistry.Contains);
                 // An explicit switch on a song whose page already showed a file the probe reads
                 // before .lrc — a .lyricsfile, a .ttml, or the user's own .elrc — must not write
                 // here: the new files stayed hidden under it, cluttered the folder, and the track
@@ -2294,6 +2577,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                     return;
                 }
 
+                LyricsSidecarLocator.EnsureDirectory(lrcPath);
                 File.WriteAllText(lrcPath, NormalizeLyricsForLrc(lrcText!), new UTF8Encoding(false));
                 SidecarRegistry.Add(lrcPath);
 
@@ -2305,6 +2589,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 {
                     if (!elrcExists || (allowReplaceAppSidecar && elrcIsOurs))
                     {
+                        LyricsSidecarLocator.EnsureDirectory(elrcPath);
                         File.WriteAllText(elrcPath, NormalizeLyricsForLrc(synced!), new UTF8Encoding(false));
                         SidecarRegistry.Add(elrcPath);
                     }
@@ -2357,11 +2642,11 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// .ttml, or an .elrc this app didn't write (the app's own .elrc is replaced along with the .lrc).</summary>
     private static bool HigherSidecarHidesLrc(string trackPath)
     {
-        if (File.Exists(Path.ChangeExtension(trackPath, ".lyricsfile"))
-            || File.Exists(Path.ChangeExtension(trackPath, ".ttml")))
+        if (LyricsSidecarLocator.CandidatePaths(trackPath, ".lyricsfile").Any(File.Exists)
+            || LyricsSidecarLocator.CandidatePaths(trackPath, ".ttml").Any(File.Exists))
             return true;
-        var elrcPath = Path.ChangeExtension(trackPath, ".elrc");
-        return File.Exists(elrcPath) && !SidecarRegistry.Contains(elrcPath);
+        return LyricsSidecarLocator.CandidatePaths(trackPath, ".elrc")
+            .Any(p => File.Exists(p) && !SidecarRegistry.Contains(p));
     }
 
     // Sidecars this app created itself. RemoveLyrics deletes only these, so a user's
@@ -2504,8 +2789,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                     // user-owned — Remove would then never touch it again.
                     // .ttml: Lyrics Studio's "Also save as TTML" writes one, read before the rest.
                     foreach (var ext in new[] { ".ttml", ".elrc", ".lrc" })
+                    foreach (var lrcPath in LyricsSidecarLocator.CandidatePaths(trackPath, ext))
                     {
-                        var lrcPath = Path.ChangeExtension(trackPath, ext);
                         if (!SidecarRegistry.Contains(lrcPath)) continue;
                         if (!File.Exists(lrcPath) || TrashSidecarFile(lrcPath))
                             SidecarRegistry.Remove(lrcPath);
@@ -2527,6 +2812,11 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         // Track and re-displays what was just removed.
         track.Lyrics = string.Empty;
         track.SyncedLyrics = string.Empty;
+
+        // The lane can be slow (writes queued ahead, the Recycle Bin): when the next song took
+        // the page meanwhile, the lines on screen are its own and stay. Resetting here wiped them
+        // and showed Search Lyrics on a song that has lyrics.
+        if (!ReferenceEquals(_currentTrack, track)) return;
 
         // Reset state
         _currentOnlineResult = null;
@@ -2562,6 +2852,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Probe source of a song marked as having no lyrics: nothing is read for it.</summary>
     private const string NoLyricsSource = "NoLyrics";
+
+    /// <summary>Probe source of a song whose lyrics only say it is instrumental (GitHub #236:
+    /// LRCGET's "[au: instrumental]" file for an LRCLIB instrumental): shown as one, no lookup.</summary>
+    internal const string InstrumentalSource = "Instrumental";
 
     /// <summary>
     /// Marks the song on the page as having no lyrics (an instrumental): no automatic lookup
@@ -2719,19 +3013,133 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         if (lines.Count == 0) return;
         // A probe still in flight (an earlier reload) must not land over these lines.
         ++_searchGeneration;
+        // The lines that were lit keep word-sweep state of their own: they are always rebuilt.
+        _previewRelit = new HashSet<LyricLine>(_timeline.ActiveLines);
         _timeline.Reset();
         ActiveLineIndex = -1;
-        ApplyLocalLyricsResult(current, new LocalLyricsProbe(lines, null, PreviewSource, FromCache: false));
+        try { ApplyLocalLyricsResult(current, new LocalLyricsProbe(lines, null, PreviewSource, FromCache: false)); }
+        finally { _previewRelit = null; }
+    }
+
+    // Set while UpdatePreview applies new text: ShowLines swaps only the lines that changed.
+    private HashSet<LyricLine>? _previewRelit;
+
+    /// <summary>
+    /// GitHub #237: every tap or nudge in the Studio sends the whole review here, and replacing
+    /// every line rebuilt every line's word cells in each open lyrics view (~100 MB and most of a
+    /// second per view for 40 word-timed lines; the Studio froze 2-5 s per tap, and taps queued
+    /// during the freeze all read one stale position). A tap changes one line: only the lines
+    /// whose content differs are replaced. False (rebuild all) when the shape changed or most did.
+    /// </summary>
+    private bool PatchPreviewLines(List<LyricLine> shown)
+    {
+        if (_previewRelit is not { } relit || shown.Count != LyricLines.Count) return false;
+        var changed = new List<int>();
+        for (var i = 0; i < shown.Count; i++)
+        {
+            var old = LyricLines[i];
+            if (relit.Contains(old) || !SamePreviewLine(old, shown[i], _previewReloadLoose)) changed.Add(i);
+        }
+        if (changed.Count * 2 > shown.Count) return false;
+        foreach (var i in changed) LyricLines[i] = shown[i];
+        return true;
+    }
+
+    // Set while the reload after a saved preview applies the file's lines: with "Also save as TTML"
+    // the lyrics page reads the .ttml, whose lines differ from the preview's (parsed as ELRC) only
+    // in the soft line wrap the LRC parser puts in long lines. Owner 11-26 follow-up: every line was
+    // rebuilt again for that (2 s, ~1 GB in LyricsStudioSavePerfTests).
+    private bool _previewReloadLoose;
+
+    private static bool SamePreviewLine(LyricLine a, LyricLine b, bool wrapInsensitive = false) =>
+        a.Timestamp == b.Timestamp && a.EndTimestamp == b.EndTimestamp
+        && (a.Text == b.Text || wrapInsensitive && SameWords(a.Text, b.Text)) && a.Voice == b.Voice
+        && a.IsIntroPlaceholder == b.IsIntroPlaceholder && a.IsInterlude == b.IsInterlude && a.IsBackgroundOnly == b.IsBackgroundOnly
+        && a.BlankLineBefore == b.BlankLineBefore && a.BlankLineAfter == b.BlankLineAfter
+        && a.Translation == b.Translation && a.Transliteration == b.Transliteration
+        && a.BackgroundEndTimestamp == b.BackgroundEndTimestamp && a.TransliterationEndTimestamp == b.TransliterationEndTimestamp
+        && SameWords(a.Words, b.Words) && SameWords(a.BackgroundWords, b.BackgroundWords)
+        && SameWords(a.TransliterationWords, b.TransliterationWords);
+
+    /// <summary>The same words, however the text is wrapped or spaced.</summary>
+    private static bool SameWords(string? a, string? b) =>
+        (a ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .SequenceEqual((b ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    /// <summary>The line on screen and the one a file saved from it reads as: the same to the eye and
+    /// the ear. A .ttml has no soft wraps and no space after a line's last word, and each parser
+    /// cuts times its own way (39.16 s read as 39.1599999), so texts compare by their words and
+    /// times within a millisecond.</summary>
+    private static bool SameSavedLine(LyricLine a, LyricLine b) =>
+        Near(a.Timestamp, b.Timestamp) && Near(LastEnd(a), LastEnd(b))
+        && SameWords(a.Text, b.Text) && a.Voice == b.Voice
+        && a.IsIntroPlaceholder == b.IsIntroPlaceholder && a.IsInterlude == b.IsInterlude && a.IsBackgroundOnly == b.IsBackgroundOnly
+        && a.BlankLineBefore == b.BlankLineBefore && a.BlankLineAfter == b.BlankLineAfter
+        && a.Translation == b.Translation && a.Transliteration == b.Transliteration
+        && Near(a.BackgroundEndTimestamp, b.BackgroundEndTimestamp) && Near(a.TransliterationEndTimestamp, b.TransliterationEndTimestamp)
+        && SameSavedWords(a.Words, b.Words) && SameSavedWords(a.BackgroundWords, b.BackgroundWords)
+        && SameSavedWords(a.TransliterationWords, b.TransliterationWords);
+
+    /// <summary>A .ttml's line lasts until its backing vocals end, an .elrc's until its own words do.</summary>
+    private static TimeSpan? LastEnd(LyricLine l) =>
+        l.BackgroundEndTimestamp is { } back && (l.EndTimestamp is not { } end || back > end) ? back : l.EndTimestamp;
+
+    private static bool Near(TimeSpan? a, TimeSpan? b) =>
+        a is { } x && b is { } y ? Math.Abs((x - y).TotalMilliseconds) < 1 : a is null && b is null;
+
+    private static bool SameSavedWords(IReadOnlyList<WordTiming>? a, IReadOnlyList<WordTiming>? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            WordTiming x = a[i], y = b[i];
+            var last = i == a.Count - 1;
+            if ((last ? x.Text.TrimEnd() != y.Text.TrimEnd() : x.Text != y.Text) || !Near(x.Start, y.Start) || !Near(x.End, y.End)
+                || x.IsEmphasis != y.IsEmphasis || x.IsLastInLine != y.IsLastInLine
+                || (x.Syllables?.Count ?? 0) != (y.Syllables?.Count ?? 0))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool SameWords(IReadOnlyList<WordTiming>? a, IReadOnlyList<WordTiming>? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            WordTiming x = a[i], y = b[i];
+            if (x.Text != y.Text || x.Start != y.Start || x.End != y.End || x.IsEmphasis != y.IsEmphasis
+                || x.HeldDurationMs != y.HeldDurationMs || x.IsLastInLine != y.IsLastInLine
+                || x.SweepLeadIn != y.SweepLeadIn || x.SweepTrailOut != y.SweepTrailOut
+                || !(x.Syllables ?? []).SequenceEqual(y.Syllables ?? []))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Drops the preview; if it was for the loaded track, its real lyrics reload.</summary>
     public void ClearPreview()
     {
         var previewTrackId = _previewTrackId;
+        var previewShown = IsPreviewActive;
+        // Lit before the reload resets the timeline: those lines are always rebuilt (UpdatePreview's rule).
+        var lit = previewShown ? new HashSet<LyricLine>(_timeline.ActiveLines) : null;
         DropPreview();
         if (previewTrackId != null && _currentTrack is { } current && current.Id == previewTrackId)
+        {
             LoadLyricsForTrack(current);
+            // Owner 11-26: Save in the Studio froze the app 1-4 s. Save drops the preview, and the
+            // reload of the file just written replaced every line on screen, so each open lyrics
+            // view rebuilt every word cell (~1 GB, 4.5 s in LyricsStudioSavePerfTests) for the
+            // very lines the preview showed. The reload swaps only the lines that differ.
+            if (lit is not null) _previewReload = (_searchGeneration, lit);
+        }
     }
+
+    /// <summary>Set by <see cref="ClearPreview"/>: the reload of this generation patches the preview's lines in place.</summary>
+    private (int Generation, HashSet<LyricLine> Lit)? _previewReload;
 
     private void DropPreview()
     {
@@ -2759,8 +3167,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             catch { /* probe failures already surface via the load path */ }
             if (generation != _searchGeneration) return; // another track took over
 
-            // If no local lyrics were found, trigger online search automatically
-            if (ShowSearchButton)
+            // If no local lyrics were found, trigger online search automatically — once. A song the
+            // page already searched online (the automatic download included) gets the dialog, as
+            // the island's search button gives it: repeating the empty search showed nothing (GitHub #221).
+            if (ShowSearchButton && !_searchedOnline.Contains(track.Id))
                 SearchLyricsCommand.Execute(null);
             else if (!IsSearching)
                 await OpenLyricsSearchCommand.ExecuteAsync(null);
@@ -2811,12 +3221,12 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 LrcParser.InsertInterludePlaceholders(parsedLines);
             }
 
-            List<LyricLine> synced = parsedLines;
+            List<LyricLine> synced = WindowFor(parsedLines);
             FillLyricCollections(
-                () => LyricLines.ReplaceAll(synced),
+                () => ShowLines(synced),
                 () =>
                 {
-                    if (!string.IsNullOrWhiteSpace(plainForUnsync))
+                    if (!string.IsNullOrWhiteSpace(plainForUnsync) && !IsLyricsWindowed)
                         PopulateUnsyncedFromPlainText(plainForUnsync);
                     else
                         PopulateUnsyncedLines(synced);
@@ -2831,9 +3241,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 var wrapped = LrcParser.SoftWrap(line);
                 rendered.Add(new LyricLine { Text = wrapped, IsActive = true });
             }
+            var shown = WindowFor(rendered);
             FillLyricCollections(
-                () => LyricLines.ReplaceAll(rendered),
-                () => UnsyncedLines.ReplaceAll(rendered.Select(r => new LyricLine { Text = r.Text, IsActive = true })));
+                () => ShowLines(shown),
+                () => PopulatePlainCopies(shown));
         }
         else
         {
@@ -2939,7 +3350,18 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             if (_currentTrack != null)
                 _currentTrack.PropertyChanged -= OnCurrentTrackPropertyChanged;
 
-            LoadLyricsForTrack(track);
+            // Repeat One (or the playing song picked again) starts the same song over: its
+            // lyrics are already on the page, so they stay (no fade out and in, the source
+            // and the alternate stay offered) and only go back to where the song is.
+            if (ReferenceEquals(track, _currentTrack) && _localProbeTask.IsCompleted && !IsSearching
+                && (LyricLines.Count > 0 || UnsyncedLines.Count > 0))
+            {
+                IsAutoFollowPaused = false;
+                _windowHeldUntil = 0;
+                RefreshActiveLyricPosition();
+            }
+            else
+                LoadLyricsForTrack(track);
             RequestAdaptiveBackground();
 
             // Subscribe to new track's IsFavorite changes for metadata heart
@@ -2961,24 +3383,29 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             OnPropertyChanged(nameof(ShowMetadataFavoriteHeart));
     }
 
+    /// <summary>Re-reads the page's song's lyrics (files first, as on any load) and restarts the sync timer.</summary>
+    private void ReloadCurrentLyrics(Track track)
+    {
+        LoadLyricsForTrack(track);
+
+        if (_hasSyncedLyrics && IsSyncTabSelected && _player.State == Models.PlaybackState.Playing)
+            _lyricsSyncTimer.Start();
+        else
+            _lyricsSyncTimer.Stop();
+    }
+
     private void OnLibraryUpdated(object? sender, EventArgs e)
     {
         Dispatcher.UIThread.Post(() =>
         {
+            using var timing = UiStallWatchdog.Measure("LyricsLibraryUpdate");
             RefreshHeaderCredits(); // the album's grouped track count can change with a scan
             if (_currentTrack == null) return;
 
             // Reload lyrics only if the track's lyrics content actually changed
             if (_currentTrack.Lyrics != _loadedLyrics ||
                 _currentTrack.SyncedLyrics != _loadedSyncedLyrics)
-            {
-                LoadLyricsForTrack(_currentTrack);
-
-                if (_hasSyncedLyrics && IsSyncTabSelected && _player.State == Models.PlaybackState.Playing)
-                    _lyricsSyncTimer.Start();
-                else
-                    _lyricsSyncTimer.Stop();
-            }
+                ReloadCurrentLyrics(_currentTrack);
 
             // A metadata edit can change Composer without touching the lyrics text —
             // the collection hooks never fire then, so refresh the credit directly.
@@ -3044,7 +3471,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     private void OnPlayerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(PlayerViewModel.CurrentTrack))
+        {
             RefreshHeaderCredits();
+            _seekFloor.Clear(); // the last seek was in another song
+        }
 
         if (e.PropertyName is nameof(PlayerViewModel.CurrentTrack) or nameof(PlayerViewModel.LyricsCenterWhenNoLyrics))
             UpdateNoLyricsCentered();
@@ -3081,14 +3511,35 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             SearchFailedMessage = string.Empty;
         }
 
+        // The timeline being dragged (or clicked): its release commits a seek to this position,
+        // but the player's Seeked comes only after the seek debounce. Anchor and floor the clock
+        // here so the first frames after the release do not take the output latency off the
+        // target and light the line above the one dropped on.
+        if (e.PropertyName == nameof(PlayerViewModel.Position) && _player.IsSeeking)
+        {
+            _clock.Reset();
+            _dragTargetMs = _player.Position.TotalMilliseconds;
+            _seekFloor.Set(_dragTargetMs);
+        }
+
         // Manage the sync timer based on playback state changes.
         // Only run the timer when synced tab is active.
         if (e.PropertyName == nameof(PlayerViewModel.State))
         {
+            // Play after a pause: the paused page showed the raw position, and the clock restarts
+            // the output latency behind it, so a line starting at the pause point gave way to the
+            // line above for that long. Held at the paused position until the clock passes it,
+            // as after a seek (at most the latency).
+            if (_player.State == Models.PlaybackState.Playing)
+                _seekFloor.SetIfNone(_player.Position.TotalMilliseconds);
             if (_player.State == Models.PlaybackState.Playing && _hasSyncedLyrics && IsSyncTabSelected)
                 _lyricsSyncTimer.Start();
             else
                 _lyricsSyncTimer.Stop();
+            // Positions kept under the sheet while playing are replayed once it stops.
+            if ((_heldPositions.Count > 0 || Models.LyricRowNotifications.HasPending)
+                && _player.State != Models.PlaybackState.Playing)
+                UpdateActiveLine(GetPlaybackPosition());
         }
         // Also update on Position PropertyChanged — but ONLY when the timer is NOT
         // running. This catches the final position at end-of-track (when playback
@@ -3110,6 +3561,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             OnPropertyChanged(nameof(IsLyricsFocusActive));
             RefreshFocusDimming();
         }
+        else if (e.PropertyName == nameof(PlayerViewModel.LyricsFullScreenHideIsland))
+            OnPropertyChanged(nameof(IsLyricsIslandHidden));
+        else if (e.PropertyName == nameof(PlayerViewModel.LyricsPageHideLyrics))
+            OnPropertyChanged(nameof(IsLyricsHiddenOnPage));
         // Glow & lift flipped: the running lines settle (off) or pick it up next frame (on).
         else if (e.PropertyName == nameof(PlayerViewModel.LyricsGlowAndLift))
         {
@@ -3123,6 +3578,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         else if (e.PropertyName == nameof(PlayerViewModel.LyricsAutoDownload))
         {
             MaybeAutoDownloadLyrics();
+        }
+        else if (e.PropertyName is nameof(PlayerViewModel.LyricsUpgradePlain) or nameof(PlayerViewModel.LyricsUpgradeLineSynced))
+        {
+            MaybeUpgradePlainLyrics();
         }
         // Word-joining flipped: it changes how the sidecar is parsed, not how it is
         // drawn, so the current track has to go back through the load path.
@@ -3208,6 +3667,130 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             _previewTrackId == track.Id ? _previewText : null);
     }
 
+    /// <summary>
+    /// The reload after Save Lyrics to File (owner 12-16: the whole lyrics column went blank for a
+    /// moment after a save of the very lines on screen). The save, remove and source state ends up
+    /// as after <see cref="LoadLyricsForTrack"/>, but the files are read first, without the fade:
+    /// when they read as the lines shown, those lines stay (no fade, no rebuild, the active line,
+    /// word sweep and scroll untouched); otherwise the page reloads as before.
+    /// </summary>
+    private void ReloadSavedLyrics(Track track)
+    {
+        if (IsLyricsWindowed || IsPreviewActive || LyricLines.Count == 0)
+        {
+            LoadLyricsForTrack(track);
+            return;
+        }
+        DebugLogger.Info(DebugLogger.Category.Lyrics, "ReloadSavedLyrics", $"title={track.Title}, id={track.Id}");
+        ResetLrcRedSync(cancel: _lrcRedSyncTrackId is { } syncing && syncing != track.Id);
+        _currentOnlineResult = null;
+        _alternateOnlineResult = null;
+        _alternateSource = null;
+        _lrcRedModelResult = null;
+        ShowSearchButton = false;
+        SearchFailedMessage = string.Empty;
+        IsSearching = false;
+        CanSaveToFile = false;
+        CanSaveTtmlToFile = false;
+        _localSyncedForSave = null;
+        CanRemoveLyrics = false;
+        IsMarkedNoLyrics = false;
+        SaveStatusText = string.Empty;
+        HasAlternateLyrics = false;
+        LyricsSourceName = string.Empty;
+        AlternateLyricsLabel = string.Empty;
+        var generation = ++_searchGeneration;
+        _localProbeTask = ReloadSavedLyricsAsync(track, generation);
+    }
+
+    private async Task ReloadSavedLyricsAsync(Track track, int generation)
+    {
+        var joinSplitWords = _player.LyricsJoinSplitWords;
+        var uiLanguage = Localization.Loc.Instance.Culture.Name;
+        string loadedLyrics = string.Empty, loadedSyncedLyrics = string.Empty;
+        var probe = await Task.Run(() =>
+        {
+            loadedLyrics = track.Lyrics;
+            loadedSyncedLyrics = track.SyncedLyrics;
+            return track.NoLyrics
+                ? new LocalLyricsProbe(null, null, NoLyricsSource, FromCache: false)
+                : ProbeLocalLyricSources(track, joinSplitWords, uiLanguage);
+        });
+        if (generation != _searchGeneration) return;
+
+        var applied = new TaskCompletionSource();
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                if (generation != _searchGeneration) return;
+                if (KeepLinesOnScreen(track, probe))
+                {
+                    _loadedLyrics = loadedLyrics;
+                    _loadedSyncedLyrics = loadedSyncedLyrics;
+                    DebugLogger.Info(DebugLogger.Category.Lyrics, "ReloadSavedLyrics:Kept", $"source={probe.Source}");
+                    MaybeUpgradePlainLyrics();
+                }
+                else
+                {
+                    DebugLogger.Info(DebugLogger.Category.Lyrics, "ReloadSavedLyrics:Differs", $"source={probe.Source}");
+                    LoadLyricsForTrack(track);
+                }
+            }
+            finally
+            {
+                applied.SetResult();
+            }
+        });
+        await applied.Task;
+    }
+
+    /// <summary>
+    /// Takes a probe whose lines are the ones on screen (<see cref="SameSavedLine"/>, after the
+    /// same intro and interlude dots <see cref="ApplyLocalLyricsResult"/> adds) by setting only
+    /// the state <see cref="ApplyLocalLyricsResult"/> sets beside its lines; false (nothing
+    /// changed) when the lines differ. The Plain tab's rows are refreshed when they differ and are
+    /// not the ones on screen.
+    /// </summary>
+    private bool KeepLinesOnScreen(Track track, LocalLyricsProbe probe)
+    {
+        if (probe.Lines is not { Count: > 0 } lines || probe.Source == PreviewSource || IsLyricsWindowed) return false;
+        var synced = lines.Any(l => l.IsSynced);
+        if (synced != _hasSyncedLyrics || LyricsLineWindow.IsWindowed(lines.Count)) return false;
+        if (synced)
+        {
+            LrcParser.InsertIntroPlaceholderIfNeeded(lines);
+            LrcParser.InsertInterludePlaceholders(lines);
+        }
+        else
+        {
+            foreach (var line in lines) line.IsActive = true;
+        }
+        if (lines.Count != LyricLines.Count) return false;
+        for (var i = 0; i < lines.Count; i++)
+            if (!SameSavedLine(LyricLines[i], lines[i])) return false;
+
+        var rows = !string.IsNullOrWhiteSpace(probe.UnsyncedPlain) ? PlainTextRows(probe.UnsyncedPlain) : UnsyncedRows(lines);
+        var sameRows = rows.Count == UnsyncedLines.Count;
+        for (var i = 0; sameRows && i < rows.Count; i++)
+        {
+            LyricLine a = rows[i], b = UnsyncedLines[i];
+            sameRows = SameWords(a.Text, b.Text) && a.Translation == b.Translation && a.Transliteration == b.Transliteration;
+        }
+        if (!sameRows)
+        {
+            if (!IsSyncTabSelected) return false;
+            UnsyncedLines.ReplaceAll(rows);
+        }
+
+        LastAppliedSource = probe.Source;
+        IsPreviewActive = false;
+        LyricsSourceName = string.Empty;
+        if (probe.FromCache) CanRemoveLyrics = true;
+        OfferTtmlSave(track, synced ? probe.SyncedText : null);
+        return true;
+    }
+
     // Completes only after the probe result has been APPLIED on the UI thread —
     // not merely posted — so ShowSearchButton is trustworthy after awaiting it.
     private Task _localProbeTask = Task.CompletedTask;
@@ -3243,14 +3826,18 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         }
 
         var probeClock = System.Diagnostics.Stopwatch.StartNew();
+        string loadedLyrics = string.Empty, loadedSyncedLyrics = string.Empty;
         var probe = await Task.Run(() =>
         {
             // Track lyrics are store-backed and lazy: the first touch is a small
-            // disk read, so capture the change-detection baselines here, off the
+            // disk read, so read the change-detection baselines here, off the
             // UI thread, instead of in LoadLyricsForTrack (this also warms the
             // store's LRU for the UI-thread reads in ApplyLocalLyricsResult).
-            _loadedLyrics = track.Lyrics;
-            _loadedSyncedLyrics = track.SyncedLyrics;
+            // They are taken on the UI thread with the result, by the current load only:
+            // a slow read for the previous song finishing last left its text as the
+            // baseline, and the next library update "saw a change" and reloaded.
+            loadedLyrics = track.Lyrics;
+            loadedSyncedLyrics = track.SyncedLyrics;
             // A Lyrics Studio preview outranks every real source; it goes through the
             // same parser as an .elrc/.lrc sidecar, so it renders exactly as saved would.
             if (previewText != null)
@@ -3280,13 +3867,21 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             {
                 if (generation == _searchGeneration)
                 {
+                    _loadedLyrics = loadedLyrics;
+                    _loadedSyncedLyrics = loadedSyncedLyrics;
                     // Developer Mode timing (same channel as LocalProbe above): the
                     // synchronous swap, then the wait until the layout pass that
                     // realizes the new line controls has run — Loaded-priority work
                     // runs after layout. Off → no stopwatch, no extra post.
                     var swapClock = DebugLogger.IsEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
-                    ApplyLocalLyricsResult(track, probe);
+                    var reload = _previewReload is { } r && r.Generation == generation ? r.Lit : null;
+                    _previewReload = null;
+                    _previewRelit = reload;
+                    _previewReloadLoose = reload is not null;
+                    try { ApplyLocalLyricsResult(track, probe); }
+                    finally { _previewRelit = null; _previewReloadLoose = false; }
                     LyricsSwapped?.Invoke(this, EventArgs.Empty);
+                    MaybeUpgradePlainLyrics();
                     if (swapClock != null)
                     {
                         var swapMs = swapClock.ElapsedMilliseconds;
@@ -3349,6 +3944,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             var sidecarElrc = TryReadSidecar(track.FilePath, new[] { ".elrc", ".ELRC", ".Elrc" });
             if (sidecarElrc != null)
             {
+                if (LyricsSearchSelector.IsInstrumentalPlaceholder(sidecarElrc)) return InstrumentalProbe;
                 var lines = ParseLrcContent(sidecarElrc);
                 if (lines.Count > 0)
                     return new LocalLyricsProbe(lines, null, "Sidecar:Elrc", FromCache: false, sidecarElrc);
@@ -3362,6 +3958,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             var sidecarLrc = TryReadSidecar(track.FilePath, new[] { ".lrc", ".LRC", ".Lrc" });
             if (sidecarLrc != null)
             {
+                if (LyricsSearchSelector.IsInstrumentalPlaceholder(sidecarLrc)) return InstrumentalProbe;
                 var lines = ParseLrcContent(sidecarLrc);
                 if (lines.Count > 0)
                     return new LocalLyricsProbe(lines, null, "Sidecar:Lrc", FromCache: false, sidecarLrc);
@@ -3373,6 +3970,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         // or lyrics saved for the song since.
         var hasSyncedField = !string.IsNullOrWhiteSpace(track.SyncedLyrics);
         var hasPlainField = !string.IsNullOrWhiteSpace(track.Lyrics);
+        if (LyricsSearchSelector.IsInstrumentalPlaceholder(hasSyncedField ? track.SyncedLyrics : track.Lyrics))
+            return InstrumentalProbe;
         // A whole TTML document as the song's lyrics text (pasted into a tagger's lyrics field,
         // GitHub #132) is Apple's timed lyrics, not words to print: it showed as its markup.
         if (!hasSyncedField && ProbeTtmlText(track.Lyrics, joinSplitWords, uiLanguage) is { } ttmlField)
@@ -3401,6 +4000,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             var cachedLrc = TryReadCacheFile(track.Id, ".lrc");
             if (cachedLrc != null)
             {
+                if (LyricsSearchSelector.IsInstrumentalPlaceholder(cachedLrc)) return InstrumentalProbe;
                 if (cachedLrc.Contains('[') && LrcParser.ContainsTimestamp(cachedLrc))
                 {
                     var lines = ParseLrcContent(cachedLrc);
@@ -3426,6 +4026,9 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         if (track.SourceType != SourceType.Local || string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
         var embedded = EmbeddedLyrics.ReadFile(path);
         if (embedded.IsEmpty) return null;
+        if (LyricsSearchSelector.IsInstrumentalPlaceholder(!string.IsNullOrWhiteSpace(embedded.TimedText) ? embedded.TimedText
+                : string.IsNullOrWhiteSpace(rowPlain) ? embedded.PlainText : null))
+            return InstrumentalProbe;
 
         if (string.IsNullOrWhiteSpace(rowPlain) && ProbeTtmlText(embedded.Text, joinSplitWords, uiLanguage) is { } ttml)
             return ttml;
@@ -3461,8 +4064,14 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             TtmlParser.ToLrc(text, joinSplitWords, uiLanguage));
     }
 
+    private static readonly LocalLyricsProbe InstrumentalProbe = new(null, null, InstrumentalSource, FromCache: false);
+
+    /// <summary>Where the lines last applied came from ("Sidecar:Elrc", "Preview"…; tests).</summary>
+    internal string? LastAppliedSource { get; private set; }
+
     private void ApplyLocalLyricsResult(Track track, LocalLyricsProbe probe)
     {
+        LastAppliedSource = probe.Source;
         IsPreviewActive = probe.Source == PreviewSource;
         if (probe.Lines != null && probe.Lines.Count > 0)
         {
@@ -3483,13 +4092,13 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 LrcParser.InsertInterludePlaceholders(probe.Lines);
             }
 
-            List<LyricLine> synced = probe.Lines;
+            List<LyricLine> synced = WindowFor(probe.Lines);
             var unsyncedPlain = probe.UnsyncedPlain;
             FillLyricCollections(
-                () => LyricLines.ReplaceAll(synced),
+                () => ShowLines(synced),
                 () =>
                 {
-                    if (!string.IsNullOrWhiteSpace(unsyncedPlain))
+                    if (!string.IsNullOrWhiteSpace(unsyncedPlain) && !IsLyricsWindowed)
                         PopulateUnsyncedFromPlainText(unsyncedPlain);
                     else
                         PopulateUnsyncedLines(synced);
@@ -3521,9 +4130,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             var rendered = new List<LyricLine>(split.Length);
             foreach (var line in split)
                 rendered.Add(new LyricLine { Text = LrcParser.SoftWrap(line), IsActive = true });
+            var shown = WindowFor(rendered);
             FillLyricCollections(
-                () => LyricLines.ReplaceAll(rendered),
-                () => UnsyncedLines.ReplaceAll(rendered.Select(r => new LyricLine { Text = r.Text, IsActive = true })));
+                () => ShowLines(shown),
+                () => PopulatePlainCopies(shown));
             LyricsSourceName = string.Empty;
             CanRemoveLyrics = true;
             RefreshActiveLyricPosition();
@@ -3540,6 +4150,20 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             IsMarkedNoLyrics = true;
             AutoSelectTab();
             RefreshActiveLyricPosition();
+            return;
+        }
+        if (probe.Source == InstrumentalSource)
+        {
+            // GitHub #236: its lyrics only say it is instrumental. Shown as LRCLIB's own
+            // instrumental answer is (search pill + "This track is instrumental."), and the
+            // automatic download skips it this session.
+            DebugLogger.Info(DebugLogger.Category.Lyrics, "Instrumental", $"title={track.Title}");
+            _autoDownloadTried.Add(track.Id);
+            SearchFailedMessage = Localization.Loc.T("Lyrics.Instrumental");
+            ShowSearchButton = true;
+            AutoSelectTab();
+            RefreshActiveLyricPosition();
+            UpdateNoLyricsCentered();
             return;
         }
         DebugLogger.Warn(DebugLogger.Category.Lyrics, "NoLyricsFound", $"title={track.Title}, artist={track.Artist}");
@@ -3564,6 +4188,9 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     // online is not searched again every time its lyrics are opened.
     private readonly HashSet<Guid> _autoDownloadTried = new();
 
+    // Songs the page's own online search (SearchLyrics) ran for this session, found or not.
+    private readonly HashSet<Guid> _searchedOnline = new();
+
     /// <summary>
     /// Settings ▸ Lyrics ▸ "Automatically download lyrics" (GitHub #135): when a lyrics view is
     /// open on a song for which nothing was found — no lyrics file, nothing in its tags, nothing
@@ -3579,6 +4206,62 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         if (!_autoDownloadTried.Add(track.Id)) return;
         DebugLogger.Info(DebugLogger.Category.Lyrics, "AutoDownload", $"title={track.Title}");
         SearchLyricsCommand.Execute(null);
+    }
+
+    /// <summary>
+    /// GitHub #194: looks up the preferred synced lyrics for a song and saves them only when a
+    /// synced find is richer than what it has (the bulk lookup, <see cref="Services.Lyrics.ILyricsBulkService"/>
+    /// with SyncedOnly); true when something was saved. Set by MainWindowViewModel.
+    /// </summary>
+    internal Func<Track, CancellationToken, Task<bool>>? UpgradePlainLyrics { get; set; }
+
+    // Songs the plain-lyrics upgrade already looked up this session (the bulk ledger spaces
+    // lookups out across sessions too).
+    private readonly HashSet<Guid> _upgradeTried = new();
+
+    /// <summary>
+    /// Settings ▸ Lyrics ▸ "Upgrade plain lyrics" (GitHub #194): when a lyrics view shows a song's
+    /// own plain lyrics (tags, store or a lyrics file) and the preferred type is synced, look for
+    /// synced lyrics in the background. A synced find is saved per "Save lyrics to" and the page
+    /// reloads onto it; no find, a plain find or a failure leaves the plain lyrics as they are.
+    /// GitHub #326: with "To word-synced" (<see cref="PlayerViewModel.LyricsUpgradeLineSynced"/>, word-synced
+    /// preferred) the song's own line-synced lyrics are looked up too; only a word-synced find replaces them.
+    /// </summary>
+    private void MaybeUpgradePlainLyrics()
+    {
+        if (!_player.LyricsUpgradePlain || UpgradePlainLyrics is not { } upgrade || !IsAnyLyricsSurfaceVisible) return;
+        var preferred = LyricsSaveOptions.ParsePreferredType(_player.LyricsPreferredType);
+        if (preferred == Models.LyricsPreferredType.Plain) return;
+        if (_currentTrack is not { } track || track.NoLyrics) return;
+        var lineToWord = _hasSyncedLyrics && _player.LyricsUpgradeLineSynced
+                         && preferred == Models.LyricsPreferredType.WordSynced && !LyricLines.Any(l => l.HasWords);
+        // Only plain (or, above, line-synced) lyrics on screen that came from the song itself, not from an
+        // online search (that search already picked the richest answer) or a Lyrics Studio preview.
+        if ((_hasSyncedLyrics && !lineToWord) || ShowSearchButton || IsSearching || IsPreviewActive || _currentOnlineResult != null) return;
+        if (LyricLines.Count == 0 && UnsyncedLines.Count == 0) return;
+        if (track.SourceType != SourceType.Local || string.IsNullOrWhiteSpace(track.FilePath)) return;
+        if (!_upgradeTried.Add(track.Id)) return;
+        DebugLogger.Info(DebugLogger.Category.Lyrics, "UpgradePlain", $"title={track.Title}");
+        _ = RunPlainUpgradeAsync(track, upgrade);
+    }
+
+    private async Task RunPlainUpgradeAsync(Track track, Func<Track, CancellationToken, Task<bool>> upgrade)
+    {
+        bool saved;
+        try { saved = await upgrade(track, CancellationToken.None); }
+        catch (Exception ex)
+        {
+            DebugLogger.Warn(DebugLogger.Category.Lyrics, "UpgradePlain:Failed", $"{track.Title}: {ex.Message}");
+            return;
+        }
+        DebugLogger.Info(DebugLogger.Category.Lyrics, "UpgradePlain:Done", $"title={track.Title}, saved={saved}");
+        if (!saved) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            // Still this song, and nothing newer took over the page: show what was saved.
+            if (_currentTrack?.Id == track.Id && !IsSearching && !IsPreviewActive && _currentOnlineResult == null)
+                LoadLyricsForTrack(track);
+        });
     }
 
     /// <summary>Applies embedded SyncedLyrics / Lyrics tags to the collections (in-memory, no I/O).</summary>
@@ -3620,22 +4303,24 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             }
 
             syncedLines = parsedLines;
-            fillUnsynced = () => PopulateUnsyncedLines(parsedLines);
+            fillUnsynced = () => PopulateUnsyncedLines(syncedLines);
         }
 
         if (hasPlainField && !plainIsActuallyLrc)
         {
-            var split = LrcParser.SplitPlain(track.Lyrics);
             if (!hasSyncedField)
             {
+                var split = LrcParser.SplitPlain(track.Lyrics);
                 var rendered = new List<LyricLine>(split.Length);
                 foreach (var line in split)
                     rendered.Add(new LyricLine { Text = LrcParser.SoftWrap(line), IsActive = true });
                 syncedLines = rendered;
-                fillUnsynced = () => UnsyncedLines.ReplaceAll(rendered.Select(r => new LyricLine { Text = r.Text, IsActive = true }));
+                fillUnsynced = () => PopulatePlainCopies(syncedLines);
             }
             else
             {
+                // The Plain tab of synced lyrics shows the separate plain text, up to a list's worth.
+                var split = LrcParser.SplitPlain(track.Lyrics, LrcParser.ListMaxLines);
                 var unsynced = new List<LyricLine>(split.Length);
                 foreach (var line in split)
                     unsynced.Add(new LyricLine { Text = LrcParser.SoftWrap(line), IsActive = true });
@@ -3643,8 +4328,19 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             }
         }
 
+        if (syncedLines != null)
+        {
+            syncedLines = WindowFor(syncedLines);
+            // A window's Plain tab mirrors the window, whatever the plain text would have been.
+            if (IsLyricsWindowed)
+            {
+                var shown = syncedLines;
+                fillUnsynced = () => PopulateUnsyncedLines(shown);
+            }
+        }
+
         FillLyricCollections(
-            () => { if (syncedLines != null) LyricLines.ReplaceAll(syncedLines); },
+            () => { if (syncedLines != null) ShowLines(syncedLines); },
             () => fillUnsynced?.Invoke());
         LyricsSourceName = string.Empty;
         RefreshActiveLyricPosition();
@@ -3653,11 +4349,11 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// <summary>Reads the first matching sidecar file for a track; returns null on any failure or no match.</summary>
     private static string? TryReadSidecar(string trackFilePath, string[] extensions)
     {
-        var dir = Path.GetDirectoryName(trackFilePath);
         var nameWithoutExt = Path.GetFileNameWithoutExtension(trackFilePath);
-        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(nameWithoutExt)) return null;
+        if (string.IsNullOrEmpty(nameWithoutExt)) return null;
 
         foreach (var ext in extensions)
+        foreach (var dir in LyricsSidecarLocator.SearchDirectories(trackFilePath))
         {
             var path = Path.Combine(dir, nameWithoutExt + ext);
             if (File.Exists(path))
@@ -3691,11 +4387,26 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
     private void PopulateUnsyncedLines(List<LyricLine> sourceLyrics)
     {
+        if (IsLyricsWindowed)
+        {
+            ShowUnsyncedMirror(sourceLyrics);
+            return;
+        }
+        UnsyncedLines.ReplaceAll(UnsyncedRows(sourceLyrics));
+    }
+
+    /// <summary>The Plain tab's rows for synced <paramref name="sourceLyrics"/> (not windowed).</summary>
+    private static List<LyricLine> UnsyncedRows(List<LyricLine> sourceLyrics)
+    {
         var batch = new List<LyricLine>(sourceLyrics.Count);
         foreach (var line in sourceLyrics)
         {
             // Skip the "..." intro / interlude placeholders
             if (line.IsIntroPlaceholder || line.Timestamp == TimeSpan.Zero && line.Text == "...") continue;
+            // An empty timed line in the source is a verse break: a blank row, as plain lyrics
+            // keep theirs (GitHub #284).
+            if (line.BlankLineBefore.HasValue && batch.Count > 0)
+                batch.Add(new LyricLine { IsActive = true });
             // The romanization / translation layers (TTML, or LRC lines sharing a timestamp —
             // GitHub #116) are the user's text too; the Plain tab renders them as static rows.
             batch.Add(new LyricLine
@@ -3706,17 +4417,29 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                 IsActive = true,
             });
         }
-        UnsyncedLines.ReplaceAll(batch);
+        return batch;
     }
 
-    /// <summary>Populates the Unsync tab from a Lyricsfile's `plain` block (preserves blank-line spacing).</summary>
-    private void PopulateUnsyncedFromPlainText(string plain)
+    /// <summary>Plain lyrics on both tabs: the Plain tab gets copies of the lines shown.</summary>
+    private void PopulatePlainCopies(List<LyricLine> shown)
     {
-        var split = LrcParser.SplitPlain(plain);
+        if (IsLyricsWindowed)
+            ShowUnsyncedMirror(shown);
+        else
+            UnsyncedLines.ReplaceAll(shown.Select(r => new LyricLine { Text = r.Text, IsActive = true }));
+    }
+
+    /// <summary>Populates the Unsync tab from a Lyricsfile's `plain` block (preserves blank-line
+    /// spacing), up to a list's worth of lines (a window's Plain tab mirrors the window instead).</summary>
+    private void PopulateUnsyncedFromPlainText(string plain) => UnsyncedLines.ReplaceAll(PlainTextRows(plain));
+
+    private static List<LyricLine> PlainTextRows(string plain)
+    {
+        var split = LrcParser.SplitPlain(plain, LrcParser.ListMaxLines);
         var batch = new List<LyricLine>(split.Length);
         foreach (var line in split)
             batch.Add(new LyricLine { Text = LrcParser.SoftWrap(line), IsActive = true });
-        UnsyncedLines.ReplaceAll(batch);
+        return batch;
     }
 
     /// <summary>
@@ -3789,20 +4512,69 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task ShareLyrics()
     {
+        AppSettings? settings = null;
+        try { settings = await _persistence.LoadSettingsAsync(); }
+        catch (Exception ex)
+        {
+            DebugLogger.Log(DebugLogger.Category.Lyrics, DebugLogger.Level.Warn,
+                "Share lyrics settings load failed", ex.Message);
+        }
+        if (BuildShareViewModel(settings ?? new AppSettings()) is { } vm)
+            await Views.LyricShareDialog.ShowAsync(vm);
+    }
+
+    /// <summary>Where the share dialog was left per song this session (Follow playback off).</summary>
+    private readonly LyricShareSpots _shareSpots = new();
+
+    /// <summary>
+    /// The share dialog's view model for the current song, opened as the user left it: Follow
+    /// playback and the watermark as remembered in <paramref name="settings"/>, and with
+    /// following off, the lines picked when it last closed on this song (<see cref="LyricShareSpots"/>).
+    /// Null when there is nothing to share. Internal for tests.
+    /// </summary>
+    internal LyricShareViewModel? BuildShareViewModel(AppSettings settings)
+    {
         var track = _player.CurrentTrack;
-        if (track == null) return;
+        if (track == null) return null;
+
+        // The song's whole lyrics, to remember lines by their place in it (windowed lyrics hand
+        // the dialog only a stretch around playback), and to see whether they changed since.
+        bool hasSynced = LyricLines.Count > 0 && LyricLines.Any(l => l.Timestamp.HasValue);
+        IReadOnlyList<LyricLine> whole = IsLyricsWindowed ? AllLyricLines
+            : hasSynced ? LyricLines : UnsyncedLines;
+        var key = LyricShareSpots.KeyOf(track);
+        long fingerprint = LyricShareSpots.Fingerprint(whole);
+        var spot = _shareSpots.Get(key, fingerprint);
 
         // Prefer the synced lines whenever they carry timestamps so the share dialog's
         // playback-sync (follow-along) works, even if the plain tab is currently showing.
-        bool hasSynced = LyricLines.Count > 0 && LyricLines.Any(l => l.Timestamp.HasValue);
-        var source = hasSynced ? (IEnumerable<LyricLine>)LyricLines : UnsyncedLines;
-        var shareable = source
-            .Where(l => !l.IsIntroPlaceholder && !string.IsNullOrWhiteSpace(l.Text))
-            .ToList();
-        if (shareable.Count == 0) return;
+        // Windowed lyrics: the lines around playback, not the window alone nor all of them
+        // (ShareSourceLines); around the remembered lines when they are picked again.
+        bool restoring = spot != null && !(settings.ShareLyricsFollowPlayback && hasSynced);
+        var (start, shown) = IsLyricsWindowed
+            ? ShareSourceWindow(restoring ? (spot![0] + spot[^1]) / 2 : null)
+            : (0, (IReadOnlyList<LyricLine>)(hasSynced ? LyricLines : UnsyncedLines));
+        var shareable = new List<LyricLine>();
+        var wholeIndex = new List<int>();
+        for (int i = 0; i < shown.Count; i++)
+        {
+            var l = shown[i];
+            if (l.IsIntroPlaceholder || string.IsNullOrWhiteSpace(l.Text)) continue;
+            shareable.Add(l);
+            wholeIndex.Add(start + i);
+        }
+        if (shareable.Count == 0) return null;
 
         int preselect = _timeline.ActiveLine is { } active ? shareable.IndexOf(active) : 0;
         if (preselect < 0) preselect = 0;
+
+        // Every remembered line has to be in this list, or none is picked again.
+        List<int>? restore = null;
+        if (restoring)
+        {
+            restore = spot!.Select(w => wholeIndex.IndexOf(w)).ToList();
+            if (restore.Any(i => i < 0)) restore = null;
+        }
 
         var vm = new LyricShareViewModel(
             track,
@@ -3811,8 +4583,22 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             _player,
             shareable.Select(l => l.Words).ToList(),
             shareable.Select(l => l.EndTimestamp).ToList(),
-            preselect);
-        await Views.LyricShareDialog.ShowAsync(vm);
+            preselect,
+            sources: shareable,
+            open: new LyricShareOpenState
+            {
+                FollowPlayback = settings.ShareLyricsFollowPlayback,
+                RestoreSelection = restore,
+            });
+
+        // On close: following off keeps the spot for the next open of this song; following on
+        // (or nothing picked) has none to keep.
+        vm.Closed += () =>
+        {
+            if (vm.SyncEnabled) { _shareSpots.Forget(key); return; }
+            _shareSpots.Set(key, fingerprint, vm.SelectedIndices.Select(i => wholeIndex[i]).ToArray());
+        };
+        return vm;
     }
 
     /// <summary>
@@ -3859,7 +4645,8 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     {
         if (!_hasSyncedLyrics || LyricLines.Count == 0) return null;
 
-        var lines = LyricLines
+        // Every line, not the window: the editor's save writes the whole file back.
+        var lines = AllLyricLines
             .Where(l => !string.IsNullOrWhiteSpace(l.Text) && l.Text != "...")
             .ToList();
 
@@ -3984,10 +4771,34 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
 
     private void UpdateActiveLine(TimeSpan position)
     {
+        if (HoldWhileCovered(position)) return;
+        // Windowed lyrics (a long transcript): bring the window to playback first, so the
+        // timeline below resolves the line in it. Ordinary lyrics skip straight through.
+        if (_windowAll == null)
+        {
+            UpdateActiveLineCore(position);
+            return;
+        }
+        var lyricsPosition = position - LyricsOffset;
+        var moved = MaybeMoveWindowForPlayback(lyricsPosition < TimeSpan.Zero ? TimeSpan.Zero : lyricsPosition);
+        try
+        {
+            UpdateActiveLineCore(position);
+        }
+        finally
+        {
+            if (moved) LyricsWindowMoved?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void UpdateActiveLineCore(TimeSpan position)
+    {
         // Every caller passes the audio position; the track's lyrics offset (GitHub #102)
         // moves the lyrics, not the audio, so read the timeline that much behind it.
         position -= LyricsOffset;
         if (position < TimeSpan.Zero) position = TimeSpan.Zero;
+        _rendererClockMs = position.TotalMilliseconds;
+        _rendererClockAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var step = _timeline.Update(position);
         // The set also changes without a line change: an overlapping (duet) line that
         // stays lit under the active one finishes, so the ramp re-centres on what's left.
@@ -4004,13 +4815,41 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
                   (step.ActiveLine?.Timestamp is { } ts ? $" (line starts {ts.TotalMilliseconds:0}ms)" : "") + lit
                 : $"lit set [{string.Join(",", _timeline.ActiveIndices)}] at {position.TotalMilliseconds:0}ms (active {step.ActiveIndex})");
         }
-        ActiveLineIndex = step.ActiveIndex;
+        if (step.LineChanged) _lastLineChangeTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The scroll target is set once. Set through the active line first, a line starting
+        // while the one before it is still sung pointed the list at itself and then back at
+        // the earlier line in the same tick: the views started a glide and pulled the list
+        // back a millisecond later.
+        _scrollFollowsActiveLine = false;
+        try { ActiveLineIndex = step.ActiveIndex; }
+        finally { _scrollFollowsActiveLine = true; }
         ScrollLineIndex = _timeline.Lead(position, ScrollLead);
         UpdateLineOpacities(step.ActiveIndex);
         UpdateWordClockSubscription();
     }
 
     private static readonly TimeSpan ScrollLead = TimeSpan.FromMilliseconds(Helpers.LineMotion.ScrollLeadMs);
+
+    // Plugin API 1.8: the position plugin lyrics renderers draw from (LyricsLineFrame.PositionMs).
+    private double _rendererClockMs;
+    private long _rendererClockAt;
+
+    /// <summary>
+    /// The lyrics position (offset applied, as <see cref="LyricsTimeline"/> last saw it), carried
+    /// forward at the playback rate since then while playing, so a plugin renderer reads a smooth
+    /// value every frame between the timeline's updates (every frame of the word clock, or every
+    /// 100 ms of the line timer). Never more than half a second ahead of the last update. Reading
+    /// it changes nothing.
+    /// </summary>
+    internal double LyricsClockMs
+    {
+        get
+        {
+            if (_player.State != Models.PlaybackState.Playing || _rendererClockAt == 0) return _rendererClockMs;
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_rendererClockAt).TotalMilliseconds;
+            return _rendererClockMs + Math.Min(elapsed, 500) * _player.PlaybackRate;
+        }
+    }
 
     /// <summary>
     /// Continuous playback clock for the sweep and line engine. The raw position
@@ -4044,9 +4883,24 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         }
 
         var nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        var estimate = _clock.Sample(raw.TotalMilliseconds, nowMs) - _player.OutputLatency.TotalMilliseconds;
+        _clock.Rate = _player.PlaybackRate;
+        var latencyMs = _player.OutputLatency.TotalMilliseconds;
+        var estimate = _clock.Sample(raw.TotalMilliseconds, nowMs) - latencyMs;
+        // Right after a seek (or Play after one made while paused) the clock starts at the
+        // target, so with the latency taken off its first samples fell before it: a clicked
+        // line lit the line above it for a few frames, then itself (owner's log: seek to
+        // 73300 ms, "active 0→2 at 73200ms", 2→3 36 ms later). Nothing before the target plays
+        // after the seek, so hold at it until the clock has passed it, which takes at most the
+        // latency. A floor further ahead than that is not this seek's: the player moved since.
+        estimate = _seekFloor.Apply(estimate, latencyMs);
         return TimeSpan.FromMilliseconds(Math.Max(0, estimate));
     }
+
+    // Where the last committed seek went, until the clock has passed it (shared with the phone).
+    private readonly LyricsSeekFloor _seekFloor = new();
+
+    // Where the timeline drag last put the position (ms) until its Seeked arrives; NaN when none.
+    private double _dragTargetMs = double.NaN;
 
     /// <summary>
     /// Starts a RequestAnimationFrame loop on the main window while a word-synced
@@ -4100,17 +4954,137 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
         _visibleLyricsSurfaces = Math.Max(0, _visibleLyricsSurfaces + (visible ? 1 : -1));
         if (_visibleLyricsSurfaces == 0)
             _lyricsSyncTimer.Stop();
-        else if (_hasSyncedLyrics && _player.State == Models.PlaybackState.Playing)
+        else if (_hasSyncedLyrics && IsSyncTabSelected && _player.State == Models.PlaybackState.Playing)
             _lyricsSyncTimer.Start();
-        // A lyrics view opening on a song already found to have none.
-        if (visible) MaybeAutoDownloadLyrics();
+        // A lyrics view opening on a song already found to have none (or plain ones only).
+        if (visible)
+        {
+            MaybeAutoDownloadLyrics();
+            MaybeUpgradePlainLyrics();
+        }
     }
 
     private bool IsAnyLyricsSurfaceVisible => _visibleLyricsSurfaces > 0;
 
+    // ── Covered surfaces (owner 11-30) ──
+    // The Settings sheet can show a still copy of the main window over the lyrics page or panel
+    // (BlurredBackdrop, SheetCover). While EVERY visible lyrics surface is covered, nothing of the
+    // sweep or the line changes can be seen: the word clock stops and the line engine's row
+    // updates wait (HoldWhileCovered). The sync timer keeps running and keeps the positions it
+    // sampled; the moment any surface can be seen again they are replayed in order, so the rows
+    // end exactly where they would have been. Coverage is asked of the surfaces each time
+    // (a check each registers with its visibility), never stored here, so it cannot stick.
+
+    private readonly List<Func<bool>> _surfaceCoverChecks = new();
+    private readonly List<TimeSpan> _heldPositions = new();
+    private bool _replayingHeld;
+
+    /// <summary>
+    /// <see cref="SetLyricsSurfaceVisible(bool)"/> for a surface the Settings sheet can cover:
+    /// <paramref name="isCovered"/> tells, when asked, whether it is covered right now. Pass the
+    /// same delegate when it goes away.
+    /// </summary>
+    public void SetLyricsSurfaceVisible(bool visible, Func<bool> isCovered)
+    {
+        if (visible) _surfaceCoverChecks.Add(isCovered);
+        else _surfaceCoverChecks.Remove(isCovered);
+        SetLyricsSurfaceVisible(visible);
+        RefreshSurfaceCover();
+    }
+
+    /// <summary>True while lyrics surfaces are visible and every one of them is covered. A surface
+    /// that registered no check (the mini player) is never covered.</summary>
+    internal bool AllLyricsSurfacesCovered =>
+        _visibleLyricsSurfaces > 0
+        && _surfaceCoverChecks.Count >= _visibleLyricsSurfaces
+        && _surfaceCoverChecks.TrueForAll(static check => check());
+
+    /// <summary>A surface's coverage may have changed: catch up now if one can be seen again.</summary>
+    public void RefreshSurfaceCover()
+    {
+        if ((_heldPositions.Count > 0 || Models.LyricRowNotifications.HasPending) && !AllLyricsSurfacesCovered)
+            UpdateActiveLine(GetPlaybackPosition());
+        UpdateWordClockSubscription();
+    }
+
+    /// <summary>True while the positions kept under the sheet are being replayed: the line changes
+    /// raised meanwhile are steps of the catch-up, not motion to follow.</summary>
+    internal bool IsCatchingUpFromCover => _replayingHeld;
+
+    /// <summary>Test hook: positions waiting for the replay.</summary>
+    internal int HeldPositionCount => _heldPositions.Count;
+
+    /// <summary>Test hook: one sync-timer tick at <paramref name="position"/> (the tick reads the
+    /// player's clock; tests pass the sample so two runs see the same positions).</summary>
+    internal void SyncTickForTests(TimeSpan position)
+    {
+        if (_hasSyncedLyrics && _player.State == Models.PlaybackState.Playing)
+            UpdateActiveLine(position);
+        UpdateWordClockSubscription();
+    }
+
+    /// <summary>Test hook: whether the per-frame word clock would run.</summary>
+    internal bool WantsWordClockForTests => WantsWordClock;
+
+    /// <summary>Test hook: the position the sync timer's tick would read now.</summary>
+    internal TimeSpan PlaybackPositionForTests => GetPlaybackPosition();
+
+    /// <summary>
+    /// While playing with every lyrics surface covered: keeps <paramref name="position"/> for later
+    /// and says the line engine should not run now. Otherwise replays what was kept, oldest first
+    /// (the same calls the sync timer would have made), and lets the caller go on.
+    /// </summary>
+    private bool HoldWhileCovered(TimeSpan position)
+    {
+        if (_replayingHeld) return false;
+        if (_player.State == Models.PlaybackState.Playing && AllLyricsSurfacesCovered)
+        {
+            _heldPositions.Add(position);
+            // Run the engine on what is kept every so often, its row changes kept unannounced:
+            // the catch-up when the sheet lifts then costs at most this many samples plus one
+            // announcement per changed row property, however long Settings stayed open.
+            if (_heldPositions.Count >= HeldChunk) ReplayHeld(announce: false);
+            return true;
+        }
+        if (_heldPositions.Count == 0 && !Models.LyricRowNotifications.HasPending) return false;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        ReplayHeld(announce: true);
+        LastCatchUpMsForTests = sw.Elapsed.TotalMilliseconds;
+        // The views skipped the line changes of the replay (IsCatchingUpFromCover): one glide from
+        // where the list stopped to where it belongs, not one per line that passed.
+        OnPropertyChanged(nameof(ScrollLineIndex));
+        return false;
+    }
+
+    /// <summary>Samples kept before the engine runs on them while still covered (30 s at 10 a second).</summary>
+    internal const int HeldChunk = 300;
+
+    /// <summary>Replays the kept samples in order through the line engine with the rows' change
+    /// notifications batched; <paramref name="announce"/> sends them (each changed property once,
+    /// its final value), else they stay kept until the catch-up.</summary>
+    private void ReplayHeld(bool announce)
+    {
+        var held = _heldPositions.ToArray();
+        _heldPositions.Clear();
+        _replayingHeld = true;
+        try
+        {
+            using (Models.LyricRowNotifications.Defer(keep: !announce))
+                foreach (var p in held) UpdateActiveLine(p);
+        }
+        finally
+        {
+            _replayingHeld = false;
+        }
+    }
+
+    /// <summary>Test hook: how long the last catch-up took, ms (bound-row work included).</summary>
+    internal double LastCatchUpMsForTests;
+
     private bool WantsWordClock =>
         _hasSyncedLyrics
         && IsAnyLyricsSurfaceVisible
+        && !AllLyricsSurfacesCovered
         && _player.State == Models.PlaybackState.Playing
         && _lyricsSyncTimer.IsEnabled
         && AnyActiveLineHasWordLayer();
@@ -4253,7 +5227,10 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     // page was built (Discord, nutf!xx). Past this many words only lines near the sung one
     // keep the word layer; the rest are drawn at rest by KaraokeRestingWords, which lays them
     // out identically, so moving the window moves nothing on screen.
-    internal const int WordLayerWindowMinWords = 2000;
+    // 12-09 (owner: Lyrics Display → Synced "lags for a few seconds"): a song pays the same per
+    // cell. 82 word-timed lines (~650 words) were rebuilt in a 1.1-1.3 s UI freeze on every
+    // Plain → Synced switch (and on every song change), 0.4 s of it GC pauses; so songs window too.
+    internal const int WordLayerWindowMinWords = 150;
     // Lines either side of the lit ones that keep it: the line glided into ahead of time
     // (IsLeading), and the one just sung while its float and held note settle.
     internal const int WordLayerWindowLines = 2;
@@ -4276,6 +5253,212 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             line.IsWordLayerLive = live;
     }
 
+    // ── Long transcripts: a window of the lines (Discord, Luwi 11-12) ──
+    // An 8.5 h audiobook's .lrc stopped at line 3000, four hours in. Every lyrics list realizes
+    // every line it holds, at a cost that grows with the count (LyricsLineWindow has the
+    // numbers), so lyrics past LrcParser.ListMaxLines keep all their lines here and LyricLines
+    // shows LyricsLineWindow.Size of them around the playback position. The window slides as
+    // playback nears an edge (at a quiet moment, in small steps), jumps on a seek, and moves
+    // when the reader scrolls to its edge; the views keep the lines on screen where they were
+    // (LyricsWindowMoving / LyricsWindowMoved). Lyrics up to the cap never take this path.
+
+    /// <summary>Every line of windowed lyrics; null when <see cref="LyricLines"/> holds them all.</summary>
+    private List<LyricLine>? _windowAll;
+    private int _windowStart;
+    // Set while the window itself changes the collections (see the guards in the constructor).
+    private bool _windowUpdating;
+    // The Plain tab shows the window's lines (as rows of their own, kept per line so a slide
+    // keeps the rows both windows share).
+    private bool _windowMirrorsUnsynced;
+    private Dictionary<LyricLine, LyricLine>? _mirrorRows;
+    // When the active line last changed: the window only takes a soft step once the glide
+    // that change started is over.
+    private long _lastLineChangeTicks;
+    // The reader scrolled the window away from playback: playback does not pull it back
+    // until this passes (the views resume following after 4-5 s) or a seek.
+    private long _windowHeldUntil;
+
+    /// <summary>A quiet moment for a soft step: no line change for this long.</summary>
+    internal const int WindowQuietMs = 900;
+    private const int WindowHoldMs = 6000;
+
+    /// <summary>Raised before the window moves: views note what is on screen and stop gliding.</summary>
+    public event EventHandler? LyricsWindowMoving;
+
+    /// <summary>Raised once the window moved and the active line is resolved in it: views put the
+    /// lines they noted back where they were (or jump to the active line).</summary>
+    public event EventHandler? LyricsWindowMoved;
+
+    /// <summary>Every line of the lyrics, windowed or not — what an edit, a save, an export or the
+    /// Local API must read; <see cref="LyricLines"/> may hold only a window of them.</summary>
+    internal IReadOnlyList<LyricLine> AllLyricLines => (IReadOnlyList<LyricLine>?)_windowAll ?? LyricLines;
+
+    /// <summary>The lyrics are longer than a list shows, and <see cref="LyricLines"/> is a window.</summary>
+    internal bool IsLyricsWindowed => _windowAll != null;
+
+    /// <summary>Index in <see cref="AllLyricLines"/> of <see cref="LyricLines"/>[0].</summary>
+    internal int LyricsWindowStart => _windowAll != null ? _windowStart : 0;
+
+    /// <summary>Lines above the window (the reader can scroll up into them).</summary>
+    public bool HasLinesAboveWindow => _windowAll != null && _windowStart > 0;
+
+    /// <summary>Lines below the window.</summary>
+    public bool HasLinesBelowWindow => _windowAll != null && _windowStart + LyricLines.Count < _windowAll.Count;
+
+    /// <summary>
+    /// What <see cref="LyricLines"/> should show of <paramref name="lines"/>: the list itself
+    /// when it fits (no window — the path every song takes), else the window around the playback
+    /// position, with the whole list kept as <see cref="AllLyricLines"/>.
+    /// </summary>
+    private List<LyricLine> WindowFor(List<LyricLine> lines)
+    {
+        _windowMirrorsUnsynced = false;
+        _mirrorRows = null;
+        if (!LyricsLineWindow.IsWindowed(lines.Count))
+        {
+            _windowAll = null;
+            return lines;
+        }
+        _windowAll = lines;
+        var position = _player.Position - LyricsOffset;
+        _windowStart = LyricsLineWindow.StartAround(LyricsLineWindow.IndexAt(lines, position), lines.Count);
+        return lines.GetRange(_windowStart, LyricsLineWindow.CountAt(_windowStart, lines.Count));
+    }
+
+    /// <summary>Puts lines from <see cref="WindowFor"/> in <see cref="LyricLines"/> without ending the window.</summary>
+    private void ShowLines(List<LyricLine> shown)
+    {
+        var all = _windowAll;
+        _windowUpdating = true;
+        try
+        {
+            if (all is not null || !PatchPreviewLines(shown)) LyricLines.ReplaceAll(shown);
+        }
+        finally { _windowUpdating = false; }
+        _windowAll = all;
+    }
+
+    /// <summary>The Plain tab of windowed lyrics: one plain row per window line, intro and
+    /// interlude dots left out (as <see cref="PopulateUnsyncedLines"/> does for all lines).</summary>
+    private void ShowUnsyncedMirror(IEnumerable<LyricLine> window)
+    {
+        _windowUpdating = true;
+        try { UnsyncedLines.ShiftTo(MirrorRows(window)); }
+        finally { _windowUpdating = false; }
+        _windowMirrorsUnsynced = true;
+    }
+
+    private List<LyricLine> MirrorRows(IEnumerable<LyricLine> window)
+    {
+        var rows = _mirrorRows ??= new Dictionary<LyricLine, LyricLine>();
+        var result = new List<LyricLine>();
+        foreach (var line in window)
+        {
+            if (line.IsIntroPlaceholder || line.Timestamp == TimeSpan.Zero && line.Text == "...") continue;
+            if (!rows.TryGetValue(line, out var row))
+                rows[line] = row = new LyricLine
+                {
+                    Text = LyricsTextHelper.CleanDisplayText(line.Text),
+                    Transliteration = line.Transliteration,
+                    Translation = line.Translation,
+                    IsActive = true,
+                };
+            result.Add(row);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Shows the window starting at <paramref name="start"/>: only the lines the two windows do
+    /// not share are built or dropped. The timeline is left to re-resolve the active line in the
+    /// new list (Rewind; Reset when the line it held left). Raises
+    /// <see cref="LyricsWindowMoving"/>; the caller raises <see cref="LyricsWindowMoved"/> once the
+    /// active line is resolved.
+    /// </summary>
+    private void MoveWindowTo(int start)
+    {
+        if (_windowAll is not { } all) return;
+        LyricsWindowMoving?.Invoke(this, EventArgs.Empty);
+        var window = all.GetRange(start, LyricsLineWindow.CountAt(start, all.Count));
+        _windowUpdating = true;
+        try
+        {
+            LyricLines.ShiftTo(window);
+            _windowStart = start;
+            if (_windowMirrorsUnsynced)
+                UnsyncedLines.ShiftTo(MirrorRows(window));
+        }
+        finally
+        {
+            _windowUpdating = false;
+        }
+        if (_timeline.ActiveLine is { } held && !window.Contains(held))
+            _timeline.Reset();
+        else
+            _timeline.Rewind();
+        OnPropertyChanged(nameof(HasLinesAboveWindow));
+        OnPropertyChanged(nameof(HasLinesBelowWindow));
+    }
+
+    /// <summary>Slides the window for playback at <paramref name="position"/> (offset applied)
+    /// when it nears an edge; true when it moved (the caller then raises LyricsWindowMoved).</summary>
+    private bool MaybeMoveWindowForPlayback(TimeSpan position)
+    {
+        if (_windowAll is not { } all || _windowUpdating) return false;
+        // Not in the middle of a timeline drag: the window follows where it is let go, instead of
+        // rebuilding lines for every position the thumb passes.
+        if (_player.IsSeeking) return false;
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now < _windowHeldUntil) return false;
+        var index = LyricsLineWindow.IndexAt(all, position + LyricsLookahead);
+        // Quiet: the line has been sung a while and is not about to change on this tick, so the
+        // step lands between glides rather than on the frame one starts.
+        var quiet = ActiveLineIndex >= 0 && index == _windowStart + ActiveLineIndex
+                    && System.Diagnostics.Stopwatch.GetElapsedTime(_lastLineChangeTicks).TotalMilliseconds >= WindowQuietMs;
+        if (LyricsLineWindow.PlaybackMove(_windowStart, all.Count, index, quiet) is not { } start) return false;
+        MoveWindowTo(start);
+        return true;
+    }
+
+    /// <summary>
+    /// The reader scrolled to the top (<paramref name="direction"/> &lt; 0) or bottom edge of the
+    /// window: move it <see cref="LyricsLineWindow.ScrollStep"/> lines that way so they can keep
+    /// reading, and keep playback from pulling it back for a few seconds. Called by the views.
+    /// </summary>
+    public void ScrollLyricsWindow(int direction)
+    {
+        if (_windowAll is not { } all || _windowUpdating) return;
+        if (LyricsLineWindow.ScrollMove(_windowStart, all.Count, direction) is not { } start) return;
+        _windowHeldUntil = System.Diagnostics.Stopwatch.GetTimestamp()
+                           + WindowHoldMs * System.Diagnostics.Stopwatch.Frequency / 1000;
+        MoveWindowTo(start);
+        try
+        {
+            if (_hasSyncedLyrics && LyricLines.Count > 0)
+                UpdateActiveLineCore(GetPlaybackPosition());
+            else
+                UpdateLineOpacities(-1);
+        }
+        finally
+        {
+            LyricsWindowMoved?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    /// <summary>The lines a share card picks from: the lines shown, or for windowed lyrics up to
+    /// a list's worth around the playback position (the share dialog's list is not virtualized either).</summary>
+    private IReadOnlyList<LyricLine> ShareSourceLines() => ShareSourceWindow(null).Lines;
+
+    /// <summary><see cref="ShareSourceLines"/> with where they start in <see cref="AllLyricLines"/>,
+    /// centred on <paramref name="center"/> (an index there) instead of playback when given.</summary>
+    private (int Start, IReadOnlyList<LyricLine> Lines) ShareSourceWindow(int? center)
+    {
+        if (_windowAll is not { } all) return (0, LyricLines);
+        var middle = center ?? _windowStart + Math.Max(0, ActiveLineIndex);
+        var start = Math.Clamp(middle - LrcParser.ListMaxLines / 2, 0, Math.Max(0, all.Count - LrcParser.ListMaxLines));
+        return (start, all.GetRange(start, Math.Min(LrcParser.ListMaxLines, all.Count - start)));
+    }
+
     // The focus gate flips mid-line (fullscreen entered/left, or the Settings toggle),
     // so the ramp re-runs in place rather than waiting for the next line change. Mirrors
     // RefreshActiveLyricPosition's guards: the synced tab re-dims around the active line,
@@ -4288,24 +5471,31 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             UpdateLineOpacities(-1);
     }
 
-    private void OnLyricsWordEffectChanged(object? sender, EventArgs e) => ApplyLineDirections();
+    private void OnLyricsWordEffectChanged(object? sender, EventArgs e)
+    {
+        ApplyLineDirections(LyricLines);
+        ApplyLineDirections(UnsyncedLines);
+    }
 
     /// <summary>
     /// Plugin API 1.5: asks the lyrics effect in use (if any) which of the song's lines read
-    /// right to left, and marks them (LyricLine.SetRightToLeft); without an effect every line is
-    /// laid out from the left, as always. Once per lyrics load, never per frame. An effect that
-    /// throws here is reported like one that throws while drawing.
+    /// right to left, and marks them (LyricLine.SetRightToLeft). Without an effect Noctis decides
+    /// by the lines' script (TextDirection.LineDirections): a Persian or Arabic word-synced line
+    /// laid out from the left put its first word at the left and swept each word the wrong way
+    /// (#269). Once per lyrics load, never per frame. An effect that throws here is reported like
+    /// one that throws while drawing.
     /// </summary>
-    internal void ApplyLineDirections()
+    internal void ApplyLineDirections(IList<LyricLine> lines)
     {
-        var count = LyricLines.Count;
+        var count = lines.Count;
         var effect = Controls.LyricsWordEffect.Current;
         if (count == 0) return;
         var rtl = new bool[count];
-        if (effect is not null)
+        var texts = new string[count];
+        for (var i = 0; i < count; i++) texts[i] = lines[i].Text ?? "";
+        if (effect is null) Controls.TextDirection.LineDirections(texts, rtl);
+        else
         {
-            var texts = new string[count];
-            for (var i = 0; i < count; i++) texts[i] = LyricLines[i].Text ?? "";
             try { effect.LineDirections(texts, rtl); }
             catch (Exception ex)
             {
@@ -4314,7 +5504,7 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
             }
         }
         for (var i = 0; i < count; i++)
-            if (LyricLines[i].IsRightToLeft != rtl[i]) LyricLines[i].SetRightToLeft(rtl[i]);
+            if (lines[i].IsRightToLeft != rtl[i]) lines[i].SetRightToLeft(rtl[i]);
     }
 
     public void Dispose()

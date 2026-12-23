@@ -49,6 +49,42 @@ public class ArtworkCacheLifetimeTests : IDisposable
 
     private static string Path(string name) => System.IO.Path.Combine("C:\\", "art", name + ".jpg");
 
+    /// <summary>
+    /// Two tiles asking for one cover at the same moment: the second waits for the first's decode
+    /// and shares its bitmap (each decoded it before, and one copy was thrown away), each holding it.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task TwoRequestsForOneCoverAtOnce_DecodeItOnce()
+    {
+        using var started = new System.Threading.ManualResetEventSlim();
+        using var go = new System.Threading.ManualResetEventSlim();
+        var decodes = 0;
+        ArtworkCache.DecoderOverride = (path, width) =>
+        {
+            System.Threading.Interlocked.Increment(ref decodes);
+            started.Set();
+            go.Wait(TimeSpan.FromSeconds(10));
+            return new WriteableBitmap(new PixelSize(width, width), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        };
+        var first = Task.Run(() => ArtworkCache.LoadAndCache(Path("same"), 256, exact: false, acquire: true));
+        Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+        var second = Task.Run(() => ArtworkCache.LoadAndCache(Path("same"), 256, exact: false, acquire: true));
+        await Task.Delay(100);   // the second is waiting on the first's decode, not decoding
+        go.Set();
+        var (a, b) = (await first, await second);
+
+        Assert.Equal(1, decodes);
+        Assert.NotNull(a);
+        Assert.Same(a, b);
+        Assert.Equal(1, ArtworkCache.LiveBitmapCount);
+        // Both callers hold it: an invalidate disposes it only after both let go.
+        ArtworkCache.Invalidate(Path("same"));
+        ArtworkCache.Release(a);
+        Assert.Equal(1, ArtworkCache.LiveBitmapCount);
+        ArtworkCache.Release(b);
+        Assert.Equal(0, ArtworkCache.LiveBitmapCount);
+    }
+
     [AvaloniaFact]
     public void Invalidate_DisposesAnUnheldBitmap_ButNotOneStillOnScreen()
     {
@@ -72,26 +108,28 @@ public class ArtworkCacheLifetimeTests : IDisposable
     }
 
     /// <summary>11-05: the phone turns GC memory pressure off (on Android it forces full collections,
-    /// each an explicit ART GC on the UI thread). The desktop keeps it, and flipping the switch while
-    /// covers are cached never leaves pressure registered or removes more than was added.</summary>
+    /// each an explicit ART GC on the UI thread); 12-14 the desktop too (each call past the runtime's
+    /// budget started a gen2, SongChangeGcRequestTests). Flipping the switch while covers are cached
+    /// never leaves pressure registered or removes more than was added.</summary>
     [AvaloniaFact]
     public void MemoryPressure_FollowsTheSwitch_AndStaysBalanced()
     {
         try
         {
-            Assert.True(ArtworkCache.UseMemoryPressure);   // desktop default
+            Assert.False(ArtworkCache.UseMemoryPressure);  // the default, desktop and phone (12-14)
+            ArtworkCache.UseMemoryPressure = true;
             var before = ArtworkCache.PressureBytes;
             ArtworkCache.LoadAndCache(Path("p1"), 256);
             Assert.Equal(before + 256L * 256 * 4, ArtworkCache.PressureBytes);
 
-            ArtworkCache.UseMemoryPressure = false;         // the phone's setting
+            ArtworkCache.UseMemoryPressure = false;
             ArtworkCache.LoadAndCache(Path("p2"), 256);
             Assert.Equal(before + 256L * 256 * 4, ArtworkCache.PressureBytes);
 
             ArtworkCache.ClearForTests();                   // disposes both: only p1's pressure comes off
             Assert.Equal(before, ArtworkCache.PressureBytes);
         }
-        finally { ArtworkCache.UseMemoryPressure = true; }
+        finally { ArtworkCache.UseMemoryPressure = false; }
     }
 
     [AvaloniaFact]
@@ -164,7 +202,7 @@ public class ArtworkCacheLifetimeTests : IDisposable
 
         // Arranged, then given a path: the request is sized for the control, not the cap.
         image.SourcePath = Path("tile");
-        await Flush();
+        await CoverLoadSync.Settle();
 
         Assert.Equal(new[] { 256 }, _requestedWidths); // 180 logical px at 1x → 256 bucket
         Assert.NotNull(image.Source);
@@ -182,7 +220,7 @@ public class ArtworkCacheLifetimeTests : IDisposable
         var image = new CachedImage { Width = 180, Height = 180, DecodeWidth = 768, SourcePath = Path("row") };
         var window = new Window { Width = 400, Height = 400, Content = image };
         window.Show();
-        await Flush();
+        await CoverLoadSync.Settle();
 
         var shown = Assert.IsAssignableFrom<Bitmap>(image.Source);
         Assert.Equal(256, shown.PixelSize.Width);
@@ -197,7 +235,7 @@ public class ArtworkCacheLifetimeTests : IDisposable
         var host = new ContentControl { Content = image };
         var window = new Window { Width = 400, Height = 400, Content = host };
         window.Show();
-        await Flush();
+        await CoverLoadSync.Settle();
         var bitmap = image.Source as Bitmap;
         Assert.NotNull(bitmap);
 
@@ -211,7 +249,7 @@ public class ArtworkCacheLifetimeTests : IDisposable
 
         // Coming back re-acquires from the cache.
         host.Content = image;
-        await Flush();
+        await CoverLoadSync.Settle();
         Assert.NotNull(image.Source);
         window.Close();
     }
@@ -234,6 +272,28 @@ public class ArtworkCacheLifetimeTests : IDisposable
         try { _ = bitmap.PixelSize; return false; }
         catch (ObjectDisposedException) { return true; }
         catch (NullReferenceException) { return true; }
+    }
+
+    /// <summary>The window in the background (MainWindow.ScheduleBackgroundTrim): covers no control
+    /// holds go, with their native pixels; a cover on screen stays cached and alive.</summary>
+    [AvaloniaFact]
+    public void TrimUnheld_DropsCoversNobodyShows_KeepsTheOneOnScreen()
+    {
+        var shown = ArtworkCache.LoadAndCache(Path("a"), 512)!;
+        var idle1 = ArtworkCache.LoadAndCache(Path("b"), 512)!;
+        var idle2 = ArtworkCache.LoadAndCache(Path("c"), 256)!;
+        ArtworkCache.Acquire(shown);
+
+        var (count, bytes) = ArtworkCache.TrimUnheld();
+
+        Assert.Equal(2, count);
+        Assert.Equal(512L * 512 * 4 + 256L * 256 * 4, bytes);
+        Assert.True(IsDisposed(idle1));
+        Assert.True(IsDisposed(idle2));
+        Assert.False(IsDisposed(shown));
+        Assert.Same(shown, ArtworkCache.TryGet(Path("a"), 512));
+        Assert.Equal(512L * 512 * 4, ArtworkCache.ResidentBytes);
+        ArtworkCache.Release(shown);
     }
 }
 

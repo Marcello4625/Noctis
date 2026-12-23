@@ -46,7 +46,7 @@ public sealed class Loc : INotifyPropertyChanged
     /// Strings.*.resx files by LocalizationTests.KnownCultures_ListsEveryShippedTranslation.
     /// </summary>
     public static IReadOnlyList<string> KnownCultures { get; } =
-        new[] { "ar", "de", "es", "fr", "ja", "ko", "ru", "tr", "zh-Hans", "zh-Hant" };
+        new[] { "ar", "de", "es", "fa", "fr", "ja", "ko", "nl", "ru", "tr", "zh-Hans", "zh-Hant" };
 
     private static IReadOnlyList<string> DiscoverSupported()
     {
@@ -89,18 +89,67 @@ public sealed class Loc : INotifyPropertyChanged
     }
 
     private readonly ResourceManager _resources = new("Noctis.Localization.Strings", typeof(Loc).Assembly);
-    private CultureInfo _culture = CultureInfo.CurrentUICulture;
+    // On the Gregorian calendar whatever the language's default (Persian counts years from 621):
+    // a library's dates are Gregorian (Helpers/GregorianCulture).
+    private CultureInfo _culture = Noctis.Helpers.GregorianCulture.For(CultureInfo.CurrentUICulture);
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     /// <summary>Raised after the culture changes, for code that caches strings (sidebar labels).</summary>
     public event EventHandler? CultureChanged;
 
-    /// <summary>The culture strings are currently served in.</summary>
+    /// <summary>The culture strings are currently served in, on the Gregorian calendar.</summary>
     public CultureInfo Culture => _culture;
 
     /// <summary>Indexer for XAML bindings: <c>Instance["Nav.Home"]</c>.</summary>
-    public string this[string key] => Get(key);
+    public string this[string key]
+    {
+        get
+        {
+            if (Interlocked.Increment(ref _indexerReads) % SweepEveryReads == 0 && !_sweeping)
+                QueueSweep();
+            return Get(key);
+        }
+    }
+
+    /// <summary>
+    /// Every <c>{loc:T}</c> binding reads the indexer once when it starts; after this many reads
+    /// a sweep runs (<see cref="QueueSweep"/>). Internal for tests.
+    /// </summary>
+    internal const int SweepEveryReads = 2048;
+
+    /// <summary>Property name of the sweep notification: no binding reads a property of that name.</summary>
+    internal const string SweepPropertyName = "Sweep";
+
+    private int _indexerReads;
+    private Avalonia.Threading.Dispatcher? _sweepQueuedOn;
+    private bool _sweeping;
+
+    /// <summary>
+    /// Each <c>{loc:T}</c> binding is a weak PropertyChanged subscription here, and Avalonia drops
+    /// the subscription of a control that is gone only while this object raises PropertyChanged,
+    /// which it otherwise does only on a language change. So every discarded localized control
+    /// (a page, dialog, menu or row built and thrown away) kept a WeakReference, its GC handle
+    /// and a dictionary slot for the whole session: 38 per song change on the Home page, 12,160
+    /// after 320 songs (memory harness, 11-14), in a list that only grows. A notification for a
+    /// property nobody binds lets Avalonia sweep them; the bindings themselves ignore it.
+    /// </summary>
+    private void QueueSweep()
+    {
+        // One sweep waits at a time, held by the dispatcher it was posted to. A dispatcher that is
+        // replaced drops its queued jobs (the headless test session starts every test on a new
+        // one): a plain flag stayed set by a sweep that never ran, and no sweep ran again for the
+        // rest of the session (207,847 slots late in a full test run, 12-13).
+        var dispatcher = Avalonia.Threading.Dispatcher.UIThread;
+        if (ReferenceEquals(Interlocked.Exchange(ref _sweepQueuedOn, dispatcher), dispatcher)) return;
+        dispatcher.Post(() =>
+        {
+            Interlocked.CompareExchange(ref _sweepQueuedOn, null, dispatcher);
+            _sweeping = true;
+            try { PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(SweepPropertyName)); }
+            finally { _sweeping = false; }
+        }, Avalonia.Threading.DispatcherPriority.Background);
+    }
 
     /// <summary>The string for <paramref name="key"/> in the current culture (English fallback, key on miss).</summary>
     public static string T(string key) => Instance.Get(key);
@@ -111,7 +160,7 @@ public sealed class Loc : INotifyPropertyChanged
 
     /// <summary>
     /// A count in words ("1 song", "5 песен"). The key's value holds the language's plural forms
-    /// separated by '|', in CLDR order: English, Spanish, French, Turkish one|other; Russian
+    /// separated by '|', in CLDR order: English, Dutch, Spanish, French, Turkish, Persian one|other; Russian
     /// one|few|many (1 песня, 2 песни, 5 песен); Arabic zero|one|two|few|many|other; Japanese,
     /// Korean and Chinese a single form. {0} is the count; <paramref name="args"/> are {1} on.
     /// A value with fewer forms than its language has uses its last one.
@@ -129,7 +178,7 @@ public sealed class Loc : INotifyPropertyChanged
     }
 
     /// <summary>The language whose plural rules apply: the translation the strings come from
-    /// (a Dutch phone reads the English fallback, so English rules).</summary>
+    /// (an Italian phone reads the English fallback, so English rules).</summary>
     private static string PluralLanguage()
     {
         try { return CultureInfo.GetCultureInfo(Resolve(Instance._culture.Name)).TwoLetterISOLanguageName; }
@@ -161,7 +210,7 @@ public sealed class Loc : INotifyPropertyChanged
                 if (mod100 is >= 3 and <= 10) return 3;
                 if (mod100 is >= 11 and <= 99) return 4;
                 return 5;
-            case "fr" or "pt":
+            case "fr" or "pt" or "fa":
                 return n <= 1 ? 0 : 1;
             default:
                 return n == 1 ? 0 : 1;
@@ -198,6 +247,25 @@ public sealed class Loc : INotifyPropertyChanged
 
     /// <summary>Raised after <see cref="SetOverlays"/> changed the set of language-pack cultures or strings.</summary>
     public event EventHandler? OverlaysChanged;
+
+    /// <summary>
+    /// <paramref name="key"/>, or on macOS its <c>key + "Mac"</c> wording ("menu bar" for "tray",
+    /// "Trash" for "Recycle Bin") when the app has one. A language that has not translated the
+    /// macOS wording keeps its own text for <paramref name="key"/> instead of falling back to English.
+    /// </summary>
+    public static string Platform(string key) => Platform(key, OperatingSystem.IsMacOS());
+
+    /// <summary><see cref="Platform(string)"/> with the platform given. Internal for tests.</summary>
+    internal static string Platform(string key, bool isMac)
+    {
+        if (!isMac) return T(key);
+        var macKey = key + "Mac";
+        var englishMac = English(macKey);
+        if (englishMac is null) return T(key);
+        var mac = T(macKey);
+        var text = T(key);
+        return mac == englishMac && text != English(key) ? text : mac;
+    }
 
     /// <summary>The English (neutral) string for <paramref name="key"/>, or null when the app has no such key.</summary>
     public static string? English(string key)
@@ -252,7 +320,7 @@ public sealed class Loc : INotifyPropertyChanged
         }
 
         if (culture.Name == _culture.Name) return;
-        _culture = culture;
+        _culture = Noctis.Helpers.GregorianCulture.For(culture);
         // "Item" is the CLR name of the indexer; Avalonia's indexer node re-reads only on that
         // (or an empty name), not on the WPF-style "Item[]".
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("Item"));

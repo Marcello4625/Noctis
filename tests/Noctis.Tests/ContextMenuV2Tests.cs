@@ -199,7 +199,7 @@ public class ContextMenuV2Tests
         var card = b.Tools.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.Popup>().First().Child as Border;
         Assert.NotNull(card);
         Assert.True(MenuOpenAnimation.GetEnable(card!));
-        Assert.Equal(-8, MenuOpenAnimation.GetOffsetX(card!));
+        Assert.True(MenuOpenAnimation.GetSubmenu(card!));
         Assert.Contains(card!.Transitions!, t => t is Avalonia.Animation.TransformOperationsTransition);
         Assert.Contains(card.Transitions!, t => t is Avalonia.Animation.DoubleTransition d && d.Property == Visual.OpacityProperty);
 
@@ -218,7 +218,7 @@ public class ContextMenuV2Tests
         // No title header (owner 10-09): the quick tiles are the first row.
         var first = Assert.IsType<MenuItem>(b.Menu.Items[0]);
         Assert.Contains(b.QuickPlay, ((Control)first.Header!).GetLogicalDescendants());
-        Assert.Equal(new object[] { b.Convert, b.ScanReplayGain, b.Spectrogram, b.SendToFolder, b.OpenWith, b.DontScrobble },
+        Assert.Equal(new object[] { b.Convert, b.ScanReplayGain, b.Spectrogram, b.SendToFolder, b.DiscogsGenres, b.OpenWith, b.DontScrobble },
             b.Tools.Items.Cast<object>().ToArray());
         // The four playback rows became tiles: none of them is a list row any more.
         Assert.DoesNotContain(b.Play, b.Menu.Items);
@@ -233,6 +233,66 @@ public class ContextMenuV2Tests
             .Select(i => MenuV2.IconPath(i.Icon)?.Data).ToList();
         Assert.All(icons, Assert.NotNull);
         Assert.Equal(icons.Count, icons.Distinct().Count());
+    }
+
+    /// <summary>
+    /// Discord 11-27 (Halil, "lots of cd icons"): View Album keeps the record; Other Versions,
+    /// Move to Album, Group into One Album and Carousel Style each have their own glyph, the
+    /// same one in the song menu, the album menu and the playback bar's "…" menu.
+    /// </summary>
+    [AvaloniaFact]
+    public void AlbumCommands_EachHaveTheirOwnIcon_InEveryMenu()
+    {
+        var track = Build(v2: true);
+        var album = new AlbumContextMenuBuilder();
+        album.Build("Remove from Library", new Border(), v2: true);
+        var host = new Border();
+        Geometry? G(string key) => MenuV2.FindGeometry(host, key);
+
+        var expected = new (MenuItem Row, string Key)[]
+        {
+            (track.ViewAlbum, "MenuLineAlbum"),
+            (track.OtherVersions, "MenuLineVersions"),
+            (track.MoveToAlbum, "MenuLineMoveToAlbum"),
+            (album.GroupAlbums, "MenuLineGroupAlbums"),
+            (album.CarouselStyle, "MenuLineCarousel"),
+        };
+        foreach (var (row, key) in expected)
+        {
+            Assert.NotNull(G(key));
+            Assert.Same(G(key), MenuV2.IconPath(row.Icon)?.Data);
+        }
+        Assert.Equal(expected.Length, expected.Select(e => e.Key).Distinct().Count());
+
+        // The playback bar's menu shows the same glyph for the same command.
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Noctis.sln"))) dir = dir.Parent;
+        var bar = File.ReadAllText(Path.Combine(dir!.FullName, "src", "Noctis", "Views", "PlaybackBarView.axaml"));
+        string IconAfter(string marker)
+        {
+            var at = bar.IndexOf(marker, StringComparison.Ordinal);
+            Assert.True(at >= 0, marker);
+            var m = System.Text.RegularExpressions.Regex.Match(bar[at..], @"StaticResource (MenuLine\w+)");
+            return m.Groups[1].Value;
+        }
+        Assert.Equal("MenuLineAlbum", IconAfter("Header=\"{loc:T PlaybackBar.ViewAlbumTip}\""));
+        Assert.Equal("MenuLineVersions", IconAfter("Header=\"{loc:T Menu.OtherVersions}\""));
+        Assert.Equal("MenuLineMoveToAlbum", IconAfter("Header=\"{loc:T MoveToAlbum.Menu}\""));
+    }
+
+    /// <summary>The new glyphs stay on the 24-unit grid like the rest (stroke room at the edges).</summary>
+    [AvaloniaTheory]
+    [InlineData("MenuLineGroupAlbums")]
+    [InlineData("MenuLineCarousel")]
+    [InlineData("MenuLineMoveToAlbum")]
+    public void AlbumCommandIcons_SitOnTheGrid(string key)
+    {
+        EnsureAppStyles();
+        var bounds = MenuV2.FindGeometry(new Border(), key)!.Bounds;
+        Assert.InRange(bounds.Left, 2, 12);
+        Assert.InRange(bounds.Top, 2, 12);
+        Assert.InRange(bounds.Right, 12, 22);
+        Assert.InRange(bounds.Bottom, 12, 22);
     }
 
     [AvaloniaFact]
@@ -309,6 +369,92 @@ public class ContextMenuV2Tests
         var sent = c.Ran.Where(r => r.Role == "rate").Select(r => (RateRequest)r.Parameter!).ToList();
         Assert.Equal(new[] { 0, 1, 2, 3, 4, 5 }, sent.Select(r => r.Stars));
         Assert.All(sent, r => Assert.Same(track, r.Track));
+    }
+
+    /// <summary>Discord (Luwi, 12-17): favorite a song, then rate it, in one open menu.</summary>
+    [AvaloniaFact]
+    public async Task FavoriteAndRating_LeaveTheMenuOpen_AndShowTheNewState()
+    {
+        var b = Build(v2: true);
+        var track = T(rating: 0, fav: false);
+        var c = new TrackCommands(Required.Concat(Optional).ToArray());
+        BindAll(b, track, c, optional: true);
+        b.Favorite.Command = b.Unfavorite.Command = new CommunityToolkit.Mvvm.Input.RelayCommand<Track>(t => t!.IsFavorite = !t.IsFavorite);
+        var owner = new Border { Width = 100, Height = 100 };
+        var win = new Window { Width = 600, Height = 900, Content = owner };
+        win.Show();
+        owner.ContextMenu = b.Menu;
+        b.Menu.Open(owner);
+        await Settle();
+
+        Click(b.Favorite);
+        await Settle();
+        Assert.True(track.IsFavorite);
+        Assert.True(b.Menu.IsOpen);
+        Assert.False(b.Favorite.IsVisible);
+        Assert.True(b.Unfavorite.IsVisible);
+
+        var stars = b.Rating!.Buttons;
+        var before = stars[4].TranslatePoint(default, b.Menu)!.Value.X;
+        Click(stars[4]);
+        await Settle();
+        Assert.True(b.Menu.IsOpen);
+        Assert.Equal(new RateRequest(track, 4), c.Ran.Last(r => r.Role == "rate").Parameter);
+        Assert.True(stars[0].IsVisible);
+        Assert.Equal(4, stars.Skip(1).Count(s => s.Classes.Contains("lit")));
+        // The stars did not move (a pixel of slack: a pressed star is drawn a touch larger).
+        Assert.InRange(stars[4].TranslatePoint(default, b.Menu)!.Value.X, before - 1, before + 1);
+
+        Click(stars[0]);
+        await Settle();
+        Assert.True(b.Menu.IsOpen);
+        Assert.False(stars[0].IsVisible);
+        Assert.DoesNotContain(stars.Skip(1), s => s.Classes.Contains("lit"));
+
+        Click(b.Unfavorite);
+        await Settle();
+        Assert.False(track.IsFavorite);
+        Assert.True(b.Menu.IsOpen);
+        Assert.True(b.Favorite.IsVisible);
+        win.Close();
+
+        static async Task Settle()
+        {
+            for (var i = 0; i < 12; i++) { Dispatcher.UIThread.RunJobs(); await Task.Delay(20); }
+        }
+
+        static void Click(Control target)
+        {
+            var top = TopLevel.GetTopLevel(target)!;
+            var p = target.TranslatePoint(new Point(target.Bounds.Width / 2, target.Bounds.Height / 2), top)!.Value;
+            top.MouseMove(p);
+            top.MouseDown(p, Avalonia.Input.MouseButton.Left);
+            top.MouseUp(p, Avalonia.Input.MouseButton.Left);
+        }
+    }
+
+    /// <summary>Discord 12-17: a release kept by its links alone has no file to edit, convert, scan,
+    /// send or show; its tile's menu leaves those out.</summary>
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AlbumMenu_OfAReleaseWithoutOwnFiles_HasNoFileActions(bool linkedOnly)
+    {
+        var song = T();
+        var album = new Album { Id = Guid.NewGuid(), Name = "Single", Artist = "A" };
+        if (linkedOnly) { album.LinkedRelease = new LinkedRelease { AlbumId = album.Id }; album.LinkedTracks.Add(song); }
+        else album.Tracks.Add(song);
+        var b = new AlbumContextMenuBuilder();
+        b.Build("Remove from Library", Host(), v2: true);
+        var c = new CommunityToolkit.Mvvm.Input.RelayCommand<Album>(_ => { });
+        b.Bind(album, c, c, c, c, c, c, c, c, c, convertCommand: c, scanReplayGainCommand: c);
+        b.BindSendToFolder(album, c);
+        b.BindDiscogsGenres(album, c);
+
+        foreach (var row in new[] { b.Metadata, b.ShowFolder, b.Convert, b.ScanReplayGain, b.SendToFolder, b.DiscogsGenres })
+            Assert.Equal(!linkedOnly, row.IsVisible);
+        Assert.True(b.Play.IsVisible || b.QuickPlay.IsVisible);
+        Assert.True(b.Remove.IsVisible);
     }
 
     [AvaloniaFact]
@@ -403,13 +549,15 @@ public class ContextMenuV2Tests
                      vm.PlayAlbumCommand, vm.ShuffleAlbumCommand, vm.PlayNextCommand, vm.AddToQueueCommand,
                      vm.AddToNewPlaylistCommand, vm.ToggleAlbumFavoritesCommand, vm.OpenMetadataCommand,
                      vm.ConvertAlbumCommand, vm.ScanAlbumReplayGainCommand, vm.ShowInExplorerCommand,
-                     vm.RemoveFromLibraryCommand, vm.SearchLyricsAlbumCommand, LyricsBackgroundOverrides.ChooseForAlbumCommand,
+                     vm.RemoveFromLibraryCommand, vm.FindLyricsAlbumCommand, LyricsBackgroundOverrides.ChooseForAlbumCommand,
                  })
             Assert.Contains(command, reachable);
 
         // Every row and tile acts on the right-clicked album.
         foreach (var item in menu.GetLogicalDescendants().OfType<MenuItem>().Where(i => i.Command != null && i.IsVisible))
-            if (item.Command != ScrobbleMenu.ToggleCommand)
+            if (item.Command == AlbumCarouselStyleOverrides.SetCommand) // GitHub #233: album + its pick
+                Assert.Same(album, Assert.IsType<AlbumCarouselStyleOverrides.Choice>(item.CommandParameter).Album);
+            else if (item.Command != ScrobbleMenu.ToggleCommand)
                 Assert.Same(album, item.CommandParameter);
         foreach (var button in menu.GetLogicalDescendants().OfType<Button>().Where(b => b.Classes.Contains("mv2-tile")))
             Assert.Same(album, button.CommandParameter);
@@ -457,7 +605,7 @@ public class ContextMenuV2Tests
 
         Assert.False(b.Convert.IsVisible);
         Assert.False(b.ScanReplayGain.IsVisible);
-        Assert.False(b.SearchLyrics.IsVisible);
+        Assert.False(b.FindLyrics.IsVisible);
         Assert.False(b.EditDescription.IsVisible);
         Assert.False(b.Tools.IsVisible); // nothing left inside (scrobbling off in tests)
         var first = Assert.IsType<MenuItem>(b.Menu.Items[0]);
@@ -465,11 +613,34 @@ public class ContextMenuV2Tests
         AssertSeparatorsClean(b.Menu.Items);
     }
 
+    /// <summary>
+    /// GitHub #208: the album menu had "Search Lyrics" (the album's first song only, on the lyrics
+    /// page of whatever was playing) beside "Find Lyrics…". Albums keep Find Lyrics… alone.
+    /// </summary>
+    [AvaloniaFact]
+    public void AlbumMenu_HasFindLyrics_AndNoSearchLyrics()
+    {
+        EnsureAppStyles();
+        var b = new AlbumContextMenuBuilder();
+        b.Build("Remove from Library", new Border(), v2: true);
+        var none = new RelayCommand<object?>(_ => { });
+        var album = new Album { Id = Guid.NewGuid(), Name = "X", Artist = "Y", TrackCount = 1 };
+        b.Bind(album, none, none, none, none, none, none, none, none, none, convertCommand: none, scanReplayGainCommand: none);
+        b.BindFindLyrics(album, none);
+
+        var headers = b.Menu.GetLogicalDescendants().OfType<MenuItem>().Where(i => i.IsVisible).Select(i => i.Header as string).ToList();
+        Assert.Contains(Noctis.Localization.Loc.T("LibraryAlbums.FindLyrics"), headers);
+        Assert.DoesNotContain(Noctis.Localization.Loc.T("Lyrics.SearchLyrics"), headers);
+        Assert.DoesNotContain("Search Lyrics", headers);
+    }
+
     // ── Long translations (es "Reproducir a continuación", fr "Ajouter à la file d'attente") ──
 
     [AvaloniaTheory]
     [InlineData("es")]
     [InlineData("fr")]
+    [InlineData("fa")]
+    [InlineData("nl")]
     public void V2Menus_LongTranslations_StayInsideTheCard(string culture)
     {
         EnsureAppStyles();
@@ -484,7 +655,8 @@ public class ContextMenuV2Tests
             var none = new RelayCommand<object?>(_ => { });
             album.Bind(new Album { Id = Guid.NewGuid(), Name = "Un álbum con un título realmente muy largo", Artist = "Artista", TrackCount = 12 },
                 none, none, none, none, none, none, none, none, none,
-                convertCommand: none, scanReplayGainCommand: none, searchLyricsCommand: none);
+                convertCommand: none, scanReplayGainCommand: none);
+            album.BindFindLyrics((Album)album.Menu.DataContext!, none);
 
             // Translated labels are in use, not English fallbacks.
             Assert.Equal(Noctis.Localization.Loc.T("LibraryAlbums.AddQueue"), TileLabel(track.QuickAddToQueue).Text);
@@ -574,11 +746,13 @@ public class ContextMenuV2Tests
             album.Build("Remove from Library", new Border(), v2: true);
             var none = new RelayCommand<object?>(_ => { });
             album.Bind(new Album { Id = Guid.NewGuid(), Name = "25", Artist = "Adele", TrackCount = 11 },
-                none, none, none, none, none, none, none, none, none, convertCommand: none, scanReplayGainCommand: none, searchLyricsCommand: none);
+                none, none, none, none, none, none, none, none, none, convertCommand: none, scanReplayGainCommand: none);
+            album.BindFindLyrics((Album)album.Menu.DataContext!, none);
 
             var sheet = new WrapPanel { Width = 300, Margin = new Thickness(10) };
             foreach (var key in new[] { "MenuLinePlay", "MenuLineShuffle", "MenuLinePlayNext", "MenuLineQueue", "MenuLinePlaylistAdd",
-                         "MenuLineHeart", "MenuLineStar", "MenuLineAlbum", "MenuLineArtist", "MenuLineRadio", "MenuLineSnooze",
+                         "MenuLineHeart", "MenuLineStar", "MenuLineAlbum", "MenuLineVersions", "MenuLineMoveToAlbum", "MenuLineGroupAlbums", "MenuLineCarousel",
+                         "MenuLineArtist", "MenuLineRadio", "MenuLineSnooze",
                          "MenuLineEdit", "MenuLineLyrics", "MenuLineVideo", "MenuLineFolder", "MenuLineTools", "MenuLineConvert",
                          "MenuLineReplayGain", "MenuLineSpectrogram", "MenuLineSendToFolder", "MenuLineOpenWith",
                          "MenuLineScrobbleOff", "MenuLineBadge", "MenuLineTrash", "MenuLineClose" })

@@ -84,10 +84,14 @@ public class UiScaleTests : IDisposable
     public void Choices_AndSnapping()
     {
         Assert.Equal(100, new AppSettings().UiScalePercent);
-        Assert.Equal(new[] { 90, 100, 110, 125, 150, 175, 200 }, AppSettings.UiScaleChoices);
+        Assert.Equal(new[] { 60, 70, 75, 80, 90, 100, 110, 125, 150, 175, 200 }, AppSettings.UiScaleChoices);
         Assert.Equal(150, AppSettings.SnapUiScale(140));
         Assert.Equal(200, AppSettings.SnapUiScale(900));
-        Assert.Equal(90, AppSettings.SnapUiScale(-5));
+        Assert.Equal(60, AppSettings.SnapUiScale(-5));
+        Assert.Equal(75, AppSettings.SnapUiScale(76));
+        Assert.Equal(60, AppSettings.SnapUiScale(50));
+        // Every choice is inside UiScale's sanity bounds, so none is clamped to another size.
+        Assert.All(AppSettings.UiScaleChoices, c => Assert.InRange(c / 100.0, UiScale.MinFactor, UiScale.MaxFactor));
         var s = new AppSettings { UiScalePercent = 133 };
         s.ClampToValidRanges();
         Assert.Equal(125, s.UiScalePercent);
@@ -101,7 +105,73 @@ public class UiScaleTests : IDisposable
         Assert.Equal(1.6, UiScale.Effective(2.0, room, new Size(780, 500)));      // 800/500
         Assert.Equal(1.0, UiScale.Effective(2.0, room, new Size(2000, 2000)));    // floor 100%
         Assert.Equal(0.9, UiScale.Effective(0.9, room, new Size(2000, 2000)));    // a shrink stays
+        Assert.Equal(0.6, UiScale.Effective(0.6, room, new Size(2000, 2000)));
+        Assert.Equal(0.6, UiScale.Effective(0.6, room, new Size(780, 500)));
         Assert.Equal(1.25, UiScale.Effective(1.25, room, new Size(double.NaN, 500)));
+    }
+
+    /// <summary>
+    /// 200% pushed the window off its screen: the minimum doubled (1560 x 1000) and the window grew
+    /// right and down from where it stood, its close button out of reach. The fit keeps the whole
+    /// frame in the working area: moved back first, made smaller only when it cannot fit.
+    /// </summary>
+    [Fact]
+    public void FitInWorkingArea_MovesThenShrinksTheFrameIntoTheWorkingArea()
+    {
+        var area = new PixelRect(0, 0, 1920, 1040);
+        // Fits already: untouched.
+        Assert.Equal((new PixelPoint(100, 50), new Size(1280, 800)),
+            UiScale.FitInWorkingArea(new PixelPoint(100, 50), new Size(1280, 800), default, 1.0, area));
+        // Grown to 1560 x 1000 at (600, 300): moved left and up, size kept.
+        Assert.Equal((new PixelPoint(360, 40), new Size(1560, 1000)),
+            UiScale.FitInWorkingArea(new PixelPoint(600, 300), new Size(1560, 1000), default, 1.0, area));
+        // A title bar of 31 and borders of 8 count: the frame fits, not only the client area.
+        Assert.Equal((new PixelPoint(0, 0), new Size(1904, 1001)),
+            UiScale.FitInWorkingArea(new PixelPoint(-50, 20), new Size(2000, 1100), new Size(16, 39), 1.0, area));
+        // 150% screen: DIPs times the scaling, a second monitor's offset kept.
+        var right = new PixelRect(1920, 0, 2560, 1400);
+        Assert.Equal((new PixelPoint(1920 + 2560 - 1800, 0), new Size(1200, 800)),
+            UiScale.FitInWorkingArea(new PixelPoint(4000, -10), new Size(1200, 800), default, 1.5, right));
+    }
+
+    /// <summary>The same through the real host: a window at (1000, 600) on the headless screen
+    /// goes to 200% and ends inside the working area, and so does one opened there.</summary>
+    [AvaloniaFact]
+    public void Scale_KeepsTheWindowInsideItsScreen()
+    {
+        AddToPlaylistDialogTests.EnsureAppStyles();
+        var w = Track(new Window { MinWidth = 780, MinHeight = 500, Width = 900, Height = 600 });
+        w.WindowStartupLocation = WindowStartupLocation.Manual;
+        w.Position = new PixelPoint(1000, 600);
+        w.Show();
+        Pump();
+        var screen = w.Screens.ScreenFromWindow(w);
+        Assert.NotNull(screen);
+        var area = screen!.WorkingArea;
+
+        UiScale.SetFactor(2.0);
+        Pump();
+        Assert.Equal(1560, w.MinWidth);
+        AssertInside(w, area);
+
+        // Opened at 200%: the start-up check does the same.
+        UiScale.SetFactor(1.0);
+        Pump();
+        UiScale.SetFactor(2.0);
+        var opened = Track(new Window { MinWidth = 780, MinHeight = 500, Width = 900, Height = 600 });
+        opened.WindowStartupLocation = WindowStartupLocation.Manual;
+        opened.Position = new PixelPoint(area.Right - 300, area.Bottom - 200);
+        opened.Show();
+        Pump();
+        AssertInside(opened, area);
+
+        static void AssertInside(Window w, PixelRect area)
+        {
+            var frame = w.FrameSize ?? w.ClientSize;
+            var rect = new PixelRect(w.Position, PixelSize.FromSize(frame, w.RenderScaling));
+            Assert.True(area.Contains(rect), $"window {rect} outside the working area {area}");
+            Assert.True(w.ClientSize.Width >= w.MinWidth - 0.5, $"client {w.ClientSize} under the minimum {w.MinWidth}");
+        }
     }
 
     /// <summary>100% must be pixel-identical: the real Settings ▸ Appearance page laid out in a
@@ -152,7 +222,7 @@ public class UiScaleTests : IDisposable
         var before = new[] { label, button, (Control)list }.Select(c => OnScreen(c, w)).ToArray();
         var rowBefore = OnScreen(list.GetVisualDescendants().OfType<ListBoxItem>().First(), w);
 
-        foreach (var f in new[] { 1.5, 2.0 })
+        foreach (var f in new[] { 0.6, 0.75, 1.5, 2.0 })
         {
             UiScale.SetFactor(f);
             Pump();
@@ -198,7 +268,7 @@ public class UiScaleTests : IDisposable
             => inside.GetVisualAncestors().OfType<LayoutTransformControl>()
                    .FirstOrDefault(l => l is not UiScaleHost)?.LayoutTransform?.Value.M11 ?? 1.0;
 
-        foreach (var f in new[] { 1.0, 1.5 })
+        foreach (var f in new[] { 1.0, 1.5, 0.6 })
         {
             UiScale.SetFactor(f);
             Pump();
@@ -255,6 +325,39 @@ public class UiScaleTests : IDisposable
         Assert.Equal(1.0, UiScale.GetApplied(w));
     }
 
+    /// <summary>Below 100% (down to 60%) the window keeps its designed minimum (it is not
+    /// shrunk with the scale), the whole client area is used, and the content lays out in the
+    /// larger room the scale gives it.</summary>
+    [AvaloniaFact]
+    public void MainWindow_BelowOneHundredPercent_KeepsItsMinimum_AndFillsTheWindow()
+    {
+        AddToPlaylistDialogTests.EnsureAppStyles();
+        var w = Track(new MainWindow { Width = 780, Height = 500 });
+        w.Show();
+        Pump();
+
+        foreach (var (f, width, height) in new[] { (0.6, 780.0, 500.0), (0.7, 1366.0, 728.0), (0.75, 1280.0, 800.0), (0.8, 1600.0, 1000.0) })
+        {
+            UiScale.SetFactor(f);
+            w.Width = width;
+            w.Height = height;
+            Pump();
+            Assert.Equal(f, UiScale.GetApplied(w));
+            Assert.Equal(780, w.MinWidth);
+            Assert.Equal(500, w.MinHeight);
+            var content = UiScale.ContentSize(w);
+            Assert.Equal(w.ClientSize.Width / f, content.Width, 1);
+            Assert.Equal(w.ClientSize.Height / f, content.Height, 1);
+            Assert.Equal(w.ClientSize.Width, OnScreen((Control)w.Content!, w).Width, 0);
+            Assert.Equal(w.ClientSize.Height, OnScreen((Control)w.Content!, w).Height, 0);
+        }
+
+        UiScale.SetFactor(1.0);
+        Pump();
+        Assert.Equal(1.0, UiScale.GetApplied(w));
+        Assert.Null(Host(w).LayoutTransform);
+    }
+
     /// <summary>The Settings sheet (where Interface Size is picked) must stay whole when the
     /// content has only its designed minimum width — at 200% that is a normal 1560 px window.
     /// It was a fixed 1000 px card, cut off on both sides (close button and rail edge) below
@@ -264,6 +367,8 @@ public class UiScaleTests : IDisposable
     [InlineData(2.0, 1560.0, 1000.0)]
     [InlineData(1.25, 1280.0, 800.0)]
     [InlineData(1.0, 1280.0, 800.0)]
+    [InlineData(0.6, 780.0, 500.0)]
+    [InlineData(0.8, 1366.0, 728.0)]
     public void SettingsSheet_FitsTheWindow(double f, double width, double height)
     {
         AddToPlaylistDialogTests.EnsureAppStyles();
@@ -334,7 +439,7 @@ public class UiScaleTests : IDisposable
         Assert.Equal(175, vm.UiScalePercent);
         Assert.Equal(1.75, UiScale.Factor);
         Assert.Equal(175, vm.SelectedUiScaleOption!.Percent);
-        Assert.Equal(7, vm.UiScaleOptions.Count);
+        Assert.Equal(11, vm.UiScaleOptions.Count);
 
         vm.SelectedUiScaleOption = vm.UiScaleOptions.Single(o => o.Percent == 125);
         Assert.Equal(1.25, UiScale.Factor);
@@ -343,6 +448,10 @@ public class UiScaleTests : IDisposable
 
         vm.UiScalePercent = 160;                     // not a choice: snaps
         Assert.Equal(150, vm.UiScalePercent);
+        vm.SelectedUiScaleOption = vm.UiScaleOptions.Single(o => o.Percent == 60);
+        Assert.Equal(0.6, UiScale.Factor);
+        Assert.Equal("60%", vm.SelectedUiScaleOption!.Label);
+        vm.UiScalePercent = 150;
         vm.SelectedUiScaleOption = null;             // ComboBox rebuild: ignored
         Assert.Equal(150, vm.UiScalePercent);
     }
@@ -370,6 +479,8 @@ public class UiScaleTests : IDisposable
     /// 22 px by area, so a stroke keeps its weight wherever it falls: every source column counts
     /// once, none twice or not at all, and the total coverage is kept.</summary>
     [Theory]
+    [InlineData(12)]
+    [InlineData(15)]
     [InlineData(18)]
     [InlineData(22)]
     [InlineData(25)]
@@ -461,5 +572,34 @@ public class UiScaleTests : IDisposable
             main.CaptureRenderedFrame()!.Save(Path.Combine(dir, $"main-window-{pct}.png"));
             main.Close();
         }
+    }
+
+    /// <summary>12-10, mini player menu tooltips read "Shuffl", "Repeat:": PopupScaleFit turned
+    /// layout rounding off for itself, and the setting is inherited, so the whole popup lost it — a
+    /// tooltip's text measured 41.74 wide, its window came out 59 (not 60) and the text was given 41,
+    /// wrapping the last letters out of sight (logged live). The content must keep rounding (whole
+    /// desired sizes), and arranged in a host a fraction short it still gets its whole desired width.</summary>
+    [AvaloniaFact]
+    public void PopupScaleFit_KeepsLayoutRoundingForItsContent_SoTextIsNeverGivenLessThanItNeeds()
+    {
+        var text = new TextBlock { Text = "Shuffle", FontSize = 12, TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+        var fit = new PopupScaleFit { Child = text };
+        Assert.False(fit.UseLayoutRounding);
+        Assert.True(text.UseLayoutRounding);
+
+        var host = new Window { Content = fit, SizeToContent = SizeToContent.WidthAndHeight };
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var desired = text.DesiredSize.Width;
+            Assert.Equal(Math.Ceiling(desired), desired, 3); // rounded up to whole units
+            // The host a fraction short of the content (what the popup window did).
+            fit.Measure(Size.Infinity);
+            fit.Arrange(new Rect(0, 0, desired - 0.74, text.DesiredSize.Height));
+            Assert.True(text.Bounds.Width >= desired - 0.001, $"text got {text.Bounds.Width}, needs {desired}");
+            Assert.Equal(1, text.TextLayout.TextLines.Count);
+        }
+        finally { host.Close(); }
     }
 }

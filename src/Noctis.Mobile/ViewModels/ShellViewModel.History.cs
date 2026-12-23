@@ -27,8 +27,8 @@ public sealed partial class ShellViewModel
 
     /// <summary>How much of a song (percent) must be heard before it counts as a play (play count,
     /// Last Played, Listening History): the computer's "Count a play after", the same
-    /// <see cref="AppSettings.PlayCountThresholdPercent"/> in the phone's own settings file. 0, the
-    /// computer's default, counts a song as soon as it plays. Scrobbling keeps its own Last.fm rule
+    /// <see cref="AppSettings.PlayCountThresholdPercent"/> in the phone's own settings file: half the
+    /// song on a new install, 0 (as soon as it plays) in a settings file from before the setting. Scrobbling keeps its own Last.fm rule
     /// (half the song or four minutes: PhoneScrobbler) and is not affected.</summary>
     public int PlayCountThresholdPercent { get; private set; }
 
@@ -108,11 +108,11 @@ public sealed partial class ShellViewModel
         }, TaskScheduler.Default).Unwrap();
     }
 
-    internal async Task LoadHistoryPrefsAsync()
+    internal async Task LoadHistoryPrefsAsync(AppSettings? saved = null)
     {
         try
         {
-            var settings = await Library.Persistence.LoadSettingsAsync();
+            var settings = saved ?? await Library.Persistence.LoadSettingsAsync();
             if (!_historySetBeforeLoad.Contains(nameof(ShareHistoryWithComputer))) ShareHistoryWithComputer = settings.MobileShareHistory;
             if (!_historySetBeforeLoad.Contains(nameof(PickUpOnComputer))) PickUpOnComputer = settings.MobilePickUpOnComputer;
             if (!_historySetBeforeLoad.Contains(nameof(KeepHistoryDays))) KeepHistoryDays = settings.MobileKeepHistoryDays;
@@ -180,6 +180,9 @@ public sealed partial class ShellViewModel
 
     private void OnAccountSyncProgress(object? sender, NoctisSyncProgress progress)
     {
-        if (progress.Stage == NoctisSyncStage.Done && PickUpOnComputer) Marshal(PickUp.Flush);
+        if (progress.Stage != NoctisSyncStage.Done) return;
+        // The computer's play counts came in (counts only grow): Home's Most Played re-reads them.
+        Marshal(Library.RefreshRecents);
+        if (PickUpOnComputer) Marshal(PickUp.Flush);
     }
 }

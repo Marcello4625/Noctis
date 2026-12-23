@@ -21,9 +21,9 @@ namespace Noctis.Mobile.Views;
 /// Every ⋯ menu on the phone (<see cref="ShellViewModel.PopMenu"/>: a song's, album's, playlist's
 /// or artist's actions, or the Library tab's): the glass card grows out of <see cref="Anchor"/>,
 /// the ⋯ button tapped (or the row or tile held), as Apple's context menus and the desktop's
-/// right-click menu do: a short spring from 0.85 round the button, the frost, the rows and a light
-/// dim behind fading in together; closing heads back into the button, quicker (the numbers and
-/// the old ones beside them: the constants below). It opens down from the button when it fits
+/// right-click menu do: a short spring from 0.85 round the button, the frost whole from its first
+/// frame, the rows and a light dim behind fading in over it; closing heads back into the button,
+/// quicker (the numbers and the old ones beside them: the constants below). It opens down from the button when it fits
 /// above the mini player and tab bar, else up from it, else wherever it has the most room, its
 /// rows then scrolling.
 /// Like the desktop's glass menus it fades the GlassPanel's own <see cref="GlassPanel.Fade"/> and
@@ -35,9 +35,9 @@ public partial class PopMenu : UserControl
     // The phone's pop (tester 11-04: the desktop numbers read awkward on a phone). Measured old
     // -> new: open 280 ms easeOutQuint (0.22,1,0.36,1) from 0.9, fade 160 ms, rows staggered in
     // over up to 400 ms -> 340 ms spring (PopSpringEase, zeta 0.75: 90 % in ~85 ms, a 2.8 %
-    // overshoot, settled by the end) from 0.85, the frost, the content and the dim in over
-    // 160 ms on the desktop dialogs' long ease-out (0.16,1,0.3,1), rows fading with the card and
-    // never moving on their own. Close 150 ms accelerate (0.4,0,1,1) to 0.94 -> 200 ms back to
+    // overshoot, settled by the end) from 0.85, the content and the dim in over 160 ms on the
+    // desktop dialogs' long ease-out (0.16,1,0.3,1) over a frost whole from the start (beta 6),
+    // rows fading with the card and never moving on their own. Close 150 ms accelerate (0.4,0,1,1) to 0.94 -> 200 ms back to
     // 0.85 at the anchor: the shrink on a quick ease-out (0.2,0,0,1), so it visibly heads home,
     // the fade on the accelerate, so it is gone as it lands.
     internal const double PopScale = 0.85;
@@ -54,6 +54,18 @@ public partial class PopMenu : UserControl
     internal static readonly Avalonia.Animation.Easings.Easing PopFadeEase = new CubicBezierEase(0.16, 1, 0.3, 1);
     internal static readonly Avalonia.Animation.Easings.Easing PopCloseEase = new CubicBezierEase(0.2, 0, 0, 1);
     internal static readonly Avalonia.Animation.Easings.Easing PopCloseFadeEase = new CubicBezierEase(0.4, 0, 1, 1);
+
+    // The glass is lite while it moves (GlassPanel.Lite: one blur, no spill, no lens; on an S23 the
+    // full glass cost frames over 25 ms through most of the pop, 11-14): lite from the first frame
+    // of the open, cross-fading into the full glass once the spring has run (LiteOutMs), and back to
+    // lite as the close starts (LiteInMs, quick: the card is still at full strength then).
+    internal const double LiteOutMs = 140;
+    internal const double LiteInMs = 90;
+
+    // Bumped by every pose change of a glass: a deferred cross-fade of an older run sees it changed.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GlassPanel, System.Runtime.CompilerServices.StrongBox<int>> LiteRuns = new();
+
+    private static int NextLiteRun(GlassPanel glass) => ++LiteRuns.GetOrCreateValue(glass).Value;
 
     /// <summary>The card's width for an item's menu, and for the Library's three rows.</summary>
     internal const double ItemWidth = 250, LibraryWidth = 250;
@@ -83,6 +95,39 @@ public partial class PopMenu : UserControl
     public PopMenu()
     {
         InitializeComponent();
+        // One built view per kind of menu, kept while another kind shows: the content presenter
+        // keeps only the last one, so a sort menu in between threw the song menu's rows away and
+        // the next ⋯ built them all again (4 MB, headless) inside the tap's frame.
+        var kinds = MenuContent.DataTemplates.ToList();
+        MenuContent.DataTemplates.Clear();
+        MenuContent.DataTemplates.Add(new KeptViews(kinds));
+    }
+
+    /// <summary>The menu's templates, each building its view once into one host that stays in
+    /// the tree: the kind asked for shows, rebound to the new menu, and the others are hidden
+    /// with their last menu (taken out and put back, a view had all its styles applied again:
+    /// 2.8 MB a switch).</summary>
+    private sealed class KeptViews(IReadOnlyList<Avalonia.Controls.Templates.IDataTemplate> kinds) : Avalonia.Controls.Templates.IDataTemplate
+    {
+        private readonly Panel _host = new();
+        private readonly Dictionary<Avalonia.Controls.Templates.IDataTemplate, Control> _built = new();
+
+        public bool Match(object? data) => kinds.Any(k => k.Match(data));
+
+        public Control? Build(object? param)
+        {
+            var kind = kinds.FirstOrDefault(k => k.Match(param));
+            if (kind == null) return null;
+            if (!_built.TryGetValue(kind, out var view))
+            {
+                if (kind.Build(param) is not { } made) return null;
+                _built[kind] = view = made;
+                _host.Children.Add(view);
+            }
+            view.DataContext = param;
+            foreach (var (k, v) in _built) v.IsVisible = ReferenceEquals(k, kind);
+            return _host;
+        }
     }
 
     /// <summary>What the open card grew out of: the ⋯ button, or the held row or tile; null when
@@ -95,6 +140,32 @@ public partial class PopMenu : UserControl
         _top = TopLevel.GetTopLevel(this);
         _top?.AddHandler(Button.ClickEvent, OnTapped, RoutingStrategies.Bubble, handledEventsToo: true);
         _top?.AddHandler(LongPress.FiredEvent, OnTapped, RoutingStrategies.Bubble, handledEventsToo: true);
+    }
+
+    /// <summary>How long after the shell appears the song menu's card is built while hidden
+    /// (<see cref="ShellView.PrebuildMenuSoon"/>).</summary>
+    internal const double PrebuildDelayMs = 2500;
+
+    /// <summary>
+    /// Builds the song menu's card (the ⋯ every list and Now Playing opens) while nothing is on
+    /// screen, a moment after launch (the Android head asks, through ShellView): the first open
+    /// otherwise built its rows inside the tap's frame, a 61-75 ms stall on an S23 (11-14) that
+    /// every later open skips, the built view
+    /// being recycled and only rebound (see Close). A hidden card is never measured, so it is
+    /// shown for this one layout pass, inert, and hidden again before any frame draws it; the
+    /// next open of a song's menu rebinds it to that song. Skipped once any menu has opened.
+    /// </summary>
+    internal void Prebuild()
+    {
+        if (_shell == null || IsVisible || MenuContent.Content != null || !this.IsAttachedToVisualTree()) return;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        MenuContent.Content = ContextSheetViewModel.ForTrack(_shell, new Noctis.Models.Track { Title = string.Empty, Artist = string.Empty });
+        Card.Width = ItemWidth;
+        IsHitTestVisible = false;
+        IsVisible = true;
+        UpdateLayout();
+        IsVisible = false;
+        Services.FrameStallMonitor.AddTime("menu prebuild", System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -150,6 +221,13 @@ public partial class PopMenu : UserControl
     }
 
     private void Open(object menu)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { OpenCore(menu); }
+        finally { Services.FrameStallMonitor.AddTime("menu open", System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds); }
+    }
+
+    private void OpenCore(object menu)
     {
         var run = ++_run;
         Anchor = _pending is { } pending && pending.IsAttachedToVisualTree() && pending.IsEffectivelyVisible ? pending : null;
@@ -212,7 +290,9 @@ public partial class PopMenu : UserControl
         {
             if (run != _run) return;
             IsVisible = false;
-            MenuContent.Content = null;
+            // The menu keeps its content: the next menu of the same kind (every song's ⋯ is
+            // one) recycles the built view and only rebinds it. Cleared, every open built the
+            // card's rows again: ~200 ms of the tap's frame on the emulator (11-06).
             Anchor = null;
             PopDone(Card, Glass, Body, Dim);
         }, TimeSpan.FromMilliseconds(PopCloseMs));
@@ -227,21 +307,29 @@ public partial class PopMenu : UserControl
     internal static void PopFrom(Control card, GlassPanel glass, Control body, RelativePoint origin, PopPose pose, Control? scrim = null)
     {
         PopDone(card, glass, body, scrim);
+        NextLiteRun(glass);
         glass.Fade = 0;
+        glass.Lite = 1;
         body.Opacity = 0;
         if (scrim != null) scrim.Opacity = 0;
         card.RenderTransform = pose.Transform();
         card.RenderTransformOrigin = origin;
     }
 
-    /// <summary>The pop: the card springs to full size (<see cref="PopOpenMs"/>) while the glass,
-    /// the body and the dim behind fade in together (<see cref="PopFadeMs"/>). Run once the
-    /// <see cref="PopFrom"/> pose has been drawn (<see cref="AfterFirstFrame"/>). Only
-    /// RenderTransform, Opacity and the glass's Fade move: no layout per frame.</summary>
+    /// <summary>The pop: the card springs to full size (<see cref="PopOpenMs"/>) while the body
+    /// and the dim behind fade in together (<see cref="PopFadeMs"/>), over the glass, which is
+    /// whole from the first frame. Run once the <see cref="PopFrom"/> pose has been drawn
+    /// (<see cref="AfterFirstFrame"/>). Only RenderTransform, Opacity and the glass's Fade move: no
+    /// layout per frame.
+    /// Beta 6 (testers: "the glass appears a few ms after the menu"): the glass used to fade in on
+    /// the rows' curve, and a frost at half strength is the backdrop still showing through, sharp,
+    /// while half-opaque text already reads: the rows were seen first and the glass "popped in"
+    /// frames later. The rows now never stand on less glass than their own opacity.</summary>
     internal static void PopIn(Control card, GlassPanel glass, Control body, Control? scrim = null)
     {
         var fade = TimeSpan.FromMilliseconds(PopFadeMs);
-        glass.Transitions = new Transitions { new DoubleTransition { Property = GlassPanel.FadeProperty, Duration = fade, Easing = PopFadeEase } };
+        glass.Transitions = null;
+        glass.Fade = 1;
         body.Transitions = new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = fade, Easing = PopFadeEase } };
         if (scrim != null)
             scrim.Transitions = new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = fade, Easing = PopFadeEase } };
@@ -249,19 +337,33 @@ public partial class PopMenu : UserControl
         {
             new TransformOperationsTransition { Property = RenderTransformProperty, Duration = TimeSpan.FromMilliseconds(PopOpenMs), Easing = PopEase },
         };
-        glass.Fade = 1;
         body.Opacity = 1;
         if (scrim != null) scrim.Opacity = 1;
         card.RenderTransform = PopPose.Rest.Transform();
+
+        // At rest: into the full glass.
+        var run = NextLiteRun(glass);
+        DispatcherTimer.RunOnce(() =>
+        {
+            if (LiteRuns.TryGetValue(glass, out var now) && now.Value != run) return;
+            glass.Transitions = new Transitions { new DoubleTransition { Property = GlassPanel.LiteProperty, Duration = TimeSpan.FromMilliseconds(LiteOutMs) } };
+            glass.Lite = 0;
+        }, TimeSpan.FromMilliseconds(PopOpenMs));
     }
 
     /// <summary>The pop reversed, quicker (<see cref="PopCloseMs"/>): back to
-    /// <paramref name="pose"/> toward where it grew from on a quick ease-out while the glass, the
-    /// body and the dim fade on an accelerate; hide the card once it is done.</summary>
+    /// <paramref name="pose"/> toward where it grew from on a quick ease-out while the body and
+    /// the dim fade on an accelerate; the host hides the card once it is done. The glass stays
+    /// whole under the fading rows and goes with the card (beta 6: faded with them, it lingered as
+    /// a ghost after the rows had gone).</summary>
     internal static void PopOut(Control card, GlassPanel glass, Control body, PopPose pose, Control? scrim = null)
     {
         var duration = TimeSpan.FromMilliseconds(PopCloseMs);
-        glass.Transitions = new Transitions { new DoubleTransition { Property = GlassPanel.FadeProperty, Duration = duration, Easing = PopCloseFadeEase } };
+        NextLiteRun(glass);
+        glass.Transitions = new Transitions
+        {
+            new DoubleTransition { Property = GlassPanel.LiteProperty, Duration = TimeSpan.FromMilliseconds(LiteInMs) },
+        };
         body.Transitions = new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = duration, Easing = PopCloseFadeEase } };
         if (scrim != null)
             scrim.Transitions = new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = duration, Easing = PopCloseFadeEase } };
@@ -269,7 +371,7 @@ public partial class PopMenu : UserControl
         {
             new TransformOperationsTransition { Property = RenderTransformProperty, Duration = duration, Easing = PopCloseEase },
         };
-        glass.Fade = 0;
+        glass.Lite = 1;
         body.Opacity = 0;
         if (scrim != null) scrim.Opacity = 0;
         card.RenderTransform = pose.Transform();
@@ -339,7 +441,7 @@ public partial class PopMenu : UserControl
         var height = Math.Min(Card.DesiredSize.Height, bottom - top);
 
         double x, y;
-        if (Anchor is { } anchor && host != null && anchor.TranslatePoint(default, host) is { } at)
+        if (Anchor is { } anchor && host != null && LaidOutAt(anchor, host) is { } at)
         {
             var a = new Rect(at, anchor.Bounds.Size);
             x = a.Center.X >= size.Width / 2 ? a.Right - width : a.Left;
@@ -376,6 +478,15 @@ public partial class PopMenu : UserControl
         Card.Margin = new Thickness(x, y, 0, 0);
     }
 
+    /// <summary>
+    /// Where <paramref name="anchor"/> is laid out in <paramref name="host"/>, without its own
+    /// render transform: a ⋯ shrinks while pressed (scale 0.96, MobileStyles), and placed from its
+    /// shrunk box the card landed up to a pixel off the button, by how far the press had got when
+    /// the finger lifted (a loaded headless run: origin 701.52 for a button at 701, card 284 for 283).
+    /// </summary>
+    private static Point? LaidOutAt(Visual anchor, Visual host) =>
+        anchor.GetVisualParent() is { } parent ? parent.TranslatePoint(anchor.Bounds.Position, host) : anchor.TranslatePoint(default, host);
+
     /// <summary>How far down the card may reach: above the tab bar and mini player on a page or
     /// the Queue (whose tab bar stays up), above the gesture bar over Now Playing and Lyrics.</summary>
     private double BottomLimit(double height)
@@ -390,7 +501,7 @@ public partial class PopMenu : UserControl
     private RelativePoint Origin()
     {
         var card = new Rect(Card.Margin.Left, Card.Margin.Top, Card.Width, Card.Bounds.Height > 0 ? Card.Bounds.Height : Card.DesiredSize.Height);
-        if (Anchor is not { } anchor || this.GetVisualParent() is not { } host || anchor.TranslatePoint(default, host) is not { } at || card.Width <= 0)
+        if (Anchor is not { } anchor || this.GetVisualParent() is not { } host || LaidOutAt(anchor, host) is not { } at || card.Width <= 0)
             return RelativePoint.Center;
         var x = at.X + anchor.Bounds.Width / 2 - card.X;
         var y = at.Y + anchor.Bounds.Height / 2 - card.Y;

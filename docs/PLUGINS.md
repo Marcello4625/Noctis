@@ -28,7 +28,7 @@ deciding whether to install one.
 
 ## What a plugin can do
 
-API **1.6** (Noctis 1.6.6 and later; 1.2 since 1.5.9; 1.1 since 1.5.3):
+API **1.10** (Noctis 1.7.4 and later; 1.9 since 1.7.3; 1.8 since 1.7.0; 1.7 since 1.6.9; 1.3 to 1.6 since 1.6.6; 1.2 since 1.5.9; 1.1 since 1.5.3):
 
 | Area | What | Permission |
 |---|---|---|
@@ -36,18 +36,19 @@ API **1.6** (Noctis 1.6.6 and later; 1.2 since 1.5.9; 1.1 since 1.5.3):
 | Audio taps | Live beat pulse and spectrum of what is playing | — |
 | Visual layers | A control drawn behind the lyrics (offered as a style in Settings' Flowing background picker) | — |
 | Lyrics motion | How the letters of word-synced lyrics move, and which lines read right to left (1.5) | — |
+| Lyrics renderer | Draw the lyric lines yourself, in place of Noctis's own, once the user picks your renderer in Settings → Lyrics (1.8) | — |
 | Views | A page of your own, opened from Settings → Plugins ("Open &lt;name&gt;") in its own window (1.3), at the size it asks for (1.5) | — |
 | Album page | Show an album's page in the main window (1.3) | — |
 | Scrobble hook | Called when a track counts as listened (half its length or 4 minutes) | — (`playback.read`) |
 | Settings | Settings you declare in plugin.json, drawn by Noctis in Settings → Plugins | — |
 | Storage | A private data folder that survives updates | — |
 | Playback control | Play, pause, next, previous, seek; since 1.3 play a list of library tracks; since 1.5 read the queue, set what is up next and hear when the user queues songs | `playback.control` |
-| Library | Read-only search over the library, or all of it, and since 1.4 the playlists (copies, never live objects) | `library.read` |
+| Library | Read-only search over the library, or all of it, since 1.4 the playlists (copies, never live objects), and since 1.7 the lyric lines Noctis already has for a song | `library.read` |
 | BPM and key | Set the BPM and musical key of library tracks (in Noctis only, never in files) | `library.write.analysis` |
 | Add to library | Add audio files the plugin saved (downloads, conversions) to the library, and read the music folders (1.5) | `library.import` |
 | Decode audio | Decode a song file to mono PCM for offline analysis, with the ffmpeg Noctis ships (1.6) | `audio.decode` |
 | Lyrics | A lyrics provider that joins the online lyrics search | `lyrics.provider` |
-| Track menu | Entries in the track context menu | `menu.commands` |
+| Track menu | Entries in the track context menu; since 1.7 also on the artist page's menu and the Songs page's top bar | `menu.commands` |
 | Notices | A short message in the app's notice pill | `notifications` |
 
 Not available (yet): writing other library fields or file tags, editing single queue entries
@@ -125,6 +126,8 @@ samples live in the repository:
 - `samples/Noctis.SamplePlugin` — *Pulse Ring*, a visual layer that breathes with the beat.
 - `samples/Noctis.SamplePlugin.TrackTools` — *Track Tools*: a track-menu command using
   library search and a notice, a lyrics provider stub, a scrobble hook, and declared settings.
+- `samples/Noctis.SamplePlugin.LyricsRenderer` — *Word Light* (API 1.8): a lyrics renderer that
+  draws each line itself and lights the words as they are sung; see [Lyrics renderers](#lyrics-renderers).
 - `plugins/Noctis.Plugins.Kawarp` — a Skia-shader visual layer (Noctis also ships Kawarp built in;
   this copy stays as a realistic visual-layer example).
 - `plugins/Noctis.Plugins.AlbumTown` — *Album Town* (API 1.4): a view of its own where your albums
@@ -138,8 +141,8 @@ samples live in the repository:
   lyrics motion and right-to-left layout through `RegisterLyricsEffect`, with no allocation per frame.
 - `plugins/Noctis.Plugins.YouTubeImport` — *Add from YouTube* (API 1.5): a view of its own that
   downloads audio with yt-dlp (installed and kept current by the plugin, checked against the
-  release's SHA-256 list), tags it with the app's TagLib#, and adds it through
-  `host.LibraryImport`.
+  release's SHA-256 list), tags it with the app's TagLib#, adds it through
+  `host.LibraryImport`, and its Show button opens the song with `ShowTrack` (1.10).
 - `plugins/Noctis.Plugins.Chords` — *Chords* (API 1.6): estimates the playing song's chords from
   its audio, decoded through `host.AudioDecoder`, and shows them in time with the song in a view
   of its own.
@@ -255,21 +258,24 @@ Everything lives in the `Noctis.Plugins` namespace.
 | `void Log(string)` | 1.0 | | Writes to the Noctis debug log, prefixed with the plugin name. |
 | `void RegisterVisualLayer(IVisualLayerProvider)` | 1.0 | | A lyrics-page background layer. |
 | `string PluginDirectory` | 1.1 | | The folder the plugin was loaded from. Assemblies are loaded from memory, so `Assembly.Location` is empty: use this for bundled files. |
-| `IPlaybackControl Playback` | 1.1 | `playback.control` | `PlayPause()`, `Play()`, `Pause()`, `Next()`, `Previous()`, `Seek(TimeSpan)`; since 1.3 `PlayTracks(trackIds, startIndex = 0)` replaces the queue with those library tracks (unknown ids are skipped); since 1.5 `GetQueue()`, `SetUpNext(trackIds)` and the `TracksQueued` event, see [The queue](#the-queue). Safe from any thread. |
+| `IPlaybackControl Playback` | 1.1 | `playback.control` | `PlayPause()`, `Play()`, `Pause()`, `Next()`, `Previous()`, `Seek(TimeSpan)`; since 1.3 `PlayTracks(trackIds, startIndex = 0)` replaces the queue with those library tracks (unknown ids are skipped); since 1.5 `GetQueue()`, `SetUpNext(trackIds)` and the `TracksQueued` event; since 1.7 `QueueTracks(trackIds, playNext)`, see [The queue](#the-queue); since 1.9 `PlayServerAlbumAsync(albumId, shuffle)` and `QueueServerAlbumAsync(albumId, playNext)` for albums of the user's media servers. Safe from any thread. |
 | `ILibraryReader Library` | 1.1 | `library.read` | `TrackCount`, `Search(query, limit = 50)` (every word must appear in title, artist or album; accent- and case-insensitive; max 500); since 1.2 `GetAll()`, every track; since 1.4 `GetPlaylists()`, see below. |
 | `IPluginSettings Settings` | 1.1 | | Declared settings (see above). |
 | `void Notify(string)` | 1.1 | `notifications` | A notice pill for ~4 s. At most one per second per plugin; long text is cut at 200 characters. |
 | `IDisposable RegisterLyricsProvider(ILyricsProvider)` | 1.1 | `lyrics.provider` | See below. |
 | `IDisposable RegisterTrackCommand(string label, string? icon, Action<TrackInfo>)` | 1.1 | `menu.commands` | Menu entry in the track context menu. `icon`: SVG path data (24×24 box) or null. The handler runs on the UI thread. |
 | `IDisposable RegisterTrackCommand(string label, string? icon, Func<TrackInfo, Task>)` | 1.1 | `menu.commands` | Async variant. |
+| `IDisposable RegisterLibraryCommand(string label, string? icon, LibraryCommandPlaces places, Action<LibraryCommandContext>)` | 1.7 | `menu.commands` | An entry on library pages: `ArtistPage` (the artist page's "…" menu; the context carries the `Artist`) and/or `SongsPage` (an icon button in the Songs page's top bar, next to Shuffle; needs `icon`). The handler runs on the UI thread. |
 | `IDisposable OnTrackScrobbled(Action<TrackInfo, DateTimeOffset>)` | 1.1 | | Fires when a track counts as listened (Last.fm rule), with its start time, whether or not a scrobbling service is connected. |
 | `ITrackAnalysisWriter TrackAnalysis` | 1.2 | `library.write.analysis` | Sets BPM and key of library tracks; see below. |
 | `IDisposable RegisterView(IPluginViewProvider)` | 1.3 | | A view of your own; see [Views](#views). |
 | `bool OpenView(IPluginViewProvider)` | 1.3 | | Opens a view you registered (from a menu command, say). False when it is not registered or the plugin stopped. |
 | `bool ShowAlbum(string albumId)` | 1.3 | | Shows the album's page (`TrackInfo.AlbumId`) in the main window and brings it forward. False for an unknown album. |
+| `bool ShowTrack(string trackId)` | 1.10 | | Shows a library song (`TrackInfo.Id`, e.g. from `LibraryImport.ImportFilesAsync`) on its album's page, scrolled to and highlighted, and brings the main window forward. Settings closes when the plugin's view was shown there (since 1.7.4 `ShowAlbum` does too). False for a song the library does not show. |
 | `IDisposable RegisterLyricsEffect(ILyricsEffect)` | 1.5 | | How word-synced lyrics move; see [Lyrics effects](#lyrics-effects). |
 | `ILibraryImport LibraryImport` | 1.5 | `library.import` | Adds audio files the plugin saved to the library; see [Adding files to the library](#adding-files-to-the-library). |
 | `IAudioDecoder AudioDecoder` | 1.6 | `audio.decode` | Decodes a song file to mono PCM; see [Decoding songs for analysis](#decoding-songs-for-analysis). |
+| `IDisposable RegisterLyricsRenderer(ILyricsRenderer)` | 1.8 | | Draws the lyric lines in place of Noctis's own, once the user picks it; see [Lyrics renderers](#lyrics-renderers). |
 
 Using a hook without declaring its permission throws `PluginPermissionException`.
 
@@ -300,6 +306,9 @@ API 1.5, `playback.control`:
   order, while the current song plays on (unknown ids are skipped; explicit songs are left out while
   Settings hides them). Noctis's own Shuffle is switched off, because the order is now yours; Track
   Radio ends; Repeat All repeats the playing song and this list. It does not raise `TracksQueued`.
+- `void QueueTracks(IReadOnlyList<string> trackIds, bool playNext)` (1.7): Play Next (`true`, to
+  the front, in this order) or Add to Queue (`false`, to the end), exactly like the app's own menu
+  entries: Shuffle stays as it is, the queue notice shows and `TracksQueued` is raised.
 - `event EventHandler<TracksQueuedEventArgs> TracksQueued`: the user queued songs themselves (Play
   Next or Add to Queue, one song or a batch), raised on the UI thread after the queue changed, with
   `TrackIds` (in the order they now stand) and `PlayNext` (true: they went to the front; false: the
@@ -340,6 +349,103 @@ switch the plugin off) and Noctis's own motion comes back.
 
 Noctis draws words of joining scripts (Arabic, Persian, Syriac, N'Ko and others) in one piece in any
 case, with or without an effect: drawn letter by letter they lost their joined forms.
+
+### Lyrics renderers
+
+```csharp
+public interface ILyricsRenderer
+{
+    string Name { get; }                                       // shown in the Settings picker
+    bool SupportsSurface(LyricsSurface surface) => true;       // Page, SidePanel, MiniPlayer
+    ILyricsLineView? CreateLine(LyricsLineInfo line);          // null: Noctis draws this line
+}
+
+public interface ILyricsLineView
+{
+    Size Measure(double availableWidth, in LyricsLineStyle style);
+    bool Render(DrawingContext context, Size size, in LyricsLineFrame frame); // true: draw me next frame too
+}
+```
+
+API 1.8, no permission, `"minAppVersion": "1.7.0"`. Where an effect only poses the letters
+Noctis draws, a renderer draws each lyric line itself, for example on a canvas of its own with its
+own motion. Register it in `Initialize` with `host.RegisterLyricsRenderer(renderer)`; it then shows
+in **Settings → Lyrics → Lyrics Renderer** (the row appears only while a renderer is installed).
+Noctis never switches to it by itself: the user picks it, the default stays Noctis's own lines, and
+the choice is stored as `<plugin id>/<renderer name>`. While the plugin is off the choice is kept
+and Noctis draws its own lines; they switch back when the plugin returns.
+
+What Noctis keeps, so every renderer gets it for free and the page behaves the same:
+
+- the list of lines, its layout (from the size you measure), scrolling to the sung line and the
+  glide, auto-follow and its pause, which lines are active (duets light two at once);
+- each line's button: click-to-seek, the screen reader name, the active line's growth, the depth
+  blur of lines away from the sung one, the fade of far lines, duet alignment of the line box;
+- loading, timing and offsets of the lyrics, the tabs, the Written By credit, the background.
+
+What the renderer does: measure and draw the inside of a line.
+
+- `CreateLine` gets a copy of the line (`LyricsLineInfo`): `Text`, `StartMs`/`EndMs` (null when
+  unknown), `Words` (each `Text`, `StartMs`, `EndMs`), `Voice` (`Main`, `Second`, `Group`),
+  `IsInterlude` (the intro or gap dots, empty text), `BackgroundWords`, `Romanization` and
+  `RomanizationWords`, `Translation`. It is called each time Noctis builds the line (lyrics load,
+  the renderer is picked, a lyrics view opens); return null to let Noctis draw that one line.
+- `Measure(availableWidth, style)` returns the size of the line at the column's width; the height
+  must hold every row you draw. It runs when the width, the font size (it follows the window) or a
+  colour changes, not per frame: build your text layouts here. `LyricsLineStyle` carries the
+  `FontFamily`, `FontSize`, `Foreground` and `Accent` colours Noctis would use on that surface, the
+  `Surface`, and whether Settings shows background vocals, romanization and translations.
+- `Render(context, size, frame)` draws at (0, 0) to `size`. `LyricsLineFrame` carries
+  `PositionMs` (the audible position with the lyrics offset applied: smooth while playing, still
+  while paused; compare it with the words' `StartMs`), `State` (`Unsynced`, `Upcoming`, `Active`,
+  `Past`), `IsLeading` (the list is gliding to this line just before it starts),
+  `InterludeProgress` (0 to 1 through an active gap, else NaN), `IsRightToLeft`, `IsPlaying` and the
+  `Style`. Return true while the line moves (words sweeping, a spring settling) and Noctis draws it
+  again next frame; return false at rest and it is drawn again only when its state, size or style
+  changes. Do not allocate in `Render` (no strings, LINQ, closures, new brushes or layouts): a
+  per-frame allocation on every line turns into garbage-collection stutter on the whole page.
+
+Rules:
+
+- Everything is called on the UI thread, from inside Noctis's own line control: one line never
+  draws twice at once, and you need no locks. Keep both calls quick.
+- An exception from `SupportsSurface`, `CreateLine`, `Measure` or `Render` stops that line at once;
+  right after the frame Noctis's own lines come back on every surface, the plugin is stopped
+  (**Failed**, with the reason on its card) and a notice says so. The user's choice stays stored,
+  so switching the plugin on again brings the renderer back. Noctis cannot catch what your own
+  timers or callbacks throw later: catch that yourself.
+- A single call that holds the UI thread for more than a second counts as a failure too ("blocked
+  Noctis for … ms"), as for any other plugin callback.
+- Once the renderer is withdrawn (you dispose the registration, the plugin is switched off or
+  fails, the user picks another) Noctis never calls it or its lines again, even a line still on
+  screen for a frame. A lyrics view that closes lets go of every line; they are created again
+  (`CreateLine`) when it opens.
+- What `Render` draws is clipped to the line's box plus half the font size on every side (room for
+  a glow or a lifted word); nothing reaches the rest of the window. Close every `Push…` you open
+  (`using`). `Measure` is bounded: a width over the column is cut to it, a height to 40 times the
+  font size, and NaN, infinite or negative sizes are taken as 0 (or the full width).
+- The name is shown as you give it, cleaned: line breaks and tabs become spaces, invisible
+  formatting characters (bidi overrides, zero-width spaces) are dropped, and it is cut to 60
+  characters. The stored choice is `<plugin id>/<that name>`; Noctis drops a stored value that is
+  not of that form. A label already in the picker (Noctis's own "Noctis", or another renderer's) is
+  followed by the plugin id.
+- Lyrics effects (`RegisterLyricsEffect`) keep working on Noctis's own lines; a renderer does not
+  switch them off, and Noctis still asks the effect which lines read right to left
+  (`frame.IsRightToLeft`).
+- A renderer draws; it gets no Avalonia control of its own in the list, no access to Noctis's view
+  models, and no way to change scrolling, timing, the active line or the lyrics themselves. (Like
+  every code plugin it runs in Noctis's process with the user's rights: the boundaries above keep a
+  buggy renderer from breaking the lyrics, they are not a sandbox against a malicious one. With the
+  Community plugins switch off, no community renderer runs at all.)
+- `SupportsSurface` says where it draws: the lyrics page, the side panel and the mini player by
+  default. Where it says no, Noctis draws.
+- `DrawingContext`, `Size`, `FontFamily` and `Color` are Avalonia types: the app supplies Avalonia,
+  as it does for visual layers and views, so build against the kit that matches the Noctis you
+  target.
+
+A renderer built against API 1.8 must set `"minAppVersion": "1.7.0"`: on an older Noctis
+`RegisterLyricsRenderer` is missing, and the call fails with `MissingMethodException` when the
+method that calls it is compiled, before any `catch` in it runs.
 
 ### Views
 
@@ -479,7 +585,7 @@ separate process, so any format Noctis plays works.
 - From the start of the file, the first audio stream, downmixed to one channel, resampled to
   `sampleRate` (clamped to 8000–48000 Hz), floats in -1..1. `maxDuration` caps the length (20
   minutes at most). Pick the lowest rate your analysis needs: 11025 Hz for 4 minutes is about 10 MB.
-- `IsAvailable` is false when Noctis found no ffmpeg (Settings → Advanced → Helper programs); then
+- `IsAvailable` is false when Noctis found no ffmpeg (Settings → Advanced → Programs and updates); then
   `DecodeMonoAsync` throws `InvalidOperationException`, as it does for a file that is not audio and
   for a decode that runs past 3 minutes. A missing file throws `FileNotFoundException`.
 - Runs off the UI thread; at most two decodes run at once across all plugins (the rest wait).
@@ -494,7 +600,7 @@ separate process, so any format Noctis plays works.
 | `library.read` | `host.Library` | Read your library and playlists (titles, artists, albums, file paths, play counts) |
 | `network` | Nothing in the API: a **disclosure** that the plugin talks to the internet. Declare it if you do. | Connect to the internet |
 | `lyrics.provider` | `RegisterLyricsProvider` | Supply lyrics to the lyrics search |
-| `menu.commands` | `RegisterTrackCommand` | Add entries to the track menu |
+| `menu.commands` | `RegisterTrackCommand`, `RegisterLibraryCommand` (1.7) | Add entries to the track menu |
 | `notifications` | `Notify` | Show short notices |
 | `library.write.analysis` | `TrackAnalysis` (1.2) | Set the BPM and musical key of library tracks (in Noctis only, never in your files) |
 | `library.import` | `LibraryImport` (1.5) | Add audio files it saved (such as downloads) to your library |
@@ -530,8 +636,8 @@ Be clear about what protects users and what does not:
    the UI thread; the budget is enforced when the call returns.
 6. **Clean unload.** Disabling or removing a plugin calls `Shutdown()`, then drops every
    subscription and registration the plugin made (player events, lyrics providers, menu
-   commands, scrobble handlers, setting handlers, visual layers) even if the plugin forgot to,
-   and makes the host object it holds inert.
+   commands, scrobble handlers, setting handlers, visual layers, lyrics effects and renderers)
+   even if the plugin forgot to, and makes the host object it holds inert.
 7. **Install checks.** A package is validated before anything is written: plugin.json must
    parse, the entry DLL must be present, the archive must stay under 2000 files / 256 MB, and
    any entry with an absolute path, a drive letter, `:` or `..` rejects the whole file
@@ -640,11 +746,49 @@ it was installed:
 
 *Get plugins* downloads always go through that check. *Install from file* does too, when the zip
 is the listed id and version, so the official zip installed by hand is still official. Anything
-else with an official plugin's id shows as a separate community card, and the official card
-offers **Replace with official** (downloads the listed zip and puts it in place; data and
-settings are kept). A copy installed before this check existed shows the same way until replaced
-or updated once. The result is kept per plugin id in settings.json (`VerifiedOfficialPlugins`)
-and dropped when the plugin is removed or replaced by another zip.
+else with an official plugin's id shows on the official card as **Local copy · not verified**,
+and the card offers **Replace with official** (downloads the listed zip and puts it in place;
+data and settings are kept). Such a copy is a community plugin: it only runs while *Community
+plugins* is on. A copy installed before this check existed shows the same way until replaced
+or updated once. The result is kept per plugin id in settings.json (`VerifiedOfficialPlugins`:
+version, zip SHA-256 and the payload hash below) and dropped when the plugin is removed or
+replaced by another zip.
+
+**The installed files are checked too.** Right after a verified install (or update, or
+*Replace with official*), Noctis hashes the plugin folder it just extracted and keeps that
+**payload hash** in the record; every load hashes the folder again and compares. A build copied
+over a verified plugin by hand, even with the same version in its plugin.json, is therefore a
+local copy (off while *Community plugins* is off; *Replace with official* offered).
+
+- **What is hashed**: every file under the plugin folder, at any depth (the entry DLL, its
+  .deps.json and every managed or native file it names, and anything else the plugin ships
+  next to it). Left out: the `.noctis-uninstalled` marker Noctis writes itself, the files a
+  file manager writes when the folder is opened (`.DS_Store`, `Thumbs.db`, `desktop.ini`),
+  and, for a plugin built for API 1.0 only, its top-level `data` folder (that was its data
+  folder; it is moved out on first load).
+- **How**: SHA-256 over the files sorted by relative path (`/`-separated, ordinal); for each,
+  the UTF-8 path's length (4 bytes, little-endian), the path, the file's length (8 bytes,
+  little-endian) and its bytes. The same function runs over a zip's entries.
+- **Data stays out of it**: a plugin's data folder is `<data>/plugin-data/<id>/`, outside the
+  plugin folder, so a plugin writing its data or cache never changes the hash.
+- **Cost**: every load (each launch, *Reload plugins*, an install) hashes each verified
+  official plugin afresh: a few ms for all of them. The checks in between (switching a plugin,
+  the cards, the Community switch) reuse that result while every file's size, write time and
+  creation time are unchanged, and hash again when any differs. Nothing is cached across
+  launches, so a copy that kept the old timestamps is still read.
+- **Records from 1.7.3 and older** have no payload hash, and the zip they were checked against
+  was deleted after the install, so there is nothing to re-check the folder against at first.
+  The first load with this version takes the folder it finds as the installed one (**trust on
+  first use**, once, logged) and marks the record *pinned*. The next time the Plugins page has
+  the list, Noctis downloads that version's listed zip (size and SHA-256 checked as for an
+  install) and settles it: a folder that matches stays verified, one that does not becomes a
+  local copy. Offline, the record stays pinned and the next page open tries again.
+
+Every start checks that record again, against the list built into the app (so it holds
+offline), and again once the Plugins page has loaded the live list: when the list has the
+recorded version with another SHA-256 (a zip rebuilt at the same version), the copy is no longer
+verified and stops while *Community plugins* is off. With `NOCTIS_PLUGIN_INDEX` set, the
+built-in list is not used for this; the record alone decides until the test list is loaded.
 
 ## Official plugins (Get plugins)
 
@@ -732,7 +876,7 @@ push): the exact commands are in [`plugins/PUBLISHING.md`](../plugins/PUBLISHING
 | Plugin | Folder | Uses |
 |---|---|---|
 | Mixxx | `plugins/Noctis.Plugins.Mixxx` | API 1.2: BPM and key from Mixxx's library |
-| Album Roulette | `plugins/Noctis.Plugins.AlbumRoulette` | API 1.4: a view, `PlayTracks`, `ShowAlbum`, a track command, notices |
+| Album Roulette | `plugins/Noctis.Plugins.AlbumRoulette` | API 1.7: a view, `PlayTracks`, `QueueTracks`, `ShowAlbum`, a track command, library commands (artist page, Songs page), `GetLyricLines` (the Language chip), notices; optional 1.9: the media servers' albums on the reel (`GetServerAlbumsAsync`, `GetServerAlbumArtworkAsync`, `PlayServerAlbumAsync`, `QueueServerAlbumAsync`; their `PlayCount` / `LastPlayed` (the servers' plays plus the plays made in Noctis) drive the Never played and Not played in 6 months chips, and an album with no plays known from either stays off those two) |
 | A-B Loop | `plugins/Noctis.Plugins.ABLoop` | API 1.4: a view, `Seek`/`Play`/`Pause`, a track command |
 | Chords | `plugins/Noctis.Plugins.Chords` | API 1.6: `AudioDecoder`, a view, `Seek`, `PlayTracks`, a track command |
 
@@ -927,6 +1071,11 @@ Planned for phase 2, modelled on Flow Launcher and Obsidian:
   keep their signatures and behaviour, so a plugin built for 1.0 runs unchanged on 1.1 (the
   host binds it to its own kit). Use `minAppVersion` to require the first Noctis that has the
   minor you need.
+- The kit assembly's **AssemblyVersion stays 1.6.0.0** for all of 1.x (the API level is
+  `PluginApi.Minor` and the package version). Noctis supplies its own copy of the kit to every
+  plugin, and .NET will not bind a plugin compiled against a higher AssemblyVersion than the one
+  loaded: raising it would make every plugin built afterwards fail to load on older Noctis versions,
+  whatever its `minAppVersion` says.
 - Deprecated members are marked `[Obsolete]` with the replacement for at least one minor
   release (and at least three months) before a major removes them.
 - Permission names, manifest fields and the package layout follow the same rule: new ones may
@@ -942,6 +1091,10 @@ Planned for phase 2, modelled on Flow Launcher and Obsidian:
 | 1.4 | 1.6.6+ | `ILibraryReader.GetPlaylists()` and `PlaylistInfo` (under `library.read`). |
 | 1.5 | 1.6.6+ | `IPlaybackControl.GetQueue()` / `SetUpNext()` / `TracksQueued` (under `playback.control`), `TrackInfo.IsDisliked` / `IsExplicit` / `SkipWhenShuffling` / `SnoozedUntil`, lyrics effects (`RegisterLyricsEffect`, `ILyricsEffect`); `ILibraryImport` (`host.LibraryImport`) with the `library.import` permission: add audio files to the library, read the music folders; view window size (`IPluginViewProvider.PreferredWindowSize` / `MinWindowSize` / `WindowSizeToContent`). |
 | 1.6 | 1.6.6+ | `IAudioDecoder` (`host.AudioDecoder`) with the `audio.decode` permission: decode a song file to mono PCM for offline analysis. |
+| 1.8 | 1.7.0+ | Lyrics renderers: `RegisterLyricsRenderer`, `ILyricsRenderer`, `ILyricsLineView`, `LyricsLineInfo`, `LyricsLineWord`, `LyricsLineVoice`, `LyricsLineState`, `LyricsLineStyle`, `LyricsLineFrame` (no permission); the user picks one in Settings → Lyrics. Needs `"minAppVersion": "1.7.0"`. `PluginApi.Minor` reads 8 from this kit on (the 1.7 kit still reported 6). |
+| 1.7 | 1.6.9+ | `ILibraryReader.GetLyricLines` (under `library.read`), `IPlaybackControl.QueueTracks` (under `playback.control`), `RegisterLibraryCommand` / `LibraryCommandPlaces` / `LibraryCommandContext` (under `menu.commands`). A plugin that calls them needs `"minAppVersion": "1.6.9"`: on an older Noctis the call fails with `MissingMethodException` when the calling method is compiled, before any `catch` in that method runs. |
+| 1.9 | 1.7.3+ | Media servers (under `library.read` / `playback.control`): `ILibraryReader.GetServerAlbumsAsync()` lists the albums of every connected Navidrome/Jellyfin/Ampache/Subsonic server merged into one list (`ServerAlbumInfo`, with `PlayCount` / `LastPlayed` as the servers report them plus the album's plays in Noctis, which the servers never see: null = neither knows, which is not "never played"), `GetServerAlbumArtworkAsync(albumId)` downloads a cover once; `IPlaybackControl.PlayServerAlbumAsync` / `QueueServerAlbumAsync` play one from its server. Their songs are not library tracks. On an older Noctis neither the calls nor `ServerAlbumInfo` exist: keep every use in its own `[MethodImpl(NoInlining)]` method and catch `MissingMethodException` / `TypeLoadException` around the call (what Album Roulette 1.0.3 and later do), or set `"minAppVersion": "1.7.3"`. |
+| 1.10 | 1.7.4+ | `IPluginHost.ShowTrack(trackId)`: a library song on its album page, scrolled to and highlighted (no permission). On an older Noctis the call fails with `MissingMethodException` when the calling method is compiled: set `"minAppVersion": "1.7.4"` (Add from YouTube 1.0.4 does), or fall back to `ShowAlbum`. |
 
 ## Legacy plugins (API 1.0, no plugin.json)
 

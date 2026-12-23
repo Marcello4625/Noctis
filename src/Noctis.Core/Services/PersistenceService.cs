@@ -21,7 +21,7 @@ namespace Noctis.Services;
 /// </summary>
 public class PersistenceService : IPersistenceService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -46,6 +46,8 @@ public class PersistenceService : IPersistenceService
     private string SettingsPath => Path.Combine(DataDirectory, "settings.json");
     private string LibraryPath => Path.Combine(DataDirectory, "library.json");
     private string PlaylistsPath => Path.Combine(DataDirectory, "playlists.json");
+    private string PlaylistFoldersPath => Path.Combine(DataDirectory, "playlist_folders.json");
+    private string PlaylistFolderOrderPath => Path.Combine(DataDirectory, "playlist_folder_order.json");
     private string QueuePath => Path.Combine(DataDirectory, "queue.json");
     private string QueuePositionPath => Path.Combine(DataDirectory, "queue-position.json");
     private string IndexCachePath => Path.Combine(DataDirectory, "indexes.json");
@@ -88,7 +90,7 @@ public class PersistenceService : IPersistenceService
     /// Best-effort chmod to owner-only (0700 for directories, 0600 for files) on Unix.
     /// No-op on Windows, where ACL inheritance from %APPDATA% already restricts access.
     /// </summary>
-    private static void TryRestrictToOwner(string path, bool isDirectory)
+    internal static void TryRestrictToOwner(string path, bool isDirectory)
     {
         if (OperatingSystem.IsWindows()) return;
         try
@@ -134,13 +136,29 @@ public class PersistenceService : IPersistenceService
         // host would read them as an install that predates the switch and approve and start
         // every plugin still in the plugins folder.
         var settings = loaded ?? new AppSettings { CommunityPluginsEnabled = false };
+        // GitHub #230: this computer's own slot (its window places, output device, interface
+        // size and sign-ins) wins over what another computer sharing the folder saved last.
+        // macOS/Linux: the key store is asked off this thread (the UI's at start), once a run.
+        await Protector.PrepareKeyAsync(create: false);
+        var slot = ComputerStore.ReadSlot(DataDirectory, Protector.ComputerId);
+        ApplyComputerSettings(settings, slot);
         settings.ClampToValidRanges();
+        settings.OpenedFromNewerVersion = !string.IsNullOrEmpty(RunningVersion) && IsNewerVersion(settings.WrittenByVersion, RunningVersion)
+            ? settings.WrittenByVersion
+            : null;
         // Decrypt at-rest-protected credentials (see SaveSettingsAsync).
         // Legacy plaintext values pass through unchanged.
-        settings.LastFmSessionKey = UnprotectSecret(settings.LastFmSessionKey);
-        settings.ListenBrainzToken = UnprotectSecret(settings.ListenBrainzToken);
+        // GitHub #197: copies this computer cannot decrypt (another PC or Windows user shares the
+        // data folder) are kept aside, and the next save writes them back untouched instead of
+        // the empty value the field reads here — which used to sign the other PC out as well.
+        var stored = settings.OtherComputerSecrets;
+        settings.OtherComputerSecrets = null;
+        settings.LastFmSessionKey = UnprotectOrKeep(settings, stored, LastFmSessionKeyField, settings.LastFmSessionKey, slot);
+        settings.ListenBrainzToken = UnprotectOrKeep(settings, stored, ListenBrainzTokenField, settings.ListenBrainzToken, slot);
+        settings.FanartApiKey = UnprotectOrKeep(settings, stored, FanartApiKeyField, settings.FanartApiKey, slot);
+        settings.TheAudioDbApiKey = UnprotectOrKeep(settings, stored, TheAudioDbApiKeyField, settings.TheAudioDbApiKey, slot);
         foreach (var conn in settings.SourceConnections)
-            conn.TokenOrPassword = UnprotectSecret(conn.TokenOrPassword);
+            conn.TokenOrPassword = UnprotectOrKeep(settings, stored, SourceConnectionField(conn.Id), conn.TokenOrPassword, slot);
         // Full paths into the data folder: after a data folder move (GitHub #165), or with the
         // folder copied from another computer, they still name the old place.
         settings.ProfileAvatarPath = Helpers.DataLocation.Rebase(settings.ProfileAvatarPath, DataDirectory, "profile") ?? "";
@@ -158,19 +176,7 @@ public class PersistenceService : IPersistenceService
     /// </summary>
     public static bool ReadBoolSettingAtLaunch(string dataDirectory, string propertyName)
     {
-        try
-        {
-            var path = Path.Combine(dataDirectory, "settings.json");
-            if (!File.Exists(path)) return false;
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            return doc.RootElement.ValueKind == JsonValueKind.Object &&
-                   doc.RootElement.TryGetProperty(JsonNamingPolicy.CamelCase.ConvertName(propertyName), out var value) &&
-                   value.ValueKind == JsonValueKind.True;
-        }
-        catch
-        {
-            return false;
-        }
+        return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) && value.ValueKind == JsonValueKind.True;
     }
 
     /// <summary>
@@ -180,21 +186,9 @@ public class PersistenceService : IPersistenceService
     /// </summary>
     public static string ReadStringSettingAtLaunch(string dataDirectory, string propertyName)
     {
-        try
-        {
-            var path = Path.Combine(dataDirectory, "settings.json");
-            if (!File.Exists(path)) return "";
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            return doc.RootElement.ValueKind == JsonValueKind.Object &&
-                   doc.RootElement.TryGetProperty(JsonNamingPolicy.CamelCase.ConvertName(propertyName), out var value) &&
-                   value.ValueKind == JsonValueKind.String
-                ? value.GetString() ?? ""
-                : "";
-        }
-        catch
-        {
-            return "";
-        }
+        return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? ""
+            : "";
     }
 
     /// <summary>
@@ -204,20 +198,55 @@ public class PersistenceService : IPersistenceService
     /// </summary>
     public static int ReadIntSettingAtLaunch(string dataDirectory, string propertyName, int fallback)
     {
+        return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) &&
+               value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number
+            : fallback;
+    }
+
+    /// <summary>
+    /// One number setting straight from the saved settings, for the few the UI needs before
+    /// its first window is shown (where the window was). Missing file, missing key, a
+    /// non-number or a damaged file read as <paramref name="fallback"/>.
+    /// </summary>
+    public static double ReadDoubleSettingAtLaunch(string dataDirectory, string propertyName, double fallback)
+    {
+        return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) &&
+               value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)
+            ? number
+            : fallback;
+    }
+
+    /// <summary>
+    /// The launch readers' shared lookup: this computer's slot in computers.json for the settings
+    /// kept per computer (GitHub #230: the output device and interface size of the computer that
+    /// is starting, not of the one that saved the shared folder last), else settings.json.
+    /// Missing files, a missing key or a damaged file read as not found.
+    /// </summary>
+    private static bool TryReadSettingAtLaunch(string dataDirectory, string propertyName, out JsonElement value)
+    {
+        value = default;
+        var key = JsonNamingPolicy.CamelCase.ConvertName(propertyName);
         try
         {
+            if (ComputerLocalSettings.Contains(propertyName) &&
+                ComputerStore.ReadSlot(dataDirectory, SecretProtector.Current.ComputerId)?[ComputerStore.SettingsKey]?[key] is JsonValue local)
+            {
+                value = JsonSerializer.SerializeToElement(local);
+                return true;
+            }
+
             var path = Path.Combine(dataDirectory, "settings.json");
-            if (!File.Exists(path)) return fallback;
+            if (!File.Exists(path)) return false;
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            return doc.RootElement.ValueKind == JsonValueKind.Object &&
-                   doc.RootElement.TryGetProperty(JsonNamingPolicy.CamelCase.ConvertName(propertyName), out var value) &&
-                   value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
-                ? number
-                : fallback;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty(key, out var found))
+                return false;
+            value = found.Clone();
+            return true;
         }
         catch
         {
-            return fallback;
+            return false;
         }
     }
 
@@ -268,6 +297,7 @@ public class PersistenceService : IPersistenceService
 
     private async Task SaveSettingsCoreAsync(AppSettings settings)
     {
+        await Protector.PrepareKeyAsync(create: true).ConfigureAwait(false);
         // Roll the last known-good file aside before overwriting it. settings.json is
         // small and saves are debounced, so the copy is cheap next to the write itself —
         // and it is the difference between "the file got truncated" and "the user lost
@@ -293,14 +323,31 @@ public class PersistenceService : IPersistenceService
         var node = JsonSerializer.SerializeToNode(settings, JsonOptions);
         if (node is JsonObject obj)
         {
-            ProtectField(obj, "lastFmSessionKey");
-            ProtectField(obj, "listenBrainzToken");
+            // GitHub #230: this computer's sign-ins and its own settings go to its slot in
+            // computers.json first, where no other computer (nor an older Noctis) touches them.
+            var ownCopies = SaveComputerSlot(settings, obj);
+            // Rebuilt below from what each field keeps for the other computers.
+            obj.Remove("otherComputerSecrets");
+            var others = new JsonObject();
+            ProtectField(obj, LastFmSessionKeyField, settings, LastFmSessionKeyField, others, ownCopies);
+            ProtectField(obj, ListenBrainzTokenField, settings, ListenBrainzTokenField, others, ownCopies);
+            // The artist art keys the user typed (Settings › Artwork › Artist Logos).
+            ProtectField(obj, FanartApiKeyField, settings, FanartApiKeyField, others, ownCopies);
+            ProtectField(obj, TheAudioDbApiKeyField, settings, TheAudioDbApiKeyField, others, ownCopies);
             // Remote-source (Navidrome/WebDAV/SMB) passwords get the same
             // at-rest protection as the scrobbler tokens.
             if (obj["sourceConnections"] is System.Text.Json.Nodes.JsonArray connections)
                 foreach (var conn in connections)
                     if (conn is JsonObject connObj)
-                        ProtectField(connObj, "tokenOrPassword");
+                        ProtectField(connObj, "tokenOrPassword", settings,
+                            connObj["id"] is JsonValue id && id.TryGetValue<Guid>(out var connId)
+                                ? SourceConnectionField(connId)
+                                : null, others, ownCopies);
+            if (others.Count > 0) obj["otherComputerSecrets"] = others;
+            // The newest Noctis that has saved this folder: an older one opening it can tell
+            // that some settings here are not its own (they are kept, see AppSettings.ExtensionData).
+            var newest = IsNewerVersion(RunningVersion, settings.WrittenByVersion) ? RunningVersion : settings.WrittenByVersion;
+            if (!string.IsNullOrEmpty(newest)) obj["writtenByVersion"] = newest;
         }
         await SaveJsonAsync(SettingsPath, node);
     }
@@ -411,11 +458,30 @@ public class PersistenceService : IPersistenceService
         await SaveJsonAsync(LibraryPath, tracks, CompactJsonOptions);
     }
 
+    public async Task<bool> CommitLyricsAsync(IReadOnlyCollection<Track> tracks)
+    {
+        await Task.Run(() =>
+        {
+            foreach (var track in tracks)
+                track.CommitLyricsToStore(_lyricsStore);
+        });
+        return true;
+    }
+
     // ── Playlists ─────────────────────────────────────────────
+
+    /// <summary>playlists.json exists but could not be read this session (damaged, or a value a
+    /// newer Noctis wrote that this one cannot parse): it is never overwritten until a restart.</summary>
+    private bool _playlistsLoadFailed;
 
     public async Task<List<Playlist>> LoadPlaylistsAsync()
     {
-        var playlists = await LoadJsonAsync<List<Playlist>>(PlaylistsPath) ?? new List<Playlist>();
+        var (loaded, outcome) = await LoadJsonWithOutcomeAsync<List<Playlist>>(PlaylistsPath);
+        // The empty list handed back here used to be saved over the unreadable file by the next
+        // playlist change, destroying every playlist (with a shared data folder: the newer
+        // computer's too). The file stays as it is instead.
+        _playlistsLoadFailed = outcome == LoadOutcome.Corrupt;
+        var playlists = loaded ?? new List<Playlist>();
         // Custom covers are saved as full paths into the data folder (see LoadSettingsAsync).
         foreach (var p in playlists)
             if (p is not null) p.CoverArtPath = Helpers.DataLocation.Rebase(p.CoverArtPath, DataDirectory, "playlist_covers");
@@ -424,8 +490,25 @@ public class PersistenceService : IPersistenceService
 
     public async Task SavePlaylistsAsync(List<Playlist> playlists)
     {
+        if (_playlistsLoadFailed)
+        {
+            DebugLog.Write("Persistence", "Refusing to save playlists.json — the existing file failed to load this session.");
+            return;
+        }
         await SaveJsonAsync(PlaylistsPath, playlists);
     }
+
+    public async Task<List<string>> LoadPlaylistFoldersAsync()
+        => await LoadJsonAsync<List<string>>(PlaylistFoldersPath) ?? new List<string>();
+
+    public Task SavePlaylistFoldersAsync(List<string> folders)
+        => SaveJsonAsync(PlaylistFoldersPath, folders);
+
+    public async Task<Dictionary<string, int>> LoadPlaylistFolderOrderAsync()
+        => await LoadJsonAsync<Dictionary<string, int>>(PlaylistFolderOrderPath) ?? new Dictionary<string, int>();
+
+    public Task SavePlaylistFolderOrderAsync(Dictionary<string, int> order)
+        => SaveJsonAsync(PlaylistFolderOrderPath, order);
 
     // ── Queue State ───────────────────────────────────────────
 
@@ -492,7 +575,82 @@ public class PersistenceService : IPersistenceService
         return Path.Combine(ArtworkDirectory, $"{albumId}.jpg");
     }
 
+    /// <summary>
+    /// Raised (on the writing thread) after a cover file is written. The app hands it to the
+    /// bitmap cache: a cover written back at a path a control found empty (Clear Artwork Cache,
+    /// then the heal) keeps the same path, so nothing else tells that control to load it.
+    /// </summary>
+    public static event Action<string>? ArtworkSaved;
+
+    /// <summary>
+    /// Writes the form a cover is kept in to <paramref name="output"/> and returns true, or writes
+    /// nothing and returns false to keep the bytes as they came. It reads <paramref name="source"/>
+    /// during the call only (it may be a pooled buffer).
+    /// </summary>
+    public delegate bool CoverEncoder(ReadOnlyMemory<byte> source, Stream output);
+
+    /// <summary>
+    /// How a cover is kept in the cache, set once by the app that has an image codec (the desktop
+    /// app: JPEG for the big lossless pictures, 12-14): a re-encoded picture carrying its source's
+    /// fingerprint (<see cref="CoverCacheStamp"/>), written straight to the cache file (12-14: no
+    /// copy of the JPEG in memory on the way). Null: covers are stored as they come.
+    /// </summary>
+    public static CoverEncoder? CoverCacheEncoder { get; set; }
+
+    /// <summary>
+    /// Set by the app beside <see cref="CoverCacheEncoder"/>: a cover a scan or a cover rebuild saves
+    /// (<see cref="SaveArtworkForPass"/>) is written as it came and handed here, to be re-encoded
+    /// in the background. The pass then never waits for the encoder: a 3000 px re-encode holds
+    /// ~90 MB of native memory for ~0.4 s, so doing them in the pass either held 700 MB (eight at
+    /// once) or made the pass two to three times slower (three at once, 12-14). Null: encoded at once.
+    /// </summary>
+    public static Action<string>? CoverCacheDeferral { get; set; }
+
+    /// <summary>Writes the cover that came as <paramref name="imageData"/> to <paramref name="path"/>
+    /// (atomically), in the form <see cref="CoverCacheEncoder"/> gives it, else as it came.</summary>
+    internal static void WriteCover(string path, ReadOnlyMemory<byte> imageData)
+    {
+        // Kept as it came (or the encoder failed): written as it came.
+        if (CoverCacheEncoder is { } encode && Helpers.AtomicFileWriter.TryWrite(path, temp =>
+            {
+                using var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16);
+                try { return encode(imageData, output); }
+                catch { return false; }
+            }))
+            return;
+        Helpers.AtomicFileWriter.WriteAllBytes(path, imageData.Span);
+    }
+
     public void SaveArtwork(Guid albumId, byte[] imageData)
+    {
+        // As before: nothing to write (the write of a null array threw and was swallowed).
+        if (imageData is null) return;
+        SaveArtwork(albumId, imageData.AsMemory());
+    }
+
+    /// <inheritdoc />
+    public void SaveArtworkForPass(Guid albumId, ReadOnlyMemory<byte> imageData)
+    {
+        if (CoverCacheEncoder is null || CoverCacheDeferral is not { } later)
+        {
+            SaveArtwork(albumId, imageData);
+            return;
+        }
+        if (albumId == Track.UnknownAlbumBucketId) return;
+        try
+        {
+            var path = GetArtworkPath(albumId);
+            Helpers.AtomicFileWriter.WriteAllBytes(path, imageData.Span);
+            ArtworkSaved?.Invoke(path);
+            later(path);
+        }
+        catch
+        {
+            // Non-critical: if artwork save fails, we just won't have a cached image
+        }
+    }
+
+    public void SaveArtwork(Guid albumId, ReadOnlyMemory<byte> imageData)
     {
         // The "Unknown Artist::Unknown Album" bucket is one AlbumId shared by every
         // track without a real album identity, and art cached under it shows on ALL
@@ -503,8 +661,10 @@ public class PersistenceService : IPersistenceService
 
         try
         {
+            // Never in place: the grid may be decoding this file right now (GitHub #224).
             var path = GetArtworkPath(albumId);
-            File.WriteAllBytes(path, imageData);
+            WriteCover(path, imageData);
+            ArtworkSaved?.Invoke(path);
         }
         catch
         {
@@ -534,21 +694,289 @@ public class PersistenceService : IPersistenceService
 
     // ── Secret protection (Windows DPAPI) ─────────────────────
     // Scrobbler credentials are encrypted per-user at rest so settings.json no
-    // longer holds them in plaintext. Windows-only: macOS/Linux keep plaintext
-    // (Keychain/libsecret integration is out of scope). Fails open on protect
+    // longer holds them in plaintext. ProtectSecret is Windows DPAPI; on macOS/Linux
+    // SecretProtector encrypts with a key kept in the Keychain / Secret Service, and
+    // keeps plain text (owner-only folder) when that store cannot be used. Fails open on protect
     // (plaintext beats losing the session) and fails closed on unprotect (a blob
     // from another machine/user just forces a re-authentication).
 
     private const string ProtectedPrefix = "enc:dpapi:";
 
-    private static void ProtectField(JsonObject obj, string propertyName)
+    internal const string LastFmSessionKeyField = "lastFmSessionKey";
+    internal const string ListenBrainzTokenField = "listenBrainzToken";
+    internal const string FanartApiKeyField = "fanartApiKey";
+    internal const string TheAudioDbApiKeyField = "theAudioDbApiKey";
+    internal static string SourceConnectionField(Guid id) => "sourceConnection:" + id.ToString("N");
+
+    /// <summary>Copies kept per field for other computers; older ones beyond this are let go.</summary>
+    internal const int MaxOtherComputerSecrets = 4;
+
+    /// <summary>Who this computer is and how it protects secrets (GitHub #230). Tests act as
+    /// other computers sharing one data folder by setting their own.</summary>
+    internal SecretProtector Protector { get; init; } = SecretProtector.Current;
+
+    /// <summary>The Noctis version that saves, stamped into settings.json (GitHub #230).</summary>
+    internal string? RunningVersion { get; init; } = DefaultRunningVersion;
+
+    private static readonly string? DefaultRunningVersion =
+        System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3);
+
+    /// <summary>True when <paramref name="candidate"/> is a later version than <paramref name="baseline"/>
+    /// (both "1.7.0"-style; a suffix such as "-beta" or "+sha" is ignored). Unreadable reads as not newer.</summary>
+    internal static bool IsNewerVersion(string? candidate, string? baseline)
     {
-        if (obj[propertyName] is JsonValue value && value.TryGetValue<string>(out var raw))
+        if (!TryParseVersion(candidate, out var c)) return false;
+        return !TryParseVersion(baseline, out var b) || c > b;
+
+        static bool TryParseVersion(string? text, out Version version)
         {
-            var protectedValue = ProtectSecret(raw);
+            version = new Version();
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            var core = text.Trim().TrimStart('v', 'V');
+            var cut = core.IndexOfAny(new[] { '-', '+', ' ' });
+            if (cut >= 0) core = core[..cut];
+            if (!Version.TryParse(core, out var parsed)) return false;
+            version = new Version(parsed.Major, parsed.Minor, Math.Max(parsed.Build, 0));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Settings that belong to the computer, not to the library (GitHub #230): with one data
+    /// folder used from two computers each save used to put the other computer's window back
+    /// where this one left it, pick an output device that computer does not have, and size its
+    /// interface for this screen. Each computer keeps its own in computers.json; settings.json
+    /// still holds the last saved values for computers without a slot and for older Noctis.
+    /// </summary>
+    internal static readonly string[] ComputerLocalSettings =
+    {
+        nameof(AppSettings.WindowWidth),
+        nameof(AppSettings.WindowHeight),
+        nameof(AppSettings.WindowX),
+        nameof(AppSettings.WindowY),
+        nameof(AppSettings.MainWindowState),
+        nameof(AppSettings.MiniPlayerWidth),
+        nameof(AppSettings.MiniPlayerHeight),
+        nameof(AppSettings.MiniPlayerX),
+        nameof(AppSettings.MiniPlayerY),
+        // Full Artwork decides what that size shows.
+        nameof(AppSettings.MiniPlayerFullArtwork),
+        nameof(AppSettings.MiniPlayerFullArtworkWidth),
+        nameof(AppSettings.MiniPlayerFullArtworkHeight),
+        // So does Lyrics below, with its own size.
+        nameof(AppSettings.MiniPlayerLyricsBelow),
+        nameof(AppSettings.MiniPlayerLyricsBelowWidth),
+        nameof(AppSettings.MiniPlayerLyricsBelowHeight),
+        nameof(AppSettings.AudioOutputDeviceId),
+        // Both follow the output device: exclusive mode opens it directly, and multichannel
+        // output needs that computer's speakers.
+        nameof(AppSettings.ExclusiveAudioEnabled),
+        nameof(AppSettings.MultichannelOutput),
+        nameof(AppSettings.UiScalePercent),
+        // What the window's title bar can be depends on the computer's system.
+        nameof(AppSettings.TitleBarStyle),
+        // Programs on this computer's disks, and its graphics card.
+        nameof(AppSettings.FfmpegPath),
+        nameof(AppSettings.YtDlpPath),
+        // The browser whose YouTube sign-in yt-dlp reads is one installed on this computer.
+        nameof(AppSettings.MusicVideoUseBrowserCookies),
+        nameof(AppSettings.MusicVideoCookiesBrowser),
+        nameof(AppSettings.MusicVideoCookiesProfile),
+        nameof(AppSettings.ExternalOpenAppPath),
+        nameof(AppSettings.LyricsStudioUseGpu),
+        // The Convert dialog's last output folder: a folder on this computer's disks.
+        nameof(AppSettings.ConverterOutputFolder),
+        // What this computer's processor and memory can afford for the artist page's video.
+        nameof(AppSettings.ArtistVideoQuality),
+        // ... and for a music video.
+        nameof(AppSettings.MusicVideoQuality),
+    };
+
+    /// <summary>
+    /// Per-computer settings a computer without a value of its own does not take from
+    /// settings.json (what another computer saved last) but from a fresh install's: a 2160p
+    /// artist video costs ~1 GB and a CPU core, so a laptop opening a desktop's data folder for
+    /// the first time starts at Standard instead of inheriting it.
+    /// </summary>
+    internal static readonly string[] ComputerOnlySettings =
+    {
+        nameof(AppSettings.ArtistVideoQuality),
+        nameof(AppSettings.MusicVideoQuality),
+    };
+
+    private static void ApplyComputerSettings(AppSettings settings, JsonObject? slot)
+    {
+        var own = slot?[ComputerStore.SettingsKey] as JsonObject;
+        var defaults = new Lazy<AppSettings>(() => new AppSettings());
+        foreach (var name in ComputerOnlySettings)
+        {
+            if (own?.ContainsKey(JsonNamingPolicy.CamelCase.ConvertName(name)) == true) continue;
+            var prop = typeof(AppSettings).GetProperty(name)!;
+            prop.SetValue(settings, prop.GetValue(defaults.Value));
+        }
+        if (own is not JsonObject local) return;
+        foreach (var name in ComputerLocalSettings)
+        {
+            if (!local.TryGetPropertyValue(JsonNamingPolicy.CamelCase.ConvertName(name), out var node)) continue;
+            var prop = typeof(AppSettings).GetProperty(name)!;
+            try
+            {
+                if (node is null)
+                {
+                    if (Nullable.GetUnderlyingType(prop.PropertyType) != null) prop.SetValue(settings, null);
+                    continue;
+                }
+                prop.SetValue(settings, node.Deserialize(prop.PropertyType, JsonOptions));
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException)
+            {
+                // One damaged value keeps the shared one; it is rewritten on the next save.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes this computer's slot in computers.json from the settings being saved: its own
+    /// settings (<see cref="ComputerLocalSettings"/>) and its own sign-ins. Returns the protected
+    /// copy stored for each sign-in, so settings.json can carry the same copy. Never touches
+    /// another computer's slot. A failure here must not fail the settings save itself.
+    /// </summary>
+    private Dictionary<string, string> SaveComputerSlot(AppSettings settings, JsonObject serialized)
+    {
+        var ownCopies = new Dictionary<string, string>(StringComparer.Ordinal);
+        var plain = new List<(string Field, string Value)>
+        {
+            (LastFmSessionKeyField, settings.LastFmSessionKey ?? ""),
+            (ListenBrainzTokenField, settings.ListenBrainzToken ?? ""),
+            (FanartApiKeyField, settings.FanartApiKey ?? ""),
+            (TheAudioDbApiKeyField, settings.TheAudioDbApiKey ?? ""),
+        };
+        foreach (var conn in settings.SourceConnections)
+            if (conn != null) plain.Add((SourceConnectionField(conn.Id), conn.TokenOrPassword ?? ""));
+
+        try
+        {
+            ComputerStore.UpdateSlot(DataDirectory, Protector.ComputerId, slot =>
+            {
+                // The sign-ins settings.json owns are rebuilt from this save (a removed
+                // connection's password goes with it); others in the slot (TIDAL) stay.
+                if (slot[ComputerStore.SecretsKey] is JsonObject secrets)
+                    foreach (var key in secrets.Select(p => p.Key).Where(IsSettingsSecretField).ToList())
+                        if (!plain.Any(p => p.Field == key)) secrets.Remove(key);
+                foreach (var (field, value) in plain)
+                {
+                    var stored = ComputerStore.WriteSecret(slot, field, value, Protector);
+                    if (stored.Length > 0) ownCopies[field] = stored;
+                }
+
+                var local = new JsonObject();
+                foreach (var name in ComputerLocalSettings)
+                {
+                    var key = JsonNamingPolicy.CamelCase.ConvertName(name);
+                    local[key] = serialized[key]?.DeepClone();
+                }
+                slot[ComputerStore.SettingsKey] = local;
+            });
+        }
+        catch (Exception ex)
+        {
+            ownCopies.Clear();
+            DebugLog.Write("Persistence", $"Could not save this computer's part of {ComputerStore.FileName}: {ex.Message}");
+        }
+        return ownCopies;
+
+        static bool IsSettingsSecretField(string key) =>
+            key == LastFmSessionKeyField || key == ListenBrainzTokenField ||
+            key == FanartApiKeyField || key == TheAudioDbApiKeyField ||
+            key.StartsWith("sourceConnection:", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The value of <paramref name="field"/> on this computer: the field itself, else the first
+    /// copy from <paramref name="stored"/> (the other computers' copies, GitHub #197) this computer
+    /// can decrypt, else this computer's own copy in computers.json (GitHub #230). Protected copies
+    /// it cannot decrypt read as nothing here and are remembered in
+    /// <see cref="AppSettings.OtherComputerSecrets"/>, so the save puts them back untouched.
+    /// </summary>
+    private string UnprotectOrKeep(AppSettings settings, Dictionary<string, List<string>>? stored, string field, string value, JsonObject? slot)
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(value)) candidates.Add(value);
+        if (stored != null && stored.TryGetValue(field, out var extra) && extra != null)
+            candidates.AddRange(extra.Where(e => !string.IsNullOrEmpty(e)));
+
+        string result = string.Empty;
+        List<string>? unreadable = null;
+        foreach (var candidate in candidates.Distinct(StringComparer.Ordinal))
+        {
+            var raw = Protector.Unprotect(candidate);
+            if (raw.Length > 0)
+            {
+                if (result.Length == 0) result = raw;
+                continue;
+            }
+            if (SecretProtector.IsProtectedValue(candidate))
+                (unreadable ??= new()).Add(candidate);
+        }
+
+        // GitHub #230: settings.json may hold another computer's copy (it is left there for
+        // Noctis 1.6.7-1.6.9, which look nowhere else) or none at all after an older Noctis
+        // saved; this computer's own copy is in its slot.
+        if (result.Length == 0)
+            result = ComputerStore.ReadSecret(slot, field, Protector);
+
+        if (unreadable != null)
+        {
+            (settings.OtherComputerSecrets ??= new(StringComparer.Ordinal))[field] =
+                unreadable.Take(MaxOtherComputerSecrets).ToList();
+            DebugLog.Write("Persistence",
+                $"{field}: {unreadable.Count} saved cop{(unreadable.Count == 1 ? "y" : "ies")} from another computer or Windows user " +
+                "cannot be decrypted here; kept untouched for that computer" +
+                (result.Length == 0 ? ", so this one reads signed out." : "."));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Protects <paramref name="propertyName"/> in the serialized tree. GitHub #197: with no value
+    /// on this computer (never signed in here) the first copy kept for another computer goes back
+    /// into the field unchanged, instead of the empty value that signed that computer out; the
+    /// rest of the kept copies go to <paramref name="others"/> under <paramref name="field"/>.
+    /// GitHub #230: the same happens when this computer IS signed in but its own copy is safe in
+    /// computers.json (<paramref name="ownCopies"/>): the field is the only place Noctis 1.6.7-1.6.9
+    /// look, so leaving the other computer's copy there keeps an older Noctis on that computer
+    /// signed in too, instead of handing it this computer's copy it cannot decrypt.
+    /// </summary>
+    private void ProtectField(JsonObject obj, string propertyName, AppSettings settings, string? field, JsonObject others,
+        IReadOnlyDictionary<string, string> ownCopies)
+    {
+        if (obj[propertyName] is not JsonValue value || !value.TryGetValue<string>(out var raw)) return;
+
+        var kept = field != null && settings.OtherComputerSecrets is { } map && map.TryGetValue(field, out var list) && list != null
+            ? list.Where(b => !string.IsNullOrEmpty(b)).Distinct(StringComparer.Ordinal).ToList()
+            : new List<string>();
+        string? ownCopy = null;
+        var ownCopySaved = !string.IsNullOrEmpty(raw) && field != null && ownCopies.TryGetValue(field, out ownCopy);
+
+        if (kept.Count > 0 && (string.IsNullOrEmpty(raw) || ownCopySaved))
+        {
+            obj[propertyName] = kept[0];
+            kept.RemoveAt(0);
+        }
+        else if (ownCopySaved)
+        {
+            obj[propertyName] = ownCopy;
+        }
+        else
+        {
+            var protectedValue = Protector.Protect(raw);
             if (!ReferenceEquals(protectedValue, raw))
                 obj[propertyName] = protectedValue;
         }
+
+        if (field != null && kept.Count > 0)
+            others[field] = new System.Text.Json.Nodes.JsonArray(
+                kept.Take(MaxOtherComputerSecrets).Select(b => (JsonNode?)JsonValue.Create(b)).ToArray());
     }
 
     internal static string ProtectSecret(string value)

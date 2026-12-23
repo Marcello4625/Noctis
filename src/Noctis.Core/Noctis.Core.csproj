@@ -20,6 +20,8 @@
     <InternalsVisibleTo Include="Noctis.Tests" />
     <InternalsVisibleTo Include="noctis-server" />
     <InternalsVisibleTo Include="Noctis.Core.Server" />
+    <!-- The Noctis Server client (Services/Account) is the phone's too. -->
+    <InternalsVisibleTo Include="Noctis.Mobile" />
     <!-- The Android head is a host like the other two: it needs DebugLog.AttachSink to
          mirror the in-memory log to logcat, which is the only way to read it on a phone. -->
     <InternalsVisibleTo Include="Noctis.Android" />
@@ -29,9 +31,12 @@
     <!-- Models are ObservableObjects (bindable in the app; inert on the server). -->
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="TagLibSharp" Version="2.3.0" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.31" />
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+    <!-- SQLitePCLRaw 3: the native library is the separate "SQLite" package; pinned here so it
+         is not left at the version bundle_e_sqlite3 3.0.5 happens to name (3.53.4). -->
+    <PackageReference Include="SQLite" Version="3.54.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.14" />
   </ItemGroup>
 
 </Project>

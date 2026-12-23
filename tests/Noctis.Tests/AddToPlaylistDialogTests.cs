@@ -100,6 +100,7 @@ public class AddToPlaylistDialogTests
     {
         public int Selected, Created;
         public Guid? SelectedId;
+        public List<Guid?> SelectedIds = new();
         public string Name = "", Description = "";
     }
 
@@ -107,8 +108,8 @@ public class AddToPlaylistDialogTests
     {
         public T Find<T>(string name) where T : Control => Win.FindControl<T>(name)!;
         public Panel PaneHost => Find<Panel>("PaneHost");
-        public Control[] ListSide => new Control[] { Find<Control>("ListTitle"), Find<Control>("ListPane"), Find<Control>("ListFooter") };
-        public Control[] CreateSide => new Control[] { Find<Control>("CreateTitle"), Find<Control>("CreatePane"), Find<Control>("CreateFooter") };
+        public Control[] ListSide => new Control[] { Find<Control>("ListTitle"), Find<Control>("ListPane"), Find<Control>("ListActions") };
+        public Control[] CreateSide => new Control[] { Find<Control>("CreateTitle"), Find<Control>("CreatePane"), Find<Control>("CreateActions") };
     }
 
     /// <summary>Opens the dialog wired as SidebarViewModel.OpenAddToPlaylistAsync does.</summary>
@@ -117,12 +118,20 @@ public class AddToPlaylistDialogTests
         var vm = new AddToPlaylistDialogViewModel(Lists(playlists), tracks);
         var win = new AddToPlaylistDialog { DataContext = vm, RequestedThemeVariant = ThemeVariant.Dark, Width = 1100, Height = 820 };
         var caller = new Caller();
-        vm.PlaylistSelected += (_, p) => { caller.Selected++; caller.SelectedId = p.PlaylistId; };
+        vm.PlaylistsSelected += (_, p) => { caller.Selected++; caller.SelectedId = p.Count == 1 ? p[0].PlaylistId : null; caller.SelectedIds = p.Select(x => x.PlaylistId).ToList(); };
         vm.NewPlaylistRequested += (_, a) => { caller.Created++; caller.Name = a.Name; caller.Description = a.Description; };
         vm.CloseRequested += (_, _) => _ = win.CloseAnimatedAsync();
         win.Show();
         var host = win.GetVisualDescendants().OfType<PillDialogHost>().Single();
         return new Dialog(vm, win, host, caller);
+    }
+
+    /// <summary>The dialog as <see cref="Open"/> wires it, for other test classes (owner 12-12
+    /// centring probes).</summary>
+    internal static (AddToPlaylistDialogViewModel Vm, AddToPlaylistDialog Win) OpenForTests(int playlists = 2, int tracks = 3)
+    {
+        var d = Open(playlists, tracks);
+        return (d.Vm, d.Win);
     }
 
     private static bool SideSettled(Control[] side) => side.All(c =>
@@ -185,7 +194,7 @@ public class AddToPlaylistDialogTests
         var vm = new AddToPlaylistDialogViewModel(lists, 1);
         var picked = new List<PlaylistNavItem>();
         var created = 0;
-        vm.PlaylistSelected += (_, p) => picked.Add(p);
+        vm.PlaylistsSelected += (_, p) => picked.AddRange(p);
         vm.NewPlaylistRequested += (_, _) => created++;
         vm.SelectPlaylistCommand.Execute(vm.Playlists[0]);
         vm.SelectPlaylistCommand.Execute(vm.Playlists[1]);
@@ -242,7 +251,9 @@ public class AddToPlaylistDialogTests
                 var all = d.Win.GetVisualDescendants().ToList();
                 var cancel = all.OfType<Button>().Single(b => b.Command == d.Vm.CancelCommand);
                 Assert.Contains("pill-secondary", cancel.Classes);
+                Assert.Contains("pill-round", cancel.Classes);
                 Assert.Equal(PillFill, AccentTestHarness.ColorOf(cancel.Background));
+                RoundGlyphCentring1212Tests.AssertRoundButtonsHaveHoverRoom(d.Win); // hovered, the circles keep their sides
                 var rows = all.OfType<Button>().Where(b => b.Classes.Contains("atp-row")).ToList();
                 Assert.Equal(2, rows.Count);
                 foreach (var row in rows)
@@ -264,12 +275,21 @@ public class AddToPlaylistDialogTests
                 all = d.Win.GetVisualDescendants().ToList();
                 var back = all.OfType<Button>().Single(b => b.Command == d.Vm.CancelCreateCommand);
                 Assert.Contains("pill-secondary", back.Classes);
+                // Owner 12-12: the header's round check (grey until there is a name, then the
+                // accent) and the back arrow; no footer.
                 var create = all.OfType<Button>().Single(b => b.Command == d.Vm.ConfirmCreateCommand);
-                PillDialogHostTests.AssertSolidAccent(create);
+                Assert.Contains("pill-round", create.Classes);
+                Assert.Contains("pill-round", back.Classes);
                 Assert.False(create.IsEffectivelyEnabled);
+                Assert.Equal(PillFill, AccentTestHarness.ColorOf(create.Background));
+                // The disc eases grey → accent; the headless clock stalls that ease part-way, so
+                // check where the style lands without it.
+                create.Transitions = null;
                 name.Text = "Gym";
                 PumpUntil(() => create.IsEffectivelyEnabled, 500);
                 Assert.True(create.IsEffectivelyEnabled);
+                PillDialogHostTests.AssertSolidAccent(create);
+                RoundGlyphCentring1212Tests.AssertRoundButtonsHaveHoverRoom(d.Win); // hovered, the circles keep their sides
                 // No white-outlined boxes anywhere in the card.
                 Assert.DoesNotContain(all.OfType<TextBox>(), t => t.Classes.Contains("crisp-input"));
             }
@@ -426,7 +446,7 @@ public class AddToPlaylistDialogTests
     }
 
     [AvaloniaFact]
-    public void PickingARow_ReachesCaller_Once_AndClosesAnimated()
+    public void EnterOnARow_ReachesCaller_Once_AndClosesAnimated()
     {
         EnsureAppStyles();
         var d = Open(playlists: 3);
@@ -436,11 +456,13 @@ public class AddToPlaylistDialogTests
         var rows = d.Win.GetVisualDescendants().OfType<Button>().Where(b => b.Classes.Contains("atp-row")).ToList();
         Assert.Equal(3, rows.Count);
 
-        rows[1].Command!.Execute(rows[1].CommandParameter);
+        // Enter on a row adds at once (the quick single add), not a tick.
+        rows[1].Focus();
+        d.Win.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
         Assert.True(d.Host.IsClosing);
         Assert.True(d.Win.IsVisible);
-        // A second click (the other half of a double click, another row) is ignored.
-        rows[2].Command!.Execute(rows[2].CommandParameter);
+        // A second pick while closing (another row) is ignored.
+        d.Vm.SelectPlaylistCommand.Execute(d.Vm.Playlists[2]);
         Assert.True(PumpUntil(() => closed > 0, 2000));
         PumpUntil(() => false, 250);
         Assert.Equal(1, closed);

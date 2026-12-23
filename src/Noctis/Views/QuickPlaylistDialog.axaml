@@ -18,12 +18,9 @@
             <Setter Property="FontSize" Value="12.5" />
             <Setter Property="Opacity" Value="0.6" />
         </Style>
-        <!-- Genres / Artists switch: the active side is the accent pill. -->
-        <Style Selector="Button.qp-tab">
-            <Setter Property="MinHeight" Value="34" />
-            <Setter Property="Padding" Value="18,0" />
-            <Setter Property="FontSize" Value="12.5" />
-        </Style>
+        <!-- Genres | Artists: the artist page's segmented switch, its white pill sliding to the
+             pick (owner 12-18; two separate pills until then). -->
+        <StyleInclude Source="avares://Noctis/Views/SegmentedPillStyles.axaml" />
         <Style Selector="Button.qp-row">
             <Setter Property="MinHeight" Value="32" />
             <Setter Property="Padding" Value="14,0" />
@@ -40,7 +37,7 @@
                 Padding="28,22,28,16"
                 BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
                 BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="56,16,*">
+            <Grid ColumnDefinitions="56,16,*,12,Auto">
                 <Border Grid.Column="0" Width="56" Height="56" CornerRadius="18" Classes="pill-well">
                     <controls:LineIcon Data="{DynamicResource LineCreatePlaylist}" Width="22" Height="22" Opacity="0.6"
                                        HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -49,18 +46,36 @@
                     <TextBlock Text="{loc:T QuickPlaylist.Title}" FontSize="18" FontWeight="Bold" />
                     <TextBlock Text="{loc:T QuickPlaylist.Subtitle}" FontSize="13" Opacity="0.7" TextWrapping="Wrap" />
                 </StackPanel>
+                <!-- Owner 12-13: the other pop-ups' round X in the header, no button bar at the
+                     foot. No check: each row's All Songs / Mix makes the playlist. -->
+                <StackPanel x:Name="HeaderActions" Grid.Column="4" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="CloseButton" Classes="pill-secondary pill-round"
+                            Command="{Binding CloseCommand}"
+                            ToolTip.Tip="{loc:T Common.Close}"
+                            AutomationProperties.Name="{loc:T Common.Close}">
+                        <Path Classes="pill-glyph" Data="M3.5,3.5 L12.5,12.5 M12.5,3.5 L3.5,12.5"
+                              Stroke="{Binding $parent[Button].Foreground}" />
+                    </Button>
+                </StackPanel>
             </Grid>
         </Border>
 
         <StackPanel Grid.Row="1" Spacing="10" Margin="28,16,28,6">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="GenresTab" Classes="qp-tab" Classes.pill-primary="{Binding ShowGenres}"
-                        Classes.pill-secondary="{Binding ShowArtists}"
-                        Content="{loc:T QuickPlaylist.Genres}" Command="{Binding ShowGenreListCommand}" />
-                <Button x:Name="ArtistsTab" Classes="qp-tab" Classes.pill-primary="{Binding ShowArtists}"
-                        Classes.pill-secondary="{Binding ShowGenres}"
-                        Content="{loc:T QuickPlaylist.Artists}" Command="{Binding ShowArtistListCommand}" />
-            </StackPanel>
+            <!-- Artists is the list's switch both ways (a keyboard pick checks it without a click);
+                 Genres follows it. -->
+            <Border x:Name="ListSwitch" Classes="seg-track">
+                <controls:SlidingPillStrip Spacing="2">
+                    <RadioButton x:Name="GenresTab" Classes="seg" GroupName="QuickPlaylistList"
+                                 Content="{loc:T QuickPlaylist.Genres}"
+                                 AutomationProperties.Name="{loc:T QuickPlaylist.Genres}"
+                                 IsChecked="{Binding ShowGenres, Mode=OneWay}"
+                                 Command="{Binding ShowGenreListCommand}" />
+                    <RadioButton x:Name="ArtistsTab" Classes="seg" GroupName="QuickPlaylistList"
+                                 Content="{loc:T QuickPlaylist.Artists}"
+                                 AutomationProperties.Name="{loc:T QuickPlaylist.Artists}"
+                                 IsChecked="{Binding ShowArtists, Mode=TwoWay}" />
+                </controls:SlidingPillStrip>
+            </Border>
             <TextBox x:Name="SearchBox" Classes="pill-field" Text="{Binding SearchText}"
                      Watermark="{Binding SearchWatermark}"
                      AutomationProperties.Name="{Binding SearchWatermark}" />
@@ -101,16 +116,14 @@
             </ItemsControl>
         </ScrollViewer>
 
-        <Border Grid.Row="3"
+        <!-- Footer: only when there is something to say (nothing to add, a failure). -->
+        <Border x:Name="StatusFooter" Grid.Row="3"
                 Padding="28,14"
                 BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
-                BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Grid.Column="0" Classes="qp-status" Text="{Binding StatusMessage}"
-                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0" />
-                <Button Grid.Column="1" Classes="pill-secondary" Content="{loc:T Metadata.Cancel}"
-                        Command="{Binding CloseCommand}" MinWidth="108" />
-            </Grid>
+                BorderThickness="0,1,0,0"
+                IsVisible="{Binding StatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+            <TextBlock Classes="qp-status" Text="{Binding StatusMessage}"
+                       VerticalAlignment="Center" TextWrapping="Wrap" />
         </Border>
     </Grid>
     </controls:PillDialogHost>

@@ -16,10 +16,10 @@ namespace Noctis.Controls;
 /// <summary>
 /// One looping decoder per animated-cover file, shared by every
 /// <see cref="AnimatedCoverImage"/> showing that file (lyrics page, mini player, Cover Flow,
-/// album page, …). Frames land in a single <see cref="WriteableBitmap"/> that all of them
-/// display. Each consumer used to run its own LibVLC player: a 2160×2160 HEVC cover costs
-/// ~0.5–0.75 GB and about one CPU core per software decoder, so five hosts of the same
-/// clip cost five times that for one picture.
+/// album page, …). Frames land in one of a few rotating <see cref="WriteableBitmap"/>s
+/// and all of them display the latest. Each consumer used to run its own LibVLC player:
+/// a 2160×2160 HEVC cover costs ~0.5–0.75 GB and about one CPU core per software
+/// decoder, so five hosts of the same clip cost five times that for one picture.
 ///
 /// All LibVLC calls (first-use core initialization, Play, Stop, Dispose) run on worker
 /// threads: they block for hundreds of milliseconds and froze the UI when a cover was
@@ -28,7 +28,9 @@ namespace Noctis.Controls;
 internal sealed class AnimatedCoverFeed
 {
     // VLC scales every frame into a square RV32 (BGRA in memory) buffer of this size.
-    // Animated covers are square; a non-square source gets scaled to fit this square.
+    // Animated covers are square; a non-square source is squashed into this square (measured
+    // 12-12: an 800×600 clip's 200×200 block came out 150×200), so the session asks LibVLC
+    // for the video's real size and the frame is drawn back at that shape (CoverFraming).
     // Not sized per host: measured, a 400 px buffer cost the same RAM and CPU as 600 px —
     // decoding the 1080p/2160p source is the whole bill, not the scaled output.
     private const int RenderSize = 600;
@@ -40,6 +42,18 @@ internal sealed class AnimatedCoverFeed
     // measured +750 MB at the default on a 24-thread CPU, +522 MB at 4 threads, with the
     // same ~1 core of CPU and full frame rate. 4 still leaves ~4x decode headroom there.
     private const string DecoderThreads = ":avcodec-threads=4";
+
+    // Apple's covers are fragmented MP4 (brand hlsf), one fragment per keyframe. Read by
+    // LibVLC's own MP4 reader, a 2160 px cover fell behind at every fragment and LibVLC threw
+    // away the three late pictures: the loop stood still for a moment every 2.8 s (measured
+    // 12-07 on a 24 fps cover: 15 pictures lost in 16 s; the same video read by libavformat,
+    // or remuxed unfragmented, lost none). "any" keeps LibVLC's reader for a build without
+    // the libavformat plugin.
+    private const string Demuxer = ":demux=avformat,any";
+
+    /// <summary>The media options a cover loop opens with (tests pin them).</summary>
+    internal static string[] MediaOptions() =>
+        [":no-audio", ":input-repeat=65535", DecoderThreads, Demuxer];
 
     // A consumer that stops being visible releases its lease, but the decoder outlives
     // the last lease by this long so a hand-off (main window hidden as the mini player
@@ -53,10 +67,18 @@ internal sealed class AnimatedCoverFeed
 
     private Session? _session;          // current decoder (starting or running)
     private WriteableBitmap? _frame;    // what every consumer shows; owned by the feed
+    private CoverFraming _framing;      // the part of _frame that is the picture
+    private CoverBars _bars = new();    // black bars baked into this file, as found so far
+    private int _framesSeen;
     private bool _startQueued;
     private bool _closed;
     private int _lingerToken;
     private int _peakConsumers;
+    // GitHub #283: resting while every consumer's song is paused (see UpdateRest).
+    private bool _restWanted;
+    private bool _resting;
+    private long _pausedSince;
+    private DispatcherTimer? _restTimer;
 
     private AnimatedCoverFeed(string source) => Source = source;
 
@@ -65,6 +87,9 @@ internal sealed class AnimatedCoverFeed
 
     /// <summary>Whether a feed (decoding or lingering) exists for <paramref name="source"/>.</summary>
     internal static bool HasFeed(string source) => s_feeds.ContainsKey(source);
+
+    /// <summary>UI thread: the files every feed (decoding or lingering) plays right now.</summary>
+    internal static IReadOnlyList<string> Sources() => s_feeds.Keys.ToList();
 
     /// <summary>
     /// Joins (or creates) the feed for <paramref name="source"/>. The consumer is handed
@@ -76,15 +101,22 @@ internal sealed class AnimatedCoverFeed
     {
         if (!s_feeds.TryGetValue(source, out var feed))
         {
-            feed = new AnimatedCoverFeed(source) { _frame = TakeCachedFrame(source) };
+            feed = new AnimatedCoverFeed(source);
+            if (TakeCachedFrame(source) is { } cached)
+            {
+                feed._frame = cached.Bitmap;
+                feed._framing = cached.Framing;
+                feed._bars = cached.Bars;
+            }
             s_feeds[source] = feed;
         }
 
         s_leases.Acquire(source, consumer);
         feed._lingerToken++; // cancels a pending linger stop
         feed._peakConsumers = Math.Max(feed._peakConsumers, s_leases.CountOf(source));
-        consumer.ShowFrame(feed._frame);
+        consumer.ShowFrame(feed._frame, feed._framing);
         feed.QueueStart();
+        feed.UpdateRest();
         return feed;
     }
 
@@ -97,6 +129,7 @@ internal sealed class AnimatedCoverFeed
     public void Release(AnimatedCoverImage consumer, bool linger)
     {
         var (_, wasLast) = s_leases.Release(consumer);
+        if (!wasLast && !_closed) UpdateRest();
         if (!wasLast || _closed) return;
 
         if (!linger)
@@ -136,10 +169,81 @@ internal sealed class AnimatedCoverFeed
         ThreadPool.QueueUserWorkItem(_ => session.Open(consumers));
     }
 
+    /// <summary>
+    /// UI thread, on any lease, consumer pause or sheet cover change: with every consumer's song paused the
+    /// loop keeps its pace for a moment, slows down and stops on its frame, so a paused lyrics
+    /// page stops decoding video (a 1080 px cover measured 17-18% of a core while paused,
+    /// 11-30); play resumes it at full pace from there. With every consumer under the Settings
+    /// sheet's still copy it stops at once, and the sheet lifting resumes it.
+    /// </summary>
+    internal void UpdateRest()
+    {
+        if (_closed) return;
+        var consumers = s_leases.ConsumersOf(Source);
+        var paused = new bool[consumers.Count];
+        var allCovered = paused.Length > 0;
+        for (var i = 0; i < paused.Length; i++)
+        {
+            // A consumer under the Settings sheet's still copy counts as paused: it can't be seen.
+            var covered = consumers[i].IsCovered;
+            paused[i] = consumers[i].IsPaused || covered;
+            allCovered &= covered;
+        }
+        var wanted = AnimatedCoverPolicy.ShouldRest(paused);
+        if (wanted && allCovered && !_resting)
+        {
+            // Nobody can see the slow-down: stop on the frame at once, not after the hold and ease.
+            _restWanted = true;
+            _restTimer?.Stop();
+            _resting = true;
+            if (_frame != null) _session?.SetPace(1f, paused: true);
+            return;
+        }
+        if (wanted == _restWanted) return;
+        _restWanted = wanted;
+        if (wanted)
+        {
+            _pausedSince = Stopwatch.GetTimestamp();
+            if (_restTimer == null)
+            {
+                _restTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
+                _restTimer.Tick += (_, _) => StepRest();
+            }
+            _restTimer.Start();
+        }
+        else
+        {
+            _restTimer?.Stop();
+            _resting = false;
+            _session?.SetPace(1f, paused: false);
+        }
+    }
+
+    private void StepRest()
+    {
+        if (_closed || !_restWanted)
+        {
+            _restTimer?.Stop();
+            return;
+        }
+        var rate = AnimatedCoverPolicy.PausedRate(Stopwatch.GetElapsedTime(_pausedSince).TotalMilliseconds,
+            Helpers.FlowingArtworkAnimator.PauseHoldMs, Helpers.FlowingArtworkAnimator.PauseEaseMs);
+        if (rate is { } pace)
+        {
+            _session?.SetPace(pace, paused: false);
+            return;
+        }
+        _restTimer?.Stop();
+        _resting = true;
+        // Only on a frame: a loop still starting keeps going until OnFrame shows its first one.
+        if (_frame != null) _session?.SetPace(1f, paused: true);
+    }
+
     private void Close()
     {
         if (_closed) return;
         _closed = true;
+        _restTimer?.Stop();
         s_feeds.Remove(Source);
 
         var session = _session;
@@ -148,40 +252,40 @@ internal sealed class AnimatedCoverFeed
         _frame = null;
 
         // A frame that was painted (by this loop or bridged in from the cache) goes back
-        // to the cache so the next start of this file is seamless. The session keeps its
-        // bitmap only when that bitmap IS the retired frame; it must never hand
-        // uninitialized pixels to the cache.
-        session?.ShutDown(keepBitmap: session != null && ReferenceEquals(frame, session.Bitmap),
-            peakConsumers: _peakConsumers);
+        // to the cache so the next start of this file is seamless. The session gives up
+        // only the bitmap that IS the retired frame and disposes its others; it must
+        // never hand uninitialized pixels to the cache.
+        session?.ShutDown(keep: frame, peakConsumers: _peakConsumers);
         if (frame != null)
-            CacheFrame(Source, frame);
+            CacheFrame(Source, frame, _framing, _bars);
     }
 
     /// <summary>UI thread: a decoded frame is waiting in <paramref name="session"/>'s buffer.
-    /// One copy into the shared bitmap, then every consumer repaints it.</summary>
+    /// One copy into the session's next bitmap, then every consumer shows that one.</summary>
     private void OnFrame(Session session)
     {
         if (_closed || !ReferenceEquals(_session, session)) return;
 
-        session.CopyToBitmap();
-        var bitmap = session.Bitmap;
-        var consumers = s_leases.ConsumersOf(Source);
-        if (ReferenceEquals(_frame, bitmap))
-        {
-            foreach (var consumer in consumers)
-                consumer.InvalidateFrame();
-            return;
-        }
-
-        // First real frame of this loop: swap it in for the bridge frame everywhere. The
-        // bridge bitmap can only be disposed after every Image let go of it, and after the
-        // render pass that may still reference it — hence the post.
-        var bridge = _frame;
+        var bitmap = session.CopyToNextBitmap();
+        var previous = _frame;
         _frame = bitmap;
-        foreach (var consumer in consumers)
-            consumer.ShowFrame(bitmap);
-        if (bridge != null)
-            Dispatcher.UIThread.Post(bridge.Dispose);
+        // Baked-in bars: every one of a loop's first frames is looked at, so the very first
+        // one is already drawn without them; after that a few a second are enough to notice
+        // a frame that draws inside a bar.
+        if (_framesSeen++ < BarCheckEveryFrame || _framesSeen % BarCheckInterval == 0)
+            _bars.Add(session.MeasureBars(), RenderSize, RenderSize);
+        _framing = _bars.Framing(session.AspectRatio, RenderSize, RenderSize);
+        foreach (var consumer in s_leases.ConsumersOf(Source))
+            consumer.ShowFrame(bitmap, _framing);
+        // A loop (re)started while resting stops on its first frame.
+        if (_resting) session.SetPace(1f, paused: true);
+
+        // First real frame of this loop: the bridge frame it replaces came from the cache.
+        // It can only be disposed after every Image let go of it, and after the render
+        // pass that may still reference it — hence the post. The session's own bitmaps
+        // stay alive: they are written again in turn.
+        if (previous != null && !session.Owns(previous))
+            Dispatcher.UIThread.Post(previous.Dispose);
     }
 
     // Process-wide bridge-frame cache: the last decoded frame of recently played covers,
@@ -190,9 +294,14 @@ internal sealed class AnimatedCoverFeed
     // are owned by the cache and are not referenced by any Image while they sit here;
     // TakeCachedFrame transfers ownership out.
     private const int FrameCacheCapacity = 8;
-    private static readonly List<(string Source, WriteableBitmap Bitmap)> s_frameCache = new();
+    // With the frame: how it is cut and what is known about the file's bars, so a cover that
+    // comes back is drawn the same from its bridge frame on.
+    private static readonly List<(string Source, WriteableBitmap Bitmap, CoverFraming Framing, CoverBars Bars)> s_frameCache = new();
 
-    private static void CacheFrame(string source, WriteableBitmap bitmap)
+    private const int BarCheckEveryFrame = 10;
+    private const int BarCheckInterval = 10;
+
+    private static void CacheFrame(string source, WriteableBitmap bitmap, CoverFraming framing, CoverBars bars)
     {
         for (var i = 0; i < s_frameCache.Count; i++)
         {
@@ -206,7 +315,7 @@ internal sealed class AnimatedCoverFeed
             }
         }
 
-        s_frameCache.Add((source, bitmap));
+        s_frameCache.Add((source, bitmap, framing, bars));
         if (s_frameCache.Count > FrameCacheCapacity)
         {
             var evicted = s_frameCache[0].Bitmap;
@@ -215,15 +324,15 @@ internal sealed class AnimatedCoverFeed
         }
     }
 
-    private static WriteableBitmap? TakeCachedFrame(string source)
+    private static (WriteableBitmap Bitmap, CoverFraming Framing, CoverBars Bars)? TakeCachedFrame(string source)
     {
         for (var i = 0; i < s_frameCache.Count; i++)
         {
             if (s_frameCache[i].Source == source)
             {
-                var bitmap = s_frameCache[i].Bitmap;
+                var entry = s_frameCache[i];
                 s_frameCache.RemoveAt(i);
-                return bitmap;
+                return (entry.Bitmap, entry.Framing, entry.Bars);
             }
         }
 
@@ -239,18 +348,40 @@ internal sealed class AnimatedCoverFeed
         private readonly AnimatedCoverFeed _feed;
         private readonly object _playerGate = new(); // Open vs. ShutDown on two workers
         private MediaPlayer? _player;
+        // The endless stream this session plays (CoverLoopInput); every input made is kept until
+        // the player is gone, since LibVLC reads through it until then.
+        private CoverLoopInput? _input;
+        private readonly List<CoverLoopInput> _inputs = new();
+        private int _inputFailed;
 
         // VLC decodes straight into this pinned array, so a frame is copied exactly once
         // (into the bitmap) instead of native buffer → managed scratch → bitmap.
         private readonly byte[] _pixels = GC.AllocateUninitializedArray<byte>(BufferBytes, pinned: true);
         private readonly IntPtr _pixelsAddress;
-        private readonly WriteableBitmap _bitmap;
+        // Frames rotate through these, so the bitmap on screen is not written while the
+        // compositor can still draw it: a frame written in place shows up early in
+        // whatever part of the window the render thread repaints on its own (seen as a
+        // seam on the lyrics page video).
+        private readonly WriteableBitmap[] _bitmaps = new WriteableBitmap[3];
+        private int _nextBitmap;                         // UI thread only
         private volatile bool _framePending;             // coalesce UI copies
         private long _lastFrameTimestamp;                // VLC display thread only
         private int _dead;
+        // The video's real width / height. Asked from a worker on the first decoded frame
+        // (never inside the callback), and no frame is shown before the answer: a loop that
+        // is not square would flash squashed.
+        private int _sizeAsked;
+        private volatile bool _sizeKnown;
+        private double _aspectRatio = 1;
 
-        /// <summary>The frame target; the feed adopts it as its frame on the first paint.</summary>
-        public WriteableBitmap Bitmap => _bitmap;
+        /// <summary>UI thread: the video's real width / height (1 when LibVLC could not say).</summary>
+        public double AspectRatio => Volatile.Read(ref _aspectRatio);
+
+        /// <summary>UI thread: the black bands at the edges of the frame in the buffer.</summary>
+        public CoverBarMeasure? MeasureBars() => CoverBars.Measure(_pixels, RenderSize, RenderSize, Stride);
+
+        /// <summary>Whether <paramref name="bitmap"/> is one of this session's frame targets.</summary>
+        public bool Owns(WriteableBitmap bitmap) => Array.IndexOf(_bitmaps, bitmap) >= 0;
 
         private bool IsDead => Volatile.Read(ref _dead) != 0;
 
@@ -263,11 +394,12 @@ internal sealed class AnimatedCoverFeed
         {
             _feed = feed;
             _pixelsAddress = Marshal.UnsafeAddrOfPinnedArrayElement(_pixels, 0);
-            _bitmap = new WriteableBitmap(new PixelSize(RenderSize, RenderSize), new Vector(96, 96),
-                PixelFormat.Bgra8888, AlphaFormat.Opaque);
-            // The bitmap holds uninitialized pixels until the first decoded frame
-            // arrives; the feed only hands it to consumers from the first frame on, so
-            // no garbage ever flashes.
+            for (var i = 0; i < _bitmaps.Length; i++)
+                _bitmaps[i] = new WriteableBitmap(new PixelSize(RenderSize, RenderSize), new Vector(96, 96),
+                    PixelFormat.Bgra8888, AlphaFormat.Opaque);
+            // A bitmap holds uninitialized pixels until a decoded frame is copied into
+            // it; the feed only hands one to consumers after that copy, so no garbage
+            // ever flashes.
             _lockCb = OnLock;
             _displayCb = OnDisplay;
         }
@@ -286,11 +418,21 @@ internal sealed class AnimatedCoverFeed
                     _player = player;
                     player.SetVideoFormat("RV32", RenderSize, RenderSize, Stride);
                     player.SetVideoCallbacks(_lockCb, null, _displayCb);
-                    using var media = new Media(SharedLibVlc.Instance, source, FromType.FromPath,
-                        ":no-audio", ":input-repeat=65535", DecoderThreads);
+                    // One pass after the other in one stream, so the loop does not stand still where
+                    // it starts again (CoverLoopInput); the file with input-repeat when it can't be.
+                    _input = CoverLoopInput.TryCreate(source);
+                    if (_input != null)
+                    {
+                        _inputs.Add(_input);
+                        player.EncounteredError += OnInputFailed;
+                        _input.Broken += () => OnInputFailed(null, EventArgs.Empty);
+                    }
+                    using var media = _input != null
+                        ? new Media(SharedLibVlc.Instance, _input, MediaOptions())
+                        : new Media(SharedLibVlc.Instance, Noctis.Services.NativeFilePath.For(source), FromType.FromPath, MediaOptions());
                     player.Play(media);
                     DebugLogger.Info(DebugLogger.Category.Playback, "Cover.Play",
-                        $"src={Path.GetFileName(source)} | consumers={consumers}");
+                        $"src={Path.GetFileName(source)} | consumers={consumers} | endless={_input != null}");
                     return;
                 }
                 catch
@@ -299,6 +441,33 @@ internal sealed class AnimatedCoverFeed
                 }
             }
             ShutDown();
+        }
+
+        // LibVLC's event or input thread: the endless stream could not be played (a reader that
+        // refused it, the file unreadable or written over in place). LibVLC must not be called from its own event thread, so a
+        // worker opens the file itself, with input-repeat; a second failure ends there.
+        private void OnInputFailed(object? sender, EventArgs e) => ThreadPool.QueueUserWorkItem(_ => PlayFile());
+
+        private void PlayFile()
+        {
+            lock (_playerGate)
+            {
+                var player = _player;
+                if (player == null || IsDead || Interlocked.Exchange(ref _inputFailed, 1) != 0) return;
+                try
+                {
+                    player.EncounteredError -= OnInputFailed;
+                    _input = null;
+                    using var media = new Media(SharedLibVlc.Instance, Noctis.Services.NativeFilePath.For(_feed.Source), FromType.FromPath, MediaOptions());
+                    player.Play(media);
+                    DebugLogger.Info(DebugLogger.Category.Playback, "Cover.PlayFile",
+                        $"src={Path.GetFileName(_feed.Source)}");
+                }
+                catch
+                {
+                    // The static cover stays.
+                }
+            }
         }
 
         // VLC asks where to write the next frame; hand back the single shared buffer.
@@ -313,7 +482,12 @@ internal sealed class AnimatedCoverFeed
         // thread drops frames instead of queueing them.
         private void OnDisplay(IntPtr opaque, IntPtr picture)
         {
-            if (_framePending || IsDead) return;
+            if (!_sizeKnown)
+            {
+                if (Interlocked.Exchange(ref _sizeAsked, 1) == 0) ThreadPool.QueueUserWorkItem(_ => ReadVideoSize());
+                return;
+            }
+            if (_framePending || IsDead || _restingApplied) return;
             var now = Stopwatch.GetTimestamp();
             if (!AnimatedCoverPolicy.AcceptFrame(now, _lastFrameTimestamp, Stopwatch.Frequency)) return;
             _lastFrameTimestamp = now;
@@ -329,27 +503,99 @@ internal sealed class AnimatedCoverFeed
             }, DispatcherPriority.Render);
         }
 
-        /// <summary>UI thread: the one per-frame copy, pinned buffer → bitmap.</summary>
-        public void CopyToBitmap()
+        // Worker thread. Whatever happens the size counts as known afterwards, so frames flow.
+        private void ReadVideoSize()
         {
-            using var fb = _bitmap.Lock();
+            try
+            {
+                lock (_playerGate)
+                {
+                    var player = _player;
+                    if (player == null || IsDead) return;
+                    uint width = 0, height = 0;
+                    if (player.Size(0, ref width, ref height) && width > 0 && height > 0)
+                        Volatile.Write(ref _aspectRatio, (double)width / height);
+                }
+            }
+            catch
+            {
+                // LibVLC could not say: the frame is drawn as a square, as before.
+            }
+            finally
+            {
+                _sizeKnown = true;
+            }
+        }
+
+        /// <summary>UI thread: the one per-frame copy, pinned buffer → the next bitmap in
+        /// the rotation, which is returned.</summary>
+        public WriteableBitmap CopyToNextBitmap()
+        {
+            var bitmap = _bitmaps[_nextBitmap];
+            _nextBitmap = (_nextBitmap + 1) % _bitmaps.Length;
+            using var fb = bitmap.Lock();
             if (fb.RowBytes == Stride)
             {
                 Marshal.Copy(_pixels, 0, fb.Address, BufferBytes);
-                return;
+                return bitmap;
             }
 
             for (var y = 0; y < RenderSize; y++)
                 Marshal.Copy(_pixels, y * Stride, fb.Address + y * fb.RowBytes, Stride);
+            return bitmap;
+        }
+
+        private float _wantedRate = 1f;
+        private bool _wantedPaused;
+        private float _appliedRate = 1f;
+        private bool _appliedPaused;
+        // Set once the player is paused (resting): LibVLC goes on redrawing its paused picture
+        // through the display callback, and each of those was copied and drawn again although it
+        // is the frame already on screen.
+        private volatile bool _restingApplied;
+
+        /// <summary>UI thread: the pace and pause wanted (UpdateRest). LibVLC calls block, so a
+        /// worker applies whatever is wanted when it gets the player (the latest wins).</summary>
+        public void SetPace(float rate, bool paused)
+        {
+            if (IsDead) return;
+            _wantedRate = rate;
+            _wantedPaused = paused;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_playerGate)
+                {
+                    var player = _player;
+                    if (player == null || IsDead) return;
+                    try
+                    {
+                        var wantRate = _wantedRate;
+                        var wantPaused = _wantedPaused;
+                        if (wantRate != _appliedRate) { player.SetRate(wantRate); _appliedRate = wantRate; }
+                        if (wantPaused != _appliedPaused)
+                        {
+                            // Before the resume, so its first frames go through.
+                            if (!wantPaused) _restingApplied = false;
+                            player.SetPause(wantPaused);
+                            _appliedPaused = wantPaused;
+                            if (wantPaused) _restingApplied = true;
+                        }
+                    }
+                    catch
+                    {
+                        // A player going away: the next session starts at full pace.
+                    }
+                }
+            });
         }
 
         /// <summary>
         /// Stops and disposes the player on a worker thread (Stop blocks in LibVLC 3.x).
-        /// Safe to call multiple times, from the UI thread or the opening worker. With
-        /// <paramref name="keepBitmap"/> the feed adopted <see cref="Bitmap"/> as its frame
-        /// and now owns its disposal.
+        /// Safe to call multiple times, from the UI thread or the opening worker. The feed
+        /// adopted <paramref name="keep"/> as its frame and now owns its disposal; every
+        /// other bitmap of this session is disposed here.
         /// </summary>
-        public void ShutDown(bool keepBitmap = false, int peakConsumers = 0)
+        public void ShutDown(WriteableBitmap? keep = null, int peakConsumers = 0)
         {
             if (Interlocked.Exchange(ref _dead, 1) != 0) return;
             DebugLogger.Info(DebugLogger.Category.Playback, "Cover.Stop",
@@ -372,9 +618,16 @@ internal sealed class AnimatedCoverFeed
 #pragma warning restore CS8625
                         try { player.Dispose(); } catch { }
                     }
+                    // After the player: LibVLC no longer reads through them.
+                    foreach (var input in _inputs) input.Dispose();
+                    _inputs.Clear();
+                    _input = null;
                 }
-                if (!keepBitmap)
-                    Dispatcher.UIThread.Post(_bitmap.Dispose);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    foreach (var bitmap in _bitmaps)
+                        if (!ReferenceEquals(bitmap, keep)) bitmap.Dispose();
+                });
             });
         }
 

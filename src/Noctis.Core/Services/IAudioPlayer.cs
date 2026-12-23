@@ -79,6 +79,10 @@ public interface IAudioPlayer : IDisposable
     /// <summary>True while audio is actually flowing through an exclusive-mode device stream.</summary>
     bool ExclusiveModeActive { get; }
 
+    /// <summary>True while the exclusive stream runs at another rate than the source's (the
+    /// device does not take it; the player converts). Not bit-perfect then.</summary>
+    bool ExclusiveRateConverted => false;
+
     /// <summary>
     /// Exclusive Mode is on in Settings but this session fell back to shared output (the
     /// device could not be opened, or it went away). The saved choice is kept; turning it
@@ -99,6 +103,12 @@ public interface IAudioPlayer : IDisposable
     /// display, e.g. "WASAPI Exclusive, 44.1 kHz / 24-bit".</summary>
     string OutputDescription { get; }
 
+    /// <summary>The device the sound comes out of, by the name the system shows for it
+    /// ("Speakers (Realtek Audio)", a USB DAC, a Bluetooth headset), or null when it cannot
+    /// be told. The chosen device when one is set in Settings, else the system's default.
+    /// Asks the system each time, which can be slow: read it off the UI thread.</summary>
+    string? OutputDeviceName => null;
+
     /// <summary>ReplayGain currently applied to the output in dB. 0 = bypass
     /// (mode off, or no tags on the current track).</summary>
     double ReplayGainAppliedDb { get; }
@@ -111,6 +121,12 @@ public interface IAudioPlayer : IDisposable
     /// <param name="mode">"Off", "Track", "Album", or "Auto".</param>
     /// <param name="preampDb">Pre-amp in dB.</param>
     void ApplyReplayGain(string mode, double preampDb);
+
+    /// <summary>
+    /// <see cref="ApplyReplayGain(string, double)"/> plus Prevent Clipping (a boost stops at the
+    /// song's peak headroom). The phone's player reads it; the desktop's ignores it.
+    /// </summary>
+    void ApplyReplayGain(string mode, double preampDb, bool preventClipping) => ApplyReplayGain(mode, preampDb);
 
     /// <summary>
     /// Drops any cached ReplayGain tags and re-applies the current mode, after a scan
@@ -171,6 +187,13 @@ public interface IAudioPlayer : IDisposable
     bool HeadphoneSurroundActive => false;
 
     /// <summary>
+    /// True when this player was started with Multichannel output on (and Headphone surround
+    /// off): the output runs at the device's surround channel count. Fixed for the player's
+    /// lifetime, so Settings compares it with the saved choice to say a restart is needed.
+    /// </summary>
+    bool MultichannelOutputActive => false;
+
+    /// <summary>
     /// Mono Audio (L and R averaged onto both channels) and the left/right balance
     /// (-1 left only … 0 centre … +1 right only), ramped click-free in the output's sample
     /// stage. Exclusive Mode bypasses both (bit-perfect).
@@ -204,6 +227,17 @@ public interface IAudioPlayer : IDisposable
     /// gapless/AutoMix transition may hand off to a media-server track early. False: a remote
     /// next track waits for <see cref="TrackEnded"/> and opens cold.</summary>
     bool PreparesRemoteStreams => false;
+
+    /// <summary>False while the output cannot stage a next track at all (<see cref="PrepareNext"/>
+    /// does nothing). The early gapless advance then opens the next file cold just before the end,
+    /// which only an output that queues the old tail ahead of it bridges (VlcAudioPlayer's
+    /// Exclusive Mode sink); where staging is possible, that advance waits for the staged track.</summary>
+    bool CanStageNext => true;
+
+    /// <summary>True once <see cref="PrepareNext"/> has finished staging <paramref name="filePath"/>
+    /// (it prepares off the caller's thread). Players that stage synchronously, or not at all,
+    /// keep the default.</summary>
+    bool IsNextStaged(string filePath) => true;
 
     /// <summary>Cancels and releases any prepared inactive media item.</summary>
     void CancelPreparedNext();

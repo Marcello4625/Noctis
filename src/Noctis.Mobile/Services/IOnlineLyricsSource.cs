@@ -24,6 +24,11 @@ public sealed record OnlineLyrics(string Text, bool Instrumental)
 public interface IOnlineLyricsSource
 {
     Task<OnlineLyrics?> FindAsync(Track track, CancellationToken ct);
+
+    /// <summary>What an earlier lookup kept for the song (Search Lyrics, or the automatic search
+    /// while it was on), without asking the service: the page shows it with Find Lyrics Online
+    /// off too. Null when nothing was kept.</summary>
+    Task<OnlineLyrics?> FindCachedAsync(Track track, CancellationToken ct) => Task.FromResult<OnlineLyrics?>(null);
 }
 
 /// <summary>
@@ -56,6 +61,28 @@ public sealed class LrcLibOnlineLyricsSource : IOnlineLyricsSource
     public static LrcLibOnlineLyricsSource Create(string dataDirectory, HttpClient http) =>
         new(new LrcLibService(http), Path.Combine(dataDirectory, "lyrics_cache"));
 
+    public async Task<OnlineLyrics?> FindCachedAsync(Track track, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(track.Title)) return null;
+        var cached = Path.Combine(_cacheDirectory, track.Id.ToString("N") + ".lrc");
+        var instrumental = Path.Combine(_cacheDirectory, track.Id.ToString("N") + InstrumentalExtension);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                if (File.Exists(instrumental)) return new OnlineLyrics(string.Empty, Instrumental: true);
+                if (!File.Exists(cached)) return null;
+                var text = await File.ReadAllTextAsync(cached, ct);
+                return string.IsNullOrWhiteSpace(text) ? null : new OnlineLyrics(text, Instrumental: false);
+            }, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DebugLog.Write("Lyrics", $"Online lyrics cache read failed: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
     public async Task<OnlineLyrics?> FindAsync(Track track, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(track.Title)) return null;
@@ -78,7 +105,7 @@ public sealed class LrcLibOnlineLyricsSource : IOnlineLyricsSource
                 }
 
                 var result = await LrcLibLookup.FetchAsync(_lrcLib, track.Artist ?? string.Empty, track.Title,
-                    track.Duration.TotalSeconds, timeout.Token);
+                    track.Duration.TotalSeconds, timeout.Token, track.AlbumArtist);
                 if (result is { Instrumental: true })
                 {
                     Write(instrumental, string.Empty);

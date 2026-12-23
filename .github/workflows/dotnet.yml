@@ -14,6 +14,13 @@ on:
     branches: [main]
     paths-ignore:
       - 'website/**'
+  # Manual run: the only way to get signed Windows files (see windows-installer).
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: 'Sign the Windows app and installer (SignPath, needs approval there)'
+        type: boolean
+        default: false
 
 # Least privilege. Without this the workflow inherits the repository default
 # GITHUB_TOKEN scope, which on older repos is read/write across contents, packages and
@@ -34,42 +41,39 @@ jobs:
             runs-on: windows-latest
             rid: win-x64
             artifact: Noctis-windows-x64
-            run-tests: true
             audit: true
 
           - name: macos-arm64
             runs-on: macos-15
             rid: osx-arm64
             artifact: Noctis-macos-arm64
-            run-tests: true
             audit: true
 
           - name: macos-x64
             runs-on: macos-15
             rid: osx-x64
             artifact: Noctis-macos-x64
-            run-tests: false
             audit: false
 
+          # 22.04, not ubuntu-latest: the AppImage bundles libvlc and its dependency
+          # closure from this runner, which sets the AppImage's glibc floor (GitHub #192).
           - name: linux-x64
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-22.04
             rid: linux-x64
             artifact: Noctis-linux-x64
-            run-tests: true
             audit: true
 
           - name: linux-arm64
             runs-on: ubuntu-latest
             rid: linux-arm64
             artifact: Noctis-linux-arm64
-            run-tests: false
             audit: false
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
@@ -100,36 +104,6 @@ jobs:
 
       - name: Build
         run: dotnet build src/Noctis/Noctis.csproj -c Release -r ${{ matrix.rid }} --no-restore
-
-      # The headless UI suite is authored and kept green on Windows. The macOS and
-      # Linux headless harnesses lay out and time the same views differently, so their
-      # results are informational until those tests are made platform-neutral: the
-      # step still runs and reports, but only the Windows leg gates the build.
-      # Wall-clock UI tests share one headless UI thread and a 2-4 core runner, so every
-      # full run fails a different 1-4 of ~9,300 (v1.6.8: four runs, no test failed twice).
-      # A failed run retries ONLY the failed tests once; a test that fails twice in a row
-      # still fails the step.
-      - name: Run tests
-        if: matrix.run-tests
-        continue-on-error: ${{ matrix.rid != 'win-x64' }}
-        shell: bash
-        run: |
-          if dotnet test tests/Noctis.Tests/Noctis.Tests.csproj -c Release -v minimal --logger "trx;LogFileName=run1.trx" --results-directory test-results; then
-            exit 0
-          fi
-          failed=$(grep -o '<UnitTestResult [^>]*outcome="Failed"' test-results/run1.trx | grep -o 'testName="[^"]*"' | sed -e 's/^testName="//' -e 's/"$//' -e 's/(.*//' | sort -u)
-          if [ -z "$failed" ]; then
-            echo "::error::Tests failed but no failed test was found in the TRX (crash or build error)."
-            exit 1
-          fi
-          count=$(echo "$failed" | wc -l)
-          if [ "$count" -gt 10 ]; then
-            echo "::error::$count tests failed; not retrying."
-            exit 1
-          fi
-          echo "Retrying $count failed test(s) once:"; echo "$failed"
-          filter=$(echo "$failed" | sed 's/^/FullyQualifiedName~/' | paste -sd'|' -)
-          dotnet test tests/Noctis.Tests/Noctis.Tests.csproj -c Release -v minimal --no-build --filter "$filter"
 
       - name: Publish self-contained
         run: >
@@ -199,8 +173,8 @@ jobs:
           # NOTE: BtbN prunes dated autobuild releases after ~2 weeks, so this
           # pin rots — when the download 404s (curl saves an HTML page and the
           # checksum fails), re-pin to the newest autobuild + fresh hashes.
-          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-02-12-51/ffmpeg-N-128293-gb034eb5e7e-linux64-gpl.tar.xz -o ffmpeg.tar.xz
-          echo "2c3a505d35f78566310f6997e7a02ccda4e03112b63dab266ce439c5c719f661  ffmpeg.tar.xz" | sha256sum -c -
+          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-N-129980-g60a52807d7-linux64-gpl.tar.xz -o ffmpeg.tar.xz
+          echo "3feb3aa28724fea2ddf200dd51e578606d8d453b5585129cf59fc78fabbd3854  ffmpeg.tar.xz" | sha256sum -c -
           tar -xf ffmpeg.tar.xz
           cp ffmpeg-*-linux64-gpl/bin/ffmpeg "publish/${{ matrix.rid }}/ffmpeg"
           chmod +x "publish/${{ matrix.rid }}/ffmpeg"
@@ -211,8 +185,8 @@ jobs:
         run: |
           set -euo pipefail
           # Same pinned BtbN autobuild as linux-x64 (arm64 asset).
-          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-02-12-51/ffmpeg-N-128293-gb034eb5e7e-linuxarm64-gpl.tar.xz -o ffmpeg.tar.xz
-          echo "9711e7d8eec415f72c2a8fd207ef752cadb87c93878fa945525d210460395d68  ffmpeg.tar.xz" | sha256sum -c -
+          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-N-129980-g60a52807d7-linuxarm64-gpl.tar.xz -o ffmpeg.tar.xz
+          echo "9156eb6d9d7fc749bdc3deb9e9db5b7434c5beee5fee8bd7b9c8a06c951c815c  ffmpeg.tar.xz" | sha256sum -c -
           tar -xf ffmpeg.tar.xz
           cp ffmpeg-*-linuxarm64-gpl/bin/ffmpeg "publish/${{ matrix.rid }}/ffmpeg"
           chmod +x "publish/${{ matrix.rid }}/ffmpeg"
@@ -234,14 +208,14 @@ jobs:
           # The VideoLAN.LibVLC.Mac NuGet was dropped: its 3.0.21 pin never
           # existed on nuget.org, so restore silently floated to the abandoned
           # 2019-era 3.1.3.1 payload (x86_64-only, no plugins). Bundle the
-          # official universal (arm64+x86_64) VLC 3.0.23 dylibs + plugins at
+          # official universal (arm64+x86_64) VLC 3.0.24 dylibs + plugins at
           # Contents/MacOS/libvlc/{lib,plugins} — the same sibling layout as
           # VLC.app, which the plugins' @loader_path/../lib install names
           # require. VlcAudioPlayer probes this path before a user-installed
           # VLC.app. Pinned + SHA-256-verified like the ffmpeg bundles above;
           # any failure FAILS the build.
-          curl -sSL https://download.videolan.org/pub/videolan/vlc/3.0.23/macosx/vlc-3.0.23-universal.dmg -o vlc.dmg
-          echo "56ee657c3aaf5c71b4ab7d6e4f4a77f6eca54633e0bf42a93b8116eb1d1f6ec9  vlc.dmg" | shasum -a 256 -c -
+          curl -sSL https://download.videolan.org/pub/videolan/vlc/3.0.24/macosx/vlc-3.0.24-universal.dmg -o vlc.dmg
+          echo "2c8e89f7f42e53c2fb0e87b6dfa39b49f1364b25080aaa2e476ac74c0d7beb3c  vlc.dmg" | shasum -a 256 -c -
           VLC_MOUNT=$(hdiutil attach vlc.dmg -nobrowse -readonly | awk -F$'\t' '/\/Volumes\//{print $NF}')
           mkdir -p "$APP/Contents/MacOS/libvlc"
           cp -R "$VLC_MOUNT/VLC.app/Contents/MacOS/lib" "$APP/Contents/MacOS/libvlc/lib"
@@ -330,6 +304,14 @@ jobs:
           # In subcomponent: *.dll", because codesign then treats the flat
           # managed assemblies in Contents/MacOS as unsigned nested code.
           echo "Ad-hoc code-signing ${APP}"
+          # The .NET files arrive signed by Microsoft. codesign reads that signature before it
+          # replaces it, and exits 1 on one whose signing time and timestamp are too far apart:
+          # libclrgc.dylib of the 10.0.16 arm64 runtime, "timestamps differ by 182 seconds -
+          # check your system clock". Taken off first, there is nothing left to compare.
+          find "$APP/Contents/MacOS" -maxdepth 1 -type f \
+            \( -name "libclr*.dylib" -o -name "libcoreclr.dylib" -o -name "libhost*.dylib" \
+               -o -name "libmscord*.dylib" -o -name "libSystem.*.dylib" \) \
+            -exec codesign --remove-signature {} \;
           find "$APP/Contents/MacOS" -type f \
             \( -name "*.dylib" -o -name "ffmpeg" -o -name "createdump" \) \
             -exec codesign --force --timestamp=none --sign - {} +
@@ -403,9 +385,12 @@ jobs:
           # every file with "VLC is unable to open the MRL …". Bundle the
           # core libs + Ubuntu's vlc-plugin-base set (filesystem access, all
           # audio demux/codecs incl. avformat, pulse/alsa outputs) so the
-          # AppImage is self-contained. Note: bundling from ubuntu-latest
-          # sets the AppImage's glibc floor (currently 2.38); older distros
-          # keep the tarball + system VLC path.
+          # AppImage is self-contained. The runner's Ubuntu release sets the
+          # AppImage's glibc floor: 22.04 = 2.35 (checked below, GitHub #192);
+          # older distros keep the tarball + system VLC path.
+          # Refresh the package lists first: the runner image's copy goes stale and asks
+          # for .debs the mirror has already replaced (v1.7.2 CI: libssh-gcrypt-4 404).
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvlc5 libvlccore9 vlc-plugin-base vlc-data
           LIBDIR=/usr/lib/x86_64-linux-gnu
           cp -a "$LIBDIR"/libvlc.so.5* "$LIBDIR"/libvlccore.so.9* "$APPDIR/usr/lib/"
@@ -456,6 +441,20 @@ jobs:
           # The keep-alive's endless silence is callback media (GitHub #70).
           test -e "$APPDIR/usr/lib/vlc/plugins/access/libaccess_imem_plugin.so"
           ls "$APPDIR"/usr/lib/libavformat.so.* > /dev/null
+
+          # glibc floor (GitHub #192): every bundled ELF must load on Ubuntu 22.04
+          # (glibc 2.35: Zorin OS 17, Mint 21, Pop!_OS 22.04; Debian 12 has 2.36).
+          # Bundled from 24.04 they needed 2.38, and on 22.04 the bundled OpenSSL
+          # (ahead of the system's on LD_LIBRARY_PATH) failed to load: .NET exited
+          # with "No usable version of libssl was found" a second after launch,
+          # with no window and no log. AppRun below refuses older systems by name.
+          GLIBC_FLOOR=$( { find "$APPDIR" -type f -exec objdump -T {} + 2>/dev/null || true; } \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+          echo "AppImage glibc floor: $GLIBC_FLOOR"
+          if [ "$(printf '%s\n' "$GLIBC_FLOOR" 2.35 | sort -V | tail -1)" != "2.35" ]; then
+            echo "::error::Bundled libraries need glibc $GLIBC_FLOOR; the AppImage must run on glibc 2.35 (Ubuntu 22.04)."
+            exit 1
+          fi
           # Use the canonical Windows .ico (extracted to PNG) so the Linux
           # icon matches the Windows app icon. Ubuntu ships ImageMagick 6, so
           # we use the legacy `convert`/`identify` binaries (the unified
@@ -476,14 +475,27 @@ jobs:
           # tells the app the full plugin set is guaranteed — it then forces
           # the avformat demuxer (O(1) MP3/M4A seek fix), which is unsafe to
           # force against unknown system VLCs (see VlcAudioPlayer).
+          # On a glibc older than the bundle's floor the libraries can't load and the app
+          # died silently (GitHub #192): say why, and point at the tarball, which uses the
+          # system's libraries.
           cat > "$APPDIR/AppRun" <<'APPRUN'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
+          NEED="@GLIBC_FLOOR@"
+          HAVE="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+          if [ -n "$HAVE" ] && [ "$(printf '%s\n%s\n' "$NEED" "$HAVE" | sort -V | head -n1)" != "$NEED" ]; then
+            MSG="This Noctis AppImage needs glibc $NEED or newer, and this system has $HAVE. Download Noctis-linux-x64.tar.gz from GitHub instead: it uses your system's libraries and VLC."
+            echo "$MSG" >&2
+            zenity --error --title=Noctis --text="$MSG" 2>/dev/null || kdialog --title Noctis --error "$MSG" 2>/dev/null || true
+            exit 1
+          fi
           export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/lib/vlc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export VLC_PLUGIN_PATH="${HERE}/usr/lib/vlc/plugins"
           export NOCTIS_BUNDLED_VLC=1
           exec "${HERE}/usr/bin/Noctis" "$@"
           APPRUN
+          sed -i "s/@GLIBC_FLOOR@/$GLIBC_FLOOR/" "$APPDIR/AppRun"
+          grep -q "NEED=\"$GLIBC_FLOOR\"" "$APPDIR/AppRun"
           chmod +x "$APPDIR/AppRun"
 
           cat > "$APPDIR/noctis.desktop" <<DESKTOP
@@ -513,8 +525,25 @@ jobs:
           # portable archive option.
           tar -czf "packaged/Noctis-linux-x64.tar.gz" -C publish/${{ matrix.rid }} .
 
+      # ── Linux: .deb (GitHub #191) ───────────────────────────────────
+      # Installs to /opt/noctis with a launcher, desktop entry and icons, so it shows in
+      # app search and pins to the dock without AppImage integration tools. Uses the
+      # distro's libvlc (Depends), so no glibc floor from bundled libs. x64 only, like the
+      # AppImage. The in-app updater sends .deb users to the next .deb (UpdateService).
+      - name: Package Linux .deb
+        if: matrix.rid == 'linux-x64'
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oE '<Version>[0-9.]+</Version>' src/Noctis/Noctis.csproj | grep -oE '[0-9.]+')
+          # ImageMagick is already installed by the AppImage step above.
+          bash packaging/linux/build-deb.sh "publish/${{ matrix.rid }}" "$VERSION" amd64 \
+            "packaged/Noctis-linux-amd64.deb"
+          dpkg-deb --info "packaged/Noctis-linux-amd64.deb"
+          dpkg-deb --contents "packaged/Noctis-linux-amd64.deb" | grep './opt/noctis/Noctis$' > /dev/null
+          dpkg-deb --contents "packaged/Noctis-linux-amd64.deb" | grep './usr/share/applications/noctis.desktop$' > /dev/null
+
       - name: Upload artifact (raw publish folder)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: publish/${{ matrix.rid }}
@@ -523,10 +552,269 @@ jobs:
 
       - name: Upload packaged artifact
         if: hashFiles('packaged/**') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}-installer
           path: packaged
+          if-no-files-found: error
+          retention-days: 14
+
+  # The suite (~18,000 tests) runs in parts by the first letter of the test class, each on a
+  # machine of its own. In one process it grew past 11 GB on a 16 GB runner: the Linux runner
+  # died before anything was packaged, a run took three hours, and every run failed other
+  # timing tests (v1.8.1). In parts it peaks near 6 GB and ends in about 20 minutes.
+  # Windows gates the installer: the headless UI suite is authored and kept green there.
+  # A class name starting with a new letter needs that letter in a part.
+  tests:
+    name: tests-windows (${{ matrix.part }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: A
+            filter: 'FullyQualifiedName~Noctis.Tests.A'
+          - part: B-D
+            filter: 'FullyQualifiedName~Noctis.Tests.B|FullyQualifiedName~Noctis.Tests.C|FullyQualifiedName~Noctis.Tests.D'
+          - part: E-H
+            filter: 'FullyQualifiedName~Noctis.Tests.E|FullyQualifiedName~Noctis.Tests.F|FullyQualifiedName~Noctis.Tests.G|FullyQualifiedName~Noctis.Tests.H'
+          - part: I-L
+            filter: 'FullyQualifiedName~Noctis.Tests.I|FullyQualifiedName~Noctis.Tests.J|FullyQualifiedName~Noctis.Tests.K|FullyQualifiedName~Noctis.Tests.L'
+          - part: Mobile A-L
+            filter: 'FullyQualifiedName~Noctis.Tests.MobileA|FullyQualifiedName~Noctis.Tests.MobileB|FullyQualifiedName~Noctis.Tests.MobileC|FullyQualifiedName~Noctis.Tests.MobileD|FullyQualifiedName~Noctis.Tests.MobileE|FullyQualifiedName~Noctis.Tests.MobileF|FullyQualifiedName~Noctis.Tests.MobileG|FullyQualifiedName~Noctis.Tests.MobileH|FullyQualifiedName~Noctis.Tests.MobileI|FullyQualifiedName~Noctis.Tests.MobileJ|FullyQualifiedName~Noctis.Tests.MobileK|FullyQualifiedName~Noctis.Tests.MobileL'
+          - part: Mobile M-Z
+            filter: 'FullyQualifiedName~Noctis.Tests.MobileM|FullyQualifiedName~Noctis.Tests.MobileN|FullyQualifiedName~Noctis.Tests.MobileO|FullyQualifiedName~Noctis.Tests.MobileP|FullyQualifiedName~Noctis.Tests.MobileQ|FullyQualifiedName~Noctis.Tests.MobileR|FullyQualifiedName~Noctis.Tests.MobileS|FullyQualifiedName~Noctis.Tests.MobileT|FullyQualifiedName~Noctis.Tests.MobileU|FullyQualifiedName~Noctis.Tests.MobileV|FullyQualifiedName~Noctis.Tests.MobileW|FullyQualifiedName~Noctis.Tests.MobileX|FullyQualifiedName~Noctis.Tests.MobileY|FullyQualifiedName~Noctis.Tests.MobileZ'
+          - part: M
+            filter: 'FullyQualifiedName~Noctis.Tests.M&FullyQualifiedName!~Noctis.Tests.Mobile'
+          - part: N-R
+            filter: 'FullyQualifiedName~Noctis.Tests.N|FullyQualifiedName~Noctis.Tests.O|FullyQualifiedName~Noctis.Tests.P|FullyQualifiedName~Noctis.Tests.Q|FullyQualifiedName~Noctis.Tests.R'
+          - part: S
+            filter: 'FullyQualifiedName~Noctis.Tests.S'
+          - part: T-Z
+            filter: 'FullyQualifiedName~Noctis.Tests.T|FullyQualifiedName~Noctis.Tests.U|FullyQualifiedName~Noctis.Tests.V|FullyQualifiedName~Noctis.Tests.W|FullyQualifiedName~Noctis.Tests.X|FullyQualifiedName~Noctis.Tests.Y|FullyQualifiedName~Noctis.Tests.Z'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run tests
+        timeout-minutes: 90
+        shell: bash
+        env:
+          FILTER: ${{ matrix.filter }}
+        run: bash .github/scripts/run-tests.sh "$FILTER"
+
+  # Informational: the Linux and macOS harnesses lay out and time the same views differently,
+  # and some rules exist on Windows only. Apart from the build, so they never hold a package up.
+  tests-other:
+    name: tests-${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux A
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.A'
+          - name: linux B-G
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.B|FullyQualifiedName~Noctis.Tests.C|FullyQualifiedName~Noctis.Tests.D|FullyQualifiedName~Noctis.Tests.E|FullyQualifiedName~Noctis.Tests.F|FullyQualifiedName~Noctis.Tests.G'
+          - name: linux H-L
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.H|FullyQualifiedName~Noctis.Tests.I|FullyQualifiedName~Noctis.Tests.J|FullyQualifiedName~Noctis.Tests.K|FullyQualifiedName~Noctis.Tests.L'
+          - name: linux M
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.M'
+          - name: linux N-R
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.N|FullyQualifiedName~Noctis.Tests.O|FullyQualifiedName~Noctis.Tests.P|FullyQualifiedName~Noctis.Tests.Q|FullyQualifiedName~Noctis.Tests.R'
+          - name: linux S-Z
+            runs-on: ubuntu-22.04
+            filter: 'FullyQualifiedName~Noctis.Tests.S|FullyQualifiedName~Noctis.Tests.T|FullyQualifiedName~Noctis.Tests.U|FullyQualifiedName~Noctis.Tests.V|FullyQualifiedName~Noctis.Tests.W|FullyQualifiedName~Noctis.Tests.X|FullyQualifiedName~Noctis.Tests.Y|FullyQualifiedName~Noctis.Tests.Z'
+          - name: macos
+            runs-on: macos-15
+            filter: 'FullyQualifiedName~Noctis.Tests.'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      # On the step, not the job: a failed job puts a red X on the commit even when the run passes.
+      - name: Run tests
+        id: tests
+        continue-on-error: true
+        timeout-minutes: 100
+        shell: bash
+        env:
+          FILTER: ${{ matrix.filter }}
+        run: bash .github/scripts/run-tests.sh "$FILTER"
+
+      - name: Report failed tests
+        if: steps.tests.outcome == 'failure'
+        run: echo "::warning::Some tests failed on ${{ matrix.name }} (informational, see the Run tests step)."
+
+  # Windows installer + portable zip, built from the SAME payload the windows-x64 job
+  # just published (ffmpeg included), so the Setup.exe can never drift from CI.
+  #
+  # Code signing (SignPath Foundation, free for open source) is OFF until the project is
+  # accepted. It then runs only on a manual "Run workflow" with "sign" ticked, because
+  # every signing request waits for a manual approval in SignPath. To switch it on:
+  #   - repository variables: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
+  #     SIGNPATH_SIGNING_POLICY_SLUG
+  #   - repository secret:    SIGNPATH_API_TOKEN (a SignPath user with submitter rights)
+  #   - SignPath project with two artifact configurations: "payload" (a zip, signs
+  #     Noctis.exe and our own dlls) and "installer" (a zip holding the Setup.exe)
+  # SignPath only signs what a GitHub-hosted runner built in this same run, which is why
+  # the installer is compiled here and not on a developer machine.
+  windows-installer:
+    name: windows-installer
+    runs-on: windows-latest
+    needs: [build, tests]
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.sign && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $csproj = [regex]::Match((Get-Content src/Noctis/Noctis.csproj -Raw), '<Version>([0-9.]+)</Version>').Groups[1].Value
+          $iss = [regex]::Match((Get-Content installer.iss -Raw), '#define MyAppVersion "([0-9.]+)"').Groups[1].Value
+          if (-not $csproj -or $csproj -ne $iss) { throw "Version mismatch: csproj '$csproj', installer.iss '$iss'" }
+          "version=$csproj" >> $env:GITHUB_OUTPUT
+
+      - name: Download Windows payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Noctis-windows-x64
+          path: publish/win-x64
+
+      - name: Find payload artifact id
+        if: env.SIGN == 'true'
+        id: payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --paginate --jq '.artifacts[] | select(.name == "Noctis-windows-x64") | .id'
+          if (-not $id) { throw "Noctis-windows-x64 artifact not found in this run" }
+          "artifact-id=$id" >> $env:GITHUB_OUTPUT
+
+      - name: Sign payload (SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: payload
+          github-artifact-id: ${{ steps.payload.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-payload
+
+      # Fail closed: a signing run must never fall through to shipping the unsigned exe.
+      - name: Use signed payload
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item signed-payload/* publish/win-x64 -Recurse -Force
+          $sig = Get-AuthenticodeSignature publish/win-x64/Noctis.exe
+          if ($sig.Status -ne 'Valid') { throw "Noctis.exe signature is $($sig.Status)" }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+          }
+          & $iscc /Q installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          if (-not (Test-Path "installer-output/Noctis-v${{ steps.ver.outputs.version }}-Setup.exe")) { throw "Setup.exe missing" }
+
+      - name: Upload unsigned installer
+        if: env.SIGN == 'true'
+        id: unsigned-installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Noctis-windows-x64-setup-unsigned
+          path: installer-output/*-Setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign installer (SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-installer
+
+      - name: Use signed installer
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $setup = "Noctis-v${{ steps.ver.outputs.version }}-Setup.exe"
+          Copy-Item "signed-installer/$setup" "installer-output/$setup" -Force
+          $sig = Get-AuthenticodeSignature "installer-output/$setup"
+          if ($sig.Status -ne 'Valid') { throw "$setup signature is $($sig.Status)" }
+
+      # Flat zip (Noctis.exe at the root): the Scoop manifest and the updater expect it.
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force packaged | Out-Null
+          Move-Item installer-output/*-Setup.exe packaged/
+          Compress-Archive -Path publish/win-x64/* -DestinationPath packaged/Noctis-windows-x64.zip
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Noctis-windows-x64-installer
+          path: packaged
+          if-no-files-found: error
+          retention-days: 14
+
+      # Microsoft Store package. Not a release asset (the Store signs and hosts it), so it
+      # gets its own artifact and stays out of SHA256SUMS. Skipped until the three
+      # Partner Center "Product identity" values are set as repository variables.
+      - name: Build Microsoft Store package
+        if: vars.MSSTORE_IDENTITY_NAME != ''
+        shell: pwsh
+        run: >
+          ./packaging/msix/build-msix.ps1
+          -PayloadDir publish/win-x64
+          -Version '${{ steps.ver.outputs.version }}'
+          -IdentityName '${{ vars.MSSTORE_IDENTITY_NAME }}'
+          -Publisher '${{ vars.MSSTORE_PUBLISHER }}'
+          -PublisherDisplayName '${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}'
+          -OutFile msix/Noctis-windows-x64.msix
+
+      - name: Upload Microsoft Store package
+        if: vars.MSSTORE_IDENTITY_NAME != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Noctis-windows-x64-msix
+          path: msix
           if-no-files-found: error
           retention-days: 14
 
@@ -536,10 +824,10 @@ jobs:
     name: noctis-server
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
@@ -563,7 +851,7 @@ jobs:
           docker run --rm -e NOCTIS_PASSWORD=ci-smoke-password noctis-server:ci user add ci --admin
 
       - name: Upload server artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctis-server-linux
           path: noctis-server-*.tar.gz
@@ -582,10 +870,10 @@ jobs:
     name: android
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
@@ -610,11 +898,11 @@ jobs:
   checksums:
     name: SHA256SUMS
     runs-on: ubuntu-latest
-    needs: build
-    if: always() && needs.build.result == 'success'
+    needs: [build, windows-installer]
+    if: always() && needs.build.result == 'success' && needs.windows-installer.result == 'success'
     steps:
       - name: Download all packaged artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-installer'
           path: artifacts
@@ -632,7 +920,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload manifest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SHA256SUMS
           path: artifacts/SHA256SUMS

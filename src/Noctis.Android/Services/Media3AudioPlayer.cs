@@ -5,6 +5,7 @@ using Android.Runtime;
 using AndroidX.Media3.Common;
 using AndroidX.Media3.DataSource;
 using AndroidX.Media3.ExoPlayer;
+using AndroidX.Media3.ExoPlayer.Analytics;
 using AndroidX.Media3.ExoPlayer.Audio;
 using AndroidX.Media3.ExoPlayer.Source;
 using AndroidX.Media3.ExoPlayer.Upstream;
@@ -48,8 +49,19 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     // signed out. Read on ExoPlayer's loader threads by StreamAuthResolver.
     private volatile StreamAuth? _streamAuth;
     private readonly Listener _listener;
+    // Audio stutter diagnostics (#mobile-beta 12-01): underruns, and the main thread's lateness
+    // read off the position tick, with the collections around them (PlaybackHealth).
+    private readonly AudioHealthListener _health;
+    private readonly PlaybackHealth _playbackHealth = new();
+    private string? _lastOutputLine;
     private readonly SessionForwardingPlayer _sessionPlayer;
     private readonly MeterTap _meterTap = new(RowEqLevels.Shared);
+    // ReplayGain, scaled in the audio sink (ReplayGainAudioProcessor): each queued item's level is
+    // set here on the main thread and taken up by the sink at that item's first sample.
+    private readonly ReplayGainStage _replayGain = new();
+    private ReplayGainMode _rgMode = ReplayGainMode.Off;
+    private double _rgPreampDb;
+    private bool _rgPreventClipping = true;
     // The position poll runs on the main looper's own Handler, not a DispatcherTimer. At
     // DispatcherPriority.Background Avalonia pumps the timer together with frames, so it
     // stopped whenever the app drew nothing, screen off included (device run 2026-09-22:
@@ -66,6 +78,9 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     private int _volume = 100;
     private int _volumeAdjust;
     private bool _muted;
+    // The sleep timer's fade-out layer (SetPlaybackFadeGain), on top of the volume; back to 1
+    // whenever playback starts, so the song after a timer that paused is heard again.
+    private double _fadeGain = 1.0;
 
     public event EventHandler? TrackEnded;
     public event EventHandler<TimeSpan>? PositionChanged;
@@ -84,6 +99,15 @@ public sealed class Media3AudioPlayer : IAudioPlayer
 
     /// <summary>Raised for the session's own Previous transport command. See <see cref="SessionNextRequested"/>.</summary>
     public event EventHandler? SessionPreviousRequested;
+
+    /// <summary>
+    /// Raised for the session's Play while nothing is loaded (State Stopped: the queue ran out,
+    /// or was restored after process death). Our Stop() clears ExoPlayer's items, so the
+    /// session's own Play (Util.handlePlayButtonAction: prepare() when IDLE, then play())
+    /// prepared an empty playlist and nothing played while the app still showed the song.
+    /// The ViewModel starts what its own Play button would.
+    /// </summary>
+    public event EventHandler? SessionPlayRequested;
 
     /// <summary>Whether the app queue has a next/previous track, for the media session's
     /// transport buttons. ExoPlayer's own item list holds at most the current track plus a
@@ -129,7 +153,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         // ExtensionRendererModeOn: the bundled FFmpeg renderer is tried only after the phone's
         // own decoders, so it is used for ALAC (no MediaCodec on most phones) and nothing else.
         // The audio sink carries the meter tap (MeterTap), which feeds the playing row's bars.
-        var renderers = new TappedRenderersFactory(context, _meterTap)
+        var renderers = new TappedRenderersFactory(context, _meterTap, _replayGain)
             .SetExtensionRendererMode(DefaultRenderersFactory.ExtensionRendererModeOn);
         _player = new ExoPlayerBuilder(context, renderers)
             .SetMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, httpSources))
@@ -142,6 +166,8 @@ public sealed class Media3AudioPlayer : IAudioPlayer
             .Build();
         _listener = new Listener(this);
         _player.AddListener(_listener);
+        _health = new AudioHealthListener(this);
+        _player.AddAnalyticsListener(_health);
         _ = HasDecoder("audio/alac"); // logged at startup; the account service asks the same (cached) answer
         PlaybackEngine.Player = _player;
 
@@ -171,7 +197,14 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     public bool ExclusiveModeActive => false;
     public bool EqualizerActive => false;
     public string OutputDescription => "Android AudioTrack (Media3)";
-    public double ReplayGainAppliedDb => 0;
+    public double ReplayGainAppliedDb
+    {
+        get
+        {
+            var gain = _replayGain.GainFor(CurrentMediaPath);
+            return gain == 1f ? 0 : 20 * Math.Log10(gain);
+        }
+    }
 
     public void Play(string filePath)
     {
@@ -184,6 +217,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         {
             _autoTransitionPending = false;
             CurrentMediaPath = filePath;
+            _replayGain.Announce(filePath);
             State = PlaybackState.Playing;
             RaiseDurationIfKnown();
             EnsureServiceStarted();
@@ -192,13 +226,16 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         }
 
         _autoTransitionPending = false;
+        _replayGain.Announce(filePath);
         _player.SetMediaItem(BuildItem(filePath));
+        ForgetUnqueuedReplayGain();
         _player.Prepare();
         if (PendingSeekMs >= 0)
         {
             _player.SeekTo(PendingSeekMs);
             PendingSeekMs = -1;
         }
+        _fadeGain = 1.0;
         ApplyVolume();
         _player.Play();
         CurrentMediaPath = filePath;
@@ -222,6 +259,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     public void Resume()
     {
         if (_disposed || State != PlaybackState.Paused) return;
+        ResetFade();
         _player.Play();
         State = PlaybackState.Playing;
         // OnTaskRemoved stops the service when the app is swiped away paused; resuming after a
@@ -263,7 +301,9 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         if (_player.MediaItemCount > current + 1 && _player.GetMediaItemAt(current + 1)?.MediaId == filePath)
             return; // already queued
         TrimAfterCurrent();
+        // Its level is set now and taken up by the sink at its first sample, not before.
         _player.AddMediaItem(BuildItem(filePath));
+        ForgetUnqueuedReplayGain();
     }
 
     public void CancelPreparedNext()
@@ -298,7 +338,67 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     public void CommitVolume() { }
     public void SetNormalization(bool enabled) { }
     public void SetExclusiveMode(bool enabled) { }
-    public void ApplyReplayGain(string mode, double preampDb) { }
+    public void ApplyReplayGain(string mode, double preampDb) => ApplyReplayGain(mode, preampDb, _rgPreventClipping);
+
+    /// <summary>
+    /// Settings › Listening › ReplayGain. Every queued item's level is worked out again
+    /// (ReplayGainLevel, from the song's tags) and the playing one glides to its new level in the
+    /// sink (ReplayGainStage.SettingsRampMs); the next song takes its own at its first sample.
+    /// </summary>
+    public void ApplyReplayGain(string mode, double preampDb, bool preventClipping)
+    {
+        if (_disposed) return;
+        var parsed = ReplayGainLevel.ParseMode(mode);
+        var preamp = double.IsFinite(preampDb) ? Math.Clamp(preampDb, ReplayGainLevel.MinPreampDb, ReplayGainLevel.MaxPreampDb) : 0;
+        var changed = parsed != _rgMode || preamp != _rgPreampDb || preventClipping != _rgPreventClipping;
+        _rgMode = parsed;
+        _rgPreampDb = preamp;
+        _rgPreventClipping = preventClipping;
+        if (changed) RefreshReplayGain(log: true);
+    }
+
+    /// <summary>The level a song plays at under the current settings (1 = as it is).</summary>
+    private double ReplayGainFor(Track? track) =>
+        ReplayGainLevel.Linear(_rgMode, track, _rgPreampDb, _rgPreventClipping);
+
+    /// <summary>Main thread: every item in ExoPlayer's list gets its level again (settings or tags
+    /// changed), then the sink glides the playing one there.</summary>
+    private void RefreshReplayGain(bool log)
+    {
+        for (var i = 0; i < _player.MediaItemCount; i++)
+        {
+            var id = _player.GetMediaItemAt(i)?.MediaId;
+            if (id == null) continue;
+            var track = Lookup(id);
+            _replayGain.SetGain(id, ReplayGainFor(track));
+            if (log) LogReplayGain(track, id);
+        }
+        _replayGain.Refresh();
+    }
+
+    /// <summary>Drops the levels of items no longer in ExoPlayer's list.</summary>
+    private void ForgetUnqueuedReplayGain()
+    {
+        var ids = new List<string>(_player.MediaItemCount);
+        for (var i = 0; i < _player.MediaItemCount; i++)
+            if (_player.GetMediaItemAt(i)?.MediaId is { } id) ids.Add(id);
+        _replayGain.Retain(ids);
+    }
+
+    /// <summary>"ReplayGain: Track, 'Song': track -7.84 dB, album -6.10 dB, peak 0.988, pre-amp 0.0 dB,
+    /// clip guard on -> -7.84 dB" in the exported log, once per item built (and per settings change).</summary>
+    private void LogReplayGain(Track? track, string path)
+    {
+        var gain = _replayGain.GainFor(path);
+        if (_rgMode == ReplayGainMode.Off && gain == 1f) return;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string Num(double? v, string format) => v is { } d ? d.ToString(format, inv) : "none";
+        var applied = gain == 1f ? "0.00" : (20 * Math.Log10(gain)).ToString("+0.00;-0.00", inv);
+        DebugLog.Write("Audio", $"ReplayGain: {ReplayGainLevel.ModeName(_rgMode)}, '{track?.Title ?? FallbackTitle(path)}': " +
+            $"track {Num(track?.ReplayGainTrackDb, "+0.00;-0.00")} dB, album {Num(track?.ReplayGainAlbumDb, "+0.00;-0.00")} dB, " +
+            $"peak {Num(track?.ReplayGainTrackPeak, "0.000")}, pre-amp {_rgPreampDb.ToString("+0.0;-0.0;0.0", inv)} dB, " +
+            $"clip guard {(_rgPreventClipping ? "on" : "off")} -> {applied} dB");
+    }
     public void SetCrossfade(bool enabled, int durationSeconds, AutoMixFadeCurve fadeCurve = AutoMixFadeCurve.SmoothEase, bool fadeOut = true, bool overlap = false) { }
     public void SetPitchSemitones(double semitones) { }
     public void SetUpmixMode(string mode) { }
@@ -329,6 +429,9 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         // track ended; its Play(next) will match this item and leave it running.
         _autoTransitionPending = true;
         CurrentMediaPath = item.MediaId;
+        // The sink took up this item's level at its first sample already; this is the fallback
+        // for a sink that could not name the item (ReplayGainAudioProcessor).
+        _replayGain.Announce(item.MediaId);
         Position = TimeSpan.Zero;
         TrackEnded?.Invoke(this, EventArgs.Empty);
     }
@@ -438,13 +541,27 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     {
         // Audio focus loss, headphone unplug and lock-screen Pause all land here without a
         // Pause() call from us. Mirror it so the ViewModel's next toggle does the right thing.
-        // No PlayWhenReady check: Media3 only clears it for a PERMANENT focus loss. A
-        // transient loss (e.g. an incoming call) is signalled as a playback-suppression
-        // reason with PlayWhenReady left true — requiring it false here would miss that case
-        // and leave State stuck on Playing over a frozen clock. StateReady is still required:
-        // it is what stops our own Stop() (which drives the state to Idle) from re-entering
-        // here and being misread as an external pause.
-        if (!isPlaying && State == PlaybackState.Playing && _player.PlaybackState == BasePlayer.InterfaceConsts.StateReady)
+        // No PlayWhenReady check, and StateReady required for the pause: see PlayerStateMirror.
+        MirrorState(PlayerStateMirror.OnIsPlayingChanged(State, isPlaying,
+            _player.PlaybackState == BasePlayer.InterfaceConsts.StateReady));
+    }
+
+    /// <summary>
+    /// A permanent focus loss or a session Pause while a stream is still buffering clears
+    /// PlayWhenReady with no IsPlaying change (buffering made it false already), so
+    /// OnIsPlayingChanged never saw it and State stayed Playing over a paused player.
+    /// </summary>
+    private void OnPlayWhenReadyChanged(bool playWhenReady, int reason)
+    {
+        var next = PlayerStateMirror.OnPlayWhenReadyChanged(State, playWhenReady);
+        if (next != State) DebugLog.Write("Audio", $"Paused from outside the app (reason {reason}, playback state {_player.PlaybackState})");
+        MirrorState(next);
+    }
+
+    private void MirrorState(PlaybackState next)
+    {
+        if (next == State) return;
+        if (next == PlaybackState.Paused)
         {
             // Deliberately do NOT stop the poll timer here (unlike our own Pause()): it must
             // keep ticking through an external pause, because PollPosition's tick is the only
@@ -452,7 +569,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
             // state change happened at all.
             State = PlaybackState.Paused;
         }
-        else if (isPlaying && State == PlaybackState.Paused)
+        else if (next == PlaybackState.Playing)
         {
             // Mirror image of our own Resume(): a session Play (notification, lock screen,
             // Bluetooth) reaches ExoPlayer directly — SessionForwardingPlayer only intercepts
@@ -460,6 +577,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
             // Without this the UI freezes (no more PositionChanged ticks) and IsPlaying/State
             // silently disagree until the next unrelated tick, if any.
             State = PlaybackState.Playing;
+            ResetFade();
             StartPositionPump();
         }
     }
@@ -472,6 +590,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     private void StartPositionPump()
     {
         var generation = ++_positionPumpGeneration;
+        _playbackHealth.Restart();
         _positionHandler.PostDelayed(() => PositionTick(generation), PositionPollMs);
     }
 
@@ -480,7 +599,15 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     private void PositionTick(int generation)
     {
         if (_disposed || generation != _positionPumpGeneration) return;
+        if (State == PlaybackState.Playing
+            && _playbackHealth.Tick(System.Diagnostics.Stopwatch.GetElapsedTime(0).TotalMilliseconds, PositionPollMs, InBackground) is { } late)
+            DebugLog.Write("Audio", late);
         PollPosition();
+        // An outside pause (focus loss, unplug, lock screen) leaves the chain running so that
+        // this tick tells the ViewModel; once it has, a paused player has nothing more to say.
+        // It ran four times a second for as long as the app lived (battery). Resume() and
+        // OnIsPlayingChanged's Play branch start a new chain; Seek reports its own position.
+        if (State == PlaybackState.Paused) return;
         _positionHandler.PostDelayed(() => PositionTick(generation), PositionPollMs);
     }
 
@@ -504,8 +631,27 @@ public sealed class Media3AudioPlayer : IAudioPlayer
     private void ApplyVolume()
     {
         if (_disposed) return;
-        var gain = _muted ? 0f : (_volume / 100f) * (1f + _volumeAdjust / 100f);
+        var gain = _muted ? 0f : (_volume / 100f) * (1f + _volumeAdjust / 100f) * (float)_fadeGain;
         _player.Volume = Math.Clamp(gain, 0f, 1f);
+    }
+
+    /// <summary>
+    /// The sleep timer's fade (NowPlayingViewModel.SleepTimer): a gain under the volume, which it
+    /// never changes. Set straight away: the ViewModel steps it on every 250 ms position tick, as
+    /// the desktop's ramps do, so the steps are already small.
+    /// </summary>
+    public void SetPlaybackFadeGain(double gain, int rampMs)
+    {
+        if (_disposed) return;
+        _fadeGain = Math.Clamp(gain, 0.0, 1.0);
+        ApplyVolume();
+    }
+
+    private void ResetFade()
+    {
+        if (_fadeGain >= 1.0) return;
+        _fadeGain = 1.0;
+        ApplyVolume();
     }
 
     private void EnsureServiceStarted()
@@ -547,6 +693,8 @@ public sealed class Media3AudioPlayer : IAudioPlayer
 
         var meta = new MediaMetadata.Builder();
         var track = Lookup(path);
+        _replayGain.SetGain(path, ReplayGainFor(track), track?.Title ?? FallbackTitle(path));
+        LogReplayGain(track, path);
         if (track != null)
         {
             meta.SetTitle(track.Title).SetArtist(track.Artist).SetAlbumTitle(track.Album);
@@ -754,7 +902,17 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         return _byPath.GetValueOrDefault(path);
     }
 
-    private void OnLibraryUpdated(object? sender, EventArgs e) => _byPath = null;
+    private void OnLibraryUpdated(object? sender, EventArgs e)
+    {
+        _byPath = null;
+        // A song's ReplayGain may have just been read (the tag backfill, a sync with the desktop).
+        // The event can come from a pool thread; ExoPlayer is only touched on the main looper.
+        if (_rgMode != ReplayGainMode.Off)
+            _positionHandler.Post(() =>
+            {
+                if (!_disposed) RefreshReplayGain(log: false);
+            });
+    }
 
     /// <summary>
     /// ExoPlayer's position already tracks the AudioTrack head, so what remains is the
@@ -785,6 +943,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         StopPositionPump();
         _library.LibraryUpdated -= OnLibraryUpdated;
         _player.RemoveListener(_listener);
+        _player.RemoveAnalyticsListener(_health);
         // NoctisPlaybackService may still hold a MediaSession wrapping _sessionPlayer (which
         // wraps _player): stop it before releasing the player so its OnDestroy releases the
         // session while the player it wraps is still alive, instead of the session touching a
@@ -803,26 +962,99 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         if (ReferenceEquals(PlaybackEngine.SessionPlayer, _sessionPlayer)) PlaybackEngine.SessionPlayer = null;
         // Deterministic JNI global-ref release rather than waiting on finalization.
         _listener.Dispose();
+        _health.Dispose();
         _sessionPlayer.Dispose();
+    }
+
+    // ── Audio stutter diagnostics (main thread: analytics callbacks come on the player's looper) ──
+
+    private void OnAudioUnderrun(long bufferMs, long sinceFeedMs) =>
+        DebugLog.Write("Audio", _playbackHealth.Underrun(System.Diagnostics.Stopwatch.GetElapsedTime(0).TotalMilliseconds,
+            bufferMs, sinceFeedMs, ProcessState()));
+
+    /// <summary>"Audio output: 44100 Hz, PCM encoding 2, buffer 500 ms (88200 bytes)": once per
+    /// new AudioTrack whose shape differs from the last one's.</summary>
+    private void OnAudioTrackInitialized(AudioSinkAudioTrackConfig config)
+    {
+        var frameBytes = config.Encoding switch { C.EncodingPcm16bit => 2, C.EncodingPcmFloat or C.EncodingPcm32bit => 4, C.EncodingPcm24bit => 3, _ => 0 }
+                         * Math.Max(1, System.Numerics.BitOperations.PopCount((uint)config.ChannelConfig));
+        var ms = frameBytes > 0 && config.SampleRate > 0 ? 1000L * config.BufferSize / frameBytes / config.SampleRate : -1;
+        var line = $"Audio output: {config.SampleRate} Hz, encoding {config.Encoding}, buffer {(ms >= 0 ? $"{ms} ms" : "?")} ({config.BufferSize} bytes)" +
+                   $"{(config.Offload ? ", offload" : "")}{(config.Tunneling ? ", tunneling" : "")}";
+        if (line == _lastOutputLine) return;
+        _lastOutputLine = line;
+        DebugLog.Write("Audio", line);
+    }
+
+    /// <summary>How Android ranks the process (100 with the app on screen, 125 for the foreground
+    /// service that keeps it playing in the background); -1 when it cannot say.</summary>
+    private static int Importance()
+    {
+        try
+        {
+            using var info = new global::Android.App.ActivityManager.RunningAppProcessInfo();
+            global::Android.App.ActivityManager.GetMyMemoryState(info);
+            return (int)info.Importance;
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
+    }
+
+    /// <summary>The app is not on screen: the lines say so, as a stutter "with the app closed" is
+    /// one of the reports. Asked only when a line is written.</summary>
+    private static bool InBackground() => Importance() is not (100 or -1);
+
+    private static string ProcessState()
+    {
+        var importance = Importance();
+        if (importance < 0) return "process state unknown";
+        var name = importance switch
+        {
+            100 => "foreground",
+            125 => "foreground service",
+            <= 200 => "visible",
+            <= 230 => "perceptible",
+            <= 300 => "service",
+            _ => "cached",
+        };
+        return $"process {name} ({importance})";
+    }
+
+    /// <summary>The queue's next/previous may have changed without anything new playing (Repeat
+    /// toggled, a song queued or removed): the lock screen and notification buttons follow.
+    /// Main thread.</summary>
+    public void NotifyQueueCommandsChanged()
+    {
+        if (!_disposed) _sessionPlayer.NotifyQueueCommandsChanged();
     }
 
     private void RaiseSessionNextRequested() => SessionNextRequested?.Invoke(this, EventArgs.Empty);
     private void RaiseSessionPreviousRequested() => SessionPreviousRequested?.Invoke(this, EventArgs.Empty);
 
+    /// <summary>Whether the session's Play goes to the ViewModel (<see cref="SessionPlayRequested"/>)
+    /// instead of ExoPlayer: nothing is loaded and someone listens. Paused stays ExoPlayer's own
+    /// resume, which OnIsPlayingChanged mirrors.</summary>
+    private bool RoutesSessionPlay => !_disposed && State == PlaybackState.Stopped && SessionPlayRequested != null;
+
     /// <summary>Adds the device key header to the signed-in desktop's stream requests; every
     /// other request passes through untouched. Runs on ExoPlayer's loader threads.</summary>
     /// <summary>
     /// The stock renderers over a stock DefaultAudioSink (what DefaultRenderersFactory.buildAudioSink
-    /// builds in Media3 1.11) with one audio processor added: a TeeAudioProcessor into the meter
-    /// tap. Both the platform decoders' renderer and the FFmpeg one write to this one sink.
+    /// builds in Media3 1.11) with two audio processors added: a TeeAudioProcessor into the meter
+    /// tap (it meters the song as decoded), then ReplayGain's gain stage. Both the platform
+    /// decoders' renderer and the FFmpeg one write to this one sink.
     /// </summary>
     private sealed class TappedRenderersFactory : DefaultRenderersFactory
     {
         private readonly MeterTap _tap;
+        private readonly ReplayGainStage _replayGain;
 
-        public TappedRenderersFactory(Context context, MeterTap tap) : base(context)
+        public TappedRenderersFactory(Context context, MeterTap tap, ReplayGainStage replayGain) : base(context)
         {
             _tap = tap;
+            _replayGain = replayGain;
         }
 
         protected override IAudioSink? BuildAudioSink(Context context, bool enableFloatOutput, bool enableAudioOutputPlaybackParameters)
@@ -830,7 +1062,7 @@ public sealed class Media3AudioPlayer : IAudioPlayer
             var sink = new DefaultAudioSink.Builder(context)
                 .SetEnableFloatOutput(enableFloatOutput)
                 .SetEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
-                .SetAudioProcessors(new AndroidX.Media3.Common.Audio.IAudioProcessor[] { new TeeAudioProcessor(_tap) })
+                .SetAudioProcessors(new AndroidX.Media3.Common.Audio.IAudioProcessor[] { new TeeAudioProcessor(_tap), new ReplayGainAudioProcessor(_replayGain) })
                 .Build();
             _tap.Sink = sink;
             return sink;
@@ -852,7 +1084,66 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         public AUri? ResolveReportedUri(AUri? uri) => uri;
     }
 
-    /// <summary>Java-side listener; every IPlayerListener method has a default body, so only these four are overridden.</summary>
+    /// <summary>Media3's analytics: only the audio output's underruns, its errors and each new
+    /// AudioTrack. Every argument is a new Java peer, disposed at once (see Listener.OnEvents).</summary>
+    private sealed class AudioHealthListener : Java.Lang.Object, IAnalyticsListener
+    {
+        private readonly Media3AudioPlayer _owner;
+        public AudioHealthListener(Media3AudioPlayer owner) => _owner = owner;
+
+        public void OnAudioUnderrun(AnalyticsListenerEventTime? eventTime, int bufferSize, long bufferSizeMs, long elapsedSinceLastFeedMs)
+        {
+            eventTime?.Dispose();
+            _owner.OnAudioUnderrun(bufferSizeMs, elapsedSinceLastFeedMs);
+        }
+
+        public void OnAudioSinkError(AnalyticsListenerEventTime? eventTime, Java.Lang.Exception? audioSinkError)
+        {
+            eventTime?.Dispose();
+            DebugLog.Write("Audio", $"Audio output error: {audioSinkError?.GetType().Name}: {LogRedactor.Redact(audioSinkError?.Message ?? "")}");
+            audioSinkError?.Dispose();
+        }
+
+        public void OnAudioTrackInitialized(AnalyticsListenerEventTime? eventTime, AudioSinkAudioTrackConfig? audioTrackConfig)
+        {
+            eventTime?.Dispose();
+            if (audioTrackConfig is null) return;
+            _owner.OnAudioTrackInitialized(audioTrackConfig);
+            audioTrackConfig.Dispose();
+        }
+
+        public void OnEvents(IPlayer? player, AnalyticsListenerEvents? events) => events?.Dispose();
+
+        // The generated Java side of this class forwards every one of AnalyticsListener's 81
+        // methods into managed code, not only those above (obj/.../Media3AudioPlayer_AudioHealthListener.java),
+        // and one not written here wraps its arguments in new Java peers that die undisposed: the
+        // Java GC bridge inside the next collection (see Listener.OnEvents). These repeat while a
+        // song plays: the loading flag flips each time the 50 s buffer refills (Media3 1.11.1
+        // DefaultLoadControl, min = max = 50 000 ms; a file is read 1 MB at a time,
+        // ProgressiveMediaSource.DEFAULT_LOADING_CHECK_INTERVAL_BYTES), each read a load start and
+        // end, and a stream a bandwidth estimate. Disposed at once like the others.
+        public void OnIsLoadingChanged(AnalyticsListenerEventTime? eventTime, bool isLoading) => eventTime?.Dispose();
+
+        public void OnLoadingChanged(AnalyticsListenerEventTime? eventTime, bool isLoading) => eventTime?.Dispose();
+
+        public void OnLoadStarted(AnalyticsListenerEventTime? eventTime, LoadEventInfo? loadEventInfo, MediaLoadData? mediaLoadData, int retryCount) =>
+            DisposeAll(eventTime, loadEventInfo, mediaLoadData);
+
+        public void OnLoadCompleted(AnalyticsListenerEventTime? eventTime, LoadEventInfo? loadEventInfo, MediaLoadData? mediaLoadData) =>
+            DisposeAll(eventTime, loadEventInfo, mediaLoadData);
+
+        public void OnBandwidthEstimate(AnalyticsListenerEventTime? eventTime, int totalLoadTimeMs, long totalBytesLoaded, long bitrateEstimate) =>
+            eventTime?.Dispose();
+
+        private static void DisposeAll(Java.Lang.Object? a, Java.Lang.Object? b, Java.Lang.Object? c)
+        {
+            a?.Dispose();
+            b?.Dispose();
+            c?.Dispose();
+        }
+    }
+
+    /// <summary>Java-side listener; every IPlayerListener method has a default body, so only these are overridden.</summary>
     private sealed class Listener : Java.Lang.Object, IPlayerListener
     {
         private readonly Media3AudioPlayer _owner;
@@ -862,6 +1153,16 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         public void OnPlayerError(PlaybackException error) => _owner.OnPlayerError(error);
         public void OnTracksChanged(Tracks tracks) => _owner.OnTracksChanged(tracks);
         public void OnIsPlayingChanged(bool isPlaying) => _owner.OnIsPlayingChanged(isPlaying);
+        public void OnPlayWhenReadyChanged(bool playWhenReady, int reason) => _owner.OnPlayWhenReadyChanged(playWhenReady, reason);
+
+        /// <summary>
+        /// Unused, but Java calls it after every batch of player events and the binding wraps
+        /// its argument in a new managed peer each time. A Java peer that dies undisposed makes
+        /// the next minor GC run the Java GC bridge, a full Java collection inside the pause:
+        /// 60-75 ms of every ~80 ms lyrics stall on an S23 (11-17). Disposed here, it never
+        /// reaches the bridge.
+        /// </summary>
+        public void OnEvents(IPlayer? player, PlayerEvents? events) => events?.Dispose();
     }
 
     /// <summary>
@@ -899,6 +1200,19 @@ public sealed class Media3AudioPlayer : IAudioPlayer
         public override void SeekToPrevious() => _owner.RaiseSessionPreviousRequested();
         public override void SeekToPreviousMediaItem() => _owner.RaiseSessionPreviousRequested();
 
+        // Nothing loaded: the session's prepare-then-play would only prepare an empty playlist
+        // (straight to ENDED); the ViewModel loads and starts the song instead.
+        public override void Prepare()
+        {
+            if (!_owner.RoutesSessionPlay) base.Prepare();
+        }
+
+        public override void Play()
+        {
+            if (_owner.RoutesSessionPlay) _owner.SessionPlayRequested?.Invoke(_owner, EventArgs.Empty);
+            else base.Play();
+        }
+
         public override bool HasNextMediaItem => _owner.HasNextInQueue?.Invoke() ?? base.HasNextMediaItem;
         public override bool HasPreviousMediaItem => _owner.HasPreviousInQueue?.Invoke() ?? base.HasPreviousMediaItem;
 
@@ -909,25 +1223,77 @@ public sealed class Media3AudioPlayer : IAudioPlayer
             return base.IsCommandAvailable(command);
         }
 
+        // The session asks for the commands again and again while a song plays. Every answer
+        // used to be three new Java peers (the wrapped player's commands, a builder, the built
+        // commands) left to die undisposed, and a dead Java peer makes the next minor GC run
+        // the Java GC bridge: a full Java collection inside the pause, 60-75 ms of every ~80 ms
+        // lyrics stall on an S23 (11-17). The wrapped player's commands are kept (Java hands
+        // back the same object, which then maps to this peer instead of a new one) and the
+        // answer is reused while it and the queue's next/previous stay the same.
+        private PlayerCommands? _baseCommands;
+        private PlayerCommands? _answer;
+        private bool? _answerNext, _answerPrevious;
+
         public override PlayerCommands AvailableCommands
         {
             get
             {
                 var commands = base.AvailableCommands;
+                if (!ReferenceEquals(commands, _baseCommands))
+                {
+                    _baseCommands?.Dispose();
+                    _baseCommands = commands;
+                    _answer?.Dispose();
+                    _answer = null;
+                }
                 if (_owner.HasNextInQueue == null && _owner.HasPreviousInQueue == null) return commands;
-                var builder = commands.BuildUpon();
-                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToNext, _owner.HasNextInQueue);
-                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToNextMediaItem, _owner.HasNextInQueue);
-                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToPrevious, _owner.HasPreviousInQueue);
-                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToPreviousMediaItem, _owner.HasPreviousInQueue);
-                return builder.Build();
+                var next = _owner.HasNextInQueue?.Invoke();
+                var previous = _owner.HasPreviousInQueue?.Invoke();
+                if (_answer != null && next == _answerNext && previous == _answerPrevious) return _answer;
+                using var builder = commands.BuildUpon();
+                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToNext, next);
+                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToNextMediaItem, next);
+                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToPrevious, previous);
+                ApplyOverride(builder, BasePlayer.InterfaceConsts.CommandSeekToPreviousMediaItem, previous);
+                _answer?.Dispose();
+                _answer = builder.Build();
+                _answerNext = next;
+                _answerPrevious = previous;
+                return _answer;
             }
         }
 
-        private static void ApplyOverride(PlayerCommands.Builder builder, int command, Func<bool>? predicate)
+        // The session re-reads the commands only when a listener is told they changed, and the
+        // wrapped player says so for its own reasons alone. A queue change that plays nothing
+        // new (Repeat switched on for the last song) left the lock screen without Next while
+        // the app's own button worked (S23, 11-19). The listeners are kept so the owner can
+        // tell them.
+        private readonly List<IPlayerListener> _listeners = new();
+
+        public override void AddListener(IPlayerListener? listener)
         {
-            if (predicate == null) return;
-            if (predicate()) builder.Add(command); else builder.Remove(command);
+            if (listener != null) _listeners.Add(listener);
+            base.AddListener(listener);
+        }
+
+        public override void RemoveListener(IPlayerListener? listener)
+        {
+            if (listener != null) _listeners.Remove(listener);
+            base.RemoveListener(listener);
+        }
+
+        /// <summary>Tells the session the queue's next/previous may have changed. Main thread.</summary>
+        public void NotifyQueueCommandsChanged()
+        {
+            if (_owner.HasNextInQueue?.Invoke() == _answerNext && _owner.HasPreviousInQueue?.Invoke() == _answerPrevious) return;
+            var commands = AvailableCommands;
+            foreach (var listener in _listeners.ToArray()) listener.OnAvailableCommandsChanged(commands);
+        }
+
+        private static void ApplyOverride(PlayerCommands.Builder builder, int command, bool? available)
+        {
+            if (available is not { } on) return;
+            if (on) builder.Add(command); else builder.Remove(command);
         }
 
         private static bool IsNextCommand(int command) =>

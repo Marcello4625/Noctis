@@ -25,13 +25,13 @@ namespace Noctis.Tests;
 
 /// <summary>
 /// The phone app in every language (beta, Russian phone): no English left in the phone's views
-/// and view models, every phone key in all eleven Strings files with the right plural forms, the
+/// and view models, every phone key in all thirteen Strings files with the right plural forms, the
 /// Settings › Language picker, and large titles that shrink rather than slide under their pill.
 /// </summary>
 [Collection("Localization")] // Loc.Instance is process-wide: these tests must not interleave
 public class MobileLocalizationTests
 {
-    private static readonly string[] Cultures = { "ar", "de", "es", "fr", "ja", "ko", "ru", "tr", "zh-Hans", "zh-Hant" };
+    private static readonly string[] Cultures = { "ar", "de", "es", "fa", "fr", "ja", "ko", "nl", "ru", "tr", "zh-Hans", "zh-Hant" };
 
     // ── Every user-visible phone string goes through Strings.resx ──
 
@@ -82,6 +82,7 @@ public class MobileLocalizationTests
             "Plum Ink", "Library rows", "Scan on startup", "Remove downloads",
             "Google code scanner (ML Kit, Google Play services)",
             "Voice Recorder",   // a folder name recorders save into (DeviceMusicScan), not UI text
+            " Voice Notes",     // the end of messaging apps' voice-message folder names (DeviceMusicScan), not UI text
         };
         var literal = new Regex(@"(\$@|@\$|\$|@)?""((?:[^""\\\n]|\\.)*)""");
         var skip = new Regex(@"DebugLog|\bLog\.|nameof\(|Exception\(|throw |\[InlineData");
@@ -109,7 +110,7 @@ public class MobileLocalizationTests
         Assert.True(found.Count == 0, "English in phone code (use Loc.T / Loc.Plural with a Mobile.… key):\n" + string.Join("\n", found));
     }
 
-    /// <summary>Every Mobile.* key is in all eleven files, with the English placeholders and the
+    /// <summary>Every Mobile.* key is in all thirteen files, with the English placeholders and the
     /// number of plural forms its language has.</summary>
     [Fact]
     public void EveryPhoneKey_IsTranslatedInEveryLanguage()
@@ -117,7 +118,7 @@ public class MobileLocalizationTests
         var dir = Path.Combine(FindRepoRoot(), "src", "Noctis.UI", "Localization");
         var english = ReadValues(Path.Combine(dir, "Strings.resx")).Where(e => e.Key.StartsWith("Mobile.", StringComparison.Ordinal)).ToList();
         Assert.True(english.Count > 400, $"only {english.Count} Mobile.* keys");
-        var forms = new Dictionary<string, int> { ["ar"] = 6, ["de"] = 2, ["es"] = 2, ["fr"] = 2, ["ja"] = 1, ["ko"] = 1, ["ru"] = 3, ["tr"] = 2, ["zh-Hans"] = 1, ["zh-Hant"] = 1 };
+        var forms = new Dictionary<string, int> { ["ar"] = 6, ["de"] = 2, ["es"] = 2, ["fa"] = 2, ["fr"] = 2, ["ja"] = 1, ["ko"] = 1, ["nl"] = 2, ["ru"] = 3, ["tr"] = 2, ["zh-Hans"] = 1, ["zh-Hant"] = 1 };
         static string Placeholders(string v) => string.Join(" ", Regex.Matches(v, @"\{[^{}]*\}").Select(m => m.Value).Distinct().OrderBy(p => p, StringComparer.Ordinal));
         var problems = new List<string>();
         foreach (var culture in Cultures)
@@ -152,6 +153,8 @@ public class MobileLocalizationTests
     [InlineData("ar", 0, 0)] [InlineData("ar", 1, 1)] [InlineData("ar", 2, 2)] [InlineData("ar", 3, 3)]
     [InlineData("ar", 10, 3)] [InlineData("ar", 11, 4)] [InlineData("ar", 99, 4)] [InlineData("ar", 100, 5)] [InlineData("ar", 103, 3)]
     [InlineData("fr", 0, 0)] [InlineData("fr", 1, 0)] [InlineData("fr", 2, 1)]
+    [InlineData("fa", 0, 0)] [InlineData("fa", 1, 0)] [InlineData("fa", 2, 1)] [InlineData("fa", 21, 1)]
+    [InlineData("nl", 0, 1)] [InlineData("nl", 1, 0)] [InlineData("nl", 2, 1)] [InlineData("nl", 21, 1)]
     [InlineData("en", 0, 1)] [InlineData("en", 1, 0)] [InlineData("tr", 1, 0)] [InlineData("es", 7, 1)]
     [InlineData("ja", 1, 0)] [InlineData("ko", 5, 0)] [InlineData("zh", 2, 0)]
     public void PluralForm_FollowsTheLanguagesRules(string language, long n, int form) =>
@@ -191,8 +194,8 @@ public class MobileLocalizationTests
             Loc.Instance.SetCulture("en");
             Assert.Equal("1 song", Loc.Plural("Mobile.Count.Songs", 1));
             Assert.Equal("44 songs", Loc.Plural("Mobile.Count.Songs", 44));
-            // A language with no translation (Dutch) reads English, by English rules.
-            Loc.Instance.SetCulture("nl");
+            // A language with no translation (Italian) reads English, by English rules.
+            Loc.Instance.SetCulture("it");
             Assert.Equal("1 song", Loc.Plural("Mobile.Count.Songs", 1));
             Assert.Equal("2 songs", Loc.Plural("Mobile.Count.Songs", 2));
             Loc.Instance.SetCulture("de");
@@ -234,13 +237,15 @@ public class MobileLocalizationTests
         await page.Loaded;
         Loc.Instance.SetCulture("en");
 
-        // System first, then English and the ten translations, each in its own words.
+        // System first, then English and the twelve translations, each in its own words.
         var choices = page.LanguageChoices;
         Assert.Equal(Loc.SystemLanguage, choices[0].Code);
         Assert.True(choices[0].IsSelected);
         Assert.Contains(choices, c => c.Code == "ru" && c.Label == "Русский");
         Assert.Contains(choices, c => c.Code == "ar");
-        Assert.Equal(12, choices.Count);
+        Assert.Contains(choices, c => c.Code == "fa" && c.Label == "فارسی");
+        Assert.Contains(choices, c => c.Code == "nl" && c.Label == "Nederlands");
+        Assert.Equal(14, choices.Count);
 
         var songsRow = rig.Shell.LibraryRows.Rows.First(r => r.Kind == LibraryRowKind.Songs);
         var relabelled = new List<string?>();
@@ -325,9 +330,10 @@ public class MobileLocalizationTests
                 Assert.True(titleRight <= firstButton + 0.5, $"{tab}: title ends at {titleRight}, the header's buttons start at {firstButton}");
             }
 
-            // The tab bar: each label inside its fifth of the capsule.
+            // The tab bar: each label inside its fifth of the capsule (the tabs on the bar; Songs,
+            // Albums and Artists stand hidden until Settings › Tab Bar puts them there).
             var bar = view.FindControl<Grid>("TabBar")!;
-            foreach (var button in bar.Children.OfType<Button>())
+            foreach (var button in bar.Children.OfType<Button>().Where(b => b.IsVisible))
             {
                 var label = button.GetVisualDescendants().OfType<FitWidth>().Single();
                 var left = label.TranslatePoint(new Point(0, 0), button)!.Value.X;

@@ -13,6 +13,15 @@ public interface ISyncApplier
 {
     Task ApplyTrackStateAsync(Guid trackId, TrackSyncState state);
     Task ApplyPlaylistStateAsync(Guid playlistId, PlaylistSyncState state);
+
+    /// <summary>The play log a linked computer's plays merge into (<see cref="PlaySync"/>). Null: none.</summary>
+    IPlayHistoryService? PlayHistory => null;
+
+    /// <summary>Merges a linked computer's plays and removals into <see cref="PlayHistory"/>, names
+    /// their devices, and takes each removed play off its song's count (<see cref="PlaySync.Uncount"/>).
+    /// The default merges nothing.</summary>
+    Task<PlayMergeResult> MergePlaysAsync(IReadOnlyList<PlayHistoryEvent> plays, IReadOnlyList<RemovedPlay> removed,
+        IReadOnlyDictionary<string, string> devices, string? ownDevice) => Task.FromResult(PlayMergeResult.None);
 }
 
 /// <summary>
@@ -51,6 +60,19 @@ public interface ILibrarySyncService : ITrackStateRecorder
 
     /// <summary>Raised on every push/pull so the Account &amp; Sync tab can refresh its status.</summary>
     event EventHandler? Changed;
+
+    /// <summary>
+    /// Every item in this computer's ledger (tracks and playlists), with playlists brought up to
+    /// date from disk first. What a link to another computer (ComputerLinkService) sends there.
+    /// </summary>
+    Task<IReadOnlyList<SyncItem>> LocalItemsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// <see cref="PushAsync"/> for items that come from another computer's ledger: the same
+    /// validation, last-writer-wins merge and apply, each item keeping its own device and stamp,
+    /// but no entry in <see cref="Devices"/> (that list is this computer's phones).
+    /// </summary>
+    Task<int> MergeAsync(IReadOnlyList<SyncItem> items, ISyncApplier applier, CancellationToken ct = default);
 }
 
 public sealed class LibrarySyncService : ILibrarySyncService
@@ -80,6 +102,13 @@ public sealed class LibrarySyncService : ILibrarySyncService
 
     public bool IsEnabled => Safe(() => _settings().SyncEnabled, false);
 
+    /// <summary>Also record this computer's own changes while this says so (a link to another
+    /// computer is signed in), with phone sync off. The server's sync endpoints still follow
+    /// <see cref="IsEnabled"/> alone.</summary>
+    public Func<bool>? AlsoRecord { get; set; }
+
+    private bool IsRecording => IsEnabled || Safe(() => AlsoRecord?.Invoke() == true, false);
+
     public string DeviceId
     {
         get
@@ -106,23 +135,28 @@ public sealed class LibrarySyncService : ILibrarySyncService
 
     public void RecordTrackStates(IEnumerable<Track> tracks)
     {
-        if (!IsEnabled) return;
+        if (!IsRecording) return;
         var now = DateTime.UtcNow;
         var device = DeviceId;
         var any = false;
         foreach (var t in tracks)
         {
             if (t is null || t.SourceType != SourceType.Local) continue;
-            var payload = SyncJson.Serialize(TrackSyncState.From(t));
             var id = t.Id.ToString("N");
+            var existing = Store.Get(SyncKinds.Track, id);
+            var payload = Payload(t, existing?.Payload);
             // Echo guard: applying a phone's change re-saves the track here; identical
             // payloads must not become a new "change" that bounces back to the phone.
-            var existing = Store.Get(SyncKinds.Track, id);
             if (existing is not null && existing.Payload == payload) continue;
             if (Store.Upsert(SyncKinds.Track, id, payload, now, device)) any = true;
         }
         if (any) Changed?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>The track's ledger payload; an Unsnooze since the stored one says so
+    /// (<see cref="TrackSyncState.From(Track, TrackSyncState?)"/>).</summary>
+    private static string Payload(Track t, string? stored) =>
+        SyncJson.Serialize(TrackSyncState.From(t, stored is null ? null : SyncJson.Deserialize<TrackSyncState>(stored)));
 
     public async Task SeedAsync(IEnumerable<Track> tracks, IReadOnlyList<Playlist> playlists)
     {
@@ -135,12 +169,12 @@ public sealed class LibrarySyncService : ILibrarySyncService
             {
                 if (t is null || t.SourceType != SourceType.Local) continue;
                 var id = t.Id.ToString("N");
-                var payload = SyncJson.Serialize(TrackSyncState.From(t));
+                var payload = Payload(t, known.GetValueOrDefault(id));
                 // A song the ledger has is brought up to date: sync was off while it changed
                 // (unfavourited, re-rated), so nothing recorded that. A new one only with state.
                 if (known.TryGetValue(id, out var stored)
                         ? stored == payload
-                        : !t.IsFavorite && t.Rating == 0 && !t.IsDisliked && t.PlayCount == 0) continue;
+                        : !t.IsFavorite && t.Rating == 0 && !t.IsDisliked && t.PlayCount == 0 && !t.IsSnoozed) continue;
                 Store.Upsert(SyncKinds.Track, id, payload, now, device);
             }
             RefreshPlaylists(playlists);
@@ -161,10 +195,24 @@ public sealed class LibrarySyncService : ILibrarySyncService
         {
             var id = p.Id.ToString("N");
             present.Add(id);
-            var payload = SyncJson.Serialize(PlaylistSyncState.From(p));
+            var state = PlaylistSyncState.From(p);
             var existing = Store.Get(SyncKinds.Playlist, id);
+            var stored = existing is null ? null : SyncJson.Deserialize<PlaylistSyncState>(existing.Payload);
+            // A cover file unreadable right now says nothing: the ledger keeps what it has.
+            if (state.Cover is null && stored is not null) state = state with { Cover = stored.Cover };
+            var payload = SyncJson.Serialize(state);
             if (existing is not null && existing.Payload == payload) continue;
             var stamp = p.ModifiedAt.Kind == DateTimeKind.Utc ? p.ModifiedAt : p.ModifiedAt.ToUniversalTime();
+            // Only the cover differs: a row from before covers synced, or a cover this computer
+            // does not show (a phone's whose picture never arrived). On a row from before covers,
+            // "no cover" is no news; any other cover is, and must get past LWW although the
+            // playlist itself did not change (an equal stamp loses).
+            if (existing is not null && stored is { Deleted: false }
+                && SyncJson.Serialize(state with { Cover = stored.Cover }) == existing.Payload)
+            {
+                if (stored.Cover is null && state.Cover is not { Length: > 0 }) continue;
+                if (stamp <= existing.UpdatedUtc) stamp = existing.UpdatedUtc.AddMilliseconds(1);
+            }
             // A remote edit can carry a later ModifiedAt than this stale local copy: LWW keeps it.
             Store.Upsert(SyncKinds.Playlist, id, payload, stamp, device);
         }
@@ -231,6 +279,21 @@ public sealed class LibrarySyncService : ILibrarySyncService
     private static DateTime? ClampOptional(DateTime? value, DateTime now)
         => value is not { } v || ToUtc(v) < OldestStamp ? null : ClampStamp(v, now);
 
+    /// <summary>A snooze end in UTC, at most <see cref="MaxSnooze"/> ahead; any past date is
+    /// <see cref="TrackSyncState.NotSnoozed"/> (one value for "not snoozed", so the echo guard
+    /// sees the same payload whichever past date a device sent). Null stays null ("says nothing").</summary>
+    internal static DateTime? ClampSnooze(DateTime? value, DateTime now)
+    {
+        if (value is not { } v) return null;
+        v = ToUtc(v);
+        if (v <= now) return TrackSyncState.NotSnoozed;
+        var max = now + MaxSnooze;
+        return v > max ? max : v;
+    }
+
+    /// <summary>The longest snooze a push may set (the apps snooze for 30 days).</summary>
+    public static readonly TimeSpan MaxSnooze = TimeSpan.FromDays(366);
+
     private static DateTime ToUtc(DateTime value) => value.Kind switch
     {
         DateTimeKind.Utc => value,
@@ -242,7 +305,8 @@ public sealed class LibrarySyncService : ILibrarySyncService
     /// The item as it may enter the ledger, or null to reject it: kind is track or playlist, the
     /// id a 32-hex Guid ("N", lower-cased), the payload a valid state (stored re-serialized, never
     /// raw), stamps clamped, rating 0–5, play count at most <see cref="MaxPlayCountJump"/> above
-    /// the ledger's, playlists within their size limits and a #RRGGBB[AA] colour (or none).
+    /// the ledger's, playlists within their size limits, a #RRGGBB[AA] colour (or none) and a
+    /// cover that is none or a hash (or absent).
     /// </summary>
     internal SyncItem? Normalize(SyncItem item, DateTime now)
     {
@@ -262,6 +326,7 @@ public sealed class LibrarySyncService : ILibrarySyncService
                     PlayCount = (int)Math.Clamp(s.PlayCount, 0L, maxPlays),
                     LastPlayed = ClampOptional(s.LastPlayed, now),
                     FavoritedAt = ClampOptional(s.FavoritedAt, now),
+                    SnoozedUntil = ClampSnooze(s.SnoozedUntil, now),
                 };
                 payload = SyncJson.Serialize(s);
                 break;
@@ -275,7 +340,9 @@ public sealed class LibrarySyncService : ILibrarySyncService
                 var color = s.Color ?? string.Empty;
                 if (trackIds.Count > MaxPlaylistTracks || name.Length > MaxPlaylistName || description.Length > MaxPlaylistDescription) return null;
                 if (color.Length > 0 && !ColorPattern.IsMatch(color)) return null;
-                s = s with { Name = name, Description = description, Color = color, TrackIds = trackIds, ModifiedAt = ClampStamp(s.ModifiedAt, now) };
+                // A cover is "" (none) or a hash; anything else says nothing (kept as it is).
+                var cover = s.Cover is { Length: 0 } || PlaylistCovers.IsHash(s.Cover) ? s.Cover : null;
+                s = s with { Name = name, Description = description, Color = color, TrackIds = trackIds, ModifiedAt = ClampStamp(s.ModifiedAt, now), Cover = cover };
                 payload = SyncJson.Serialize(s);
                 break;
             }
@@ -286,6 +353,35 @@ public sealed class LibrarySyncService : ILibrarySyncService
     }
 
     public async Task<int> PushAsync(string deviceId, string? deviceName, IReadOnlyList<SyncItem> items, ISyncApplier applier, CancellationToken ct = default)
+    {
+        var applied = await MergeCoreAsync(deviceId, items, applier, ct).ConfigureAwait(false);
+        Store.TouchDevice(deviceId, deviceName, Store.CurrentSeq);
+        if (applied > 0) DebugLogger.Info(DebugLogger.Category.State, "Sync.Pushed", $"device={deviceId}, applied={applied}/{items.Count}");
+        Changed?.Invoke(this, EventArgs.Empty);
+        return applied;
+    }
+
+    public async Task<int> MergeAsync(IReadOnlyList<SyncItem> items, ISyncApplier applier, CancellationToken ct = default)
+    {
+        var applied = await MergeCoreAsync(DeviceId, items, applier, ct).ConfigureAwait(false);
+        if (applied > 0) DebugLogger.Info(DebugLogger.Category.State, "Sync.Merged", $"applied={applied}/{items.Count}");
+        Changed?.Invoke(this, EventArgs.Empty);
+        return applied;
+    }
+
+    public async Task<IReadOnlyList<SyncItem>> LocalItemsAsync(CancellationToken ct = default)
+    {
+        var playlists = await _persistence.LoadPlaylistsAsync().ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            lock (_storeGate) RefreshPlaylists(playlists);
+            var items = new List<SyncItem>(Store.All(SyncKinds.Track));
+            items.AddRange(Store.All(SyncKinds.Playlist));
+            return (IReadOnlyList<SyncItem>)items;
+        }, ct).ConfigureAwait(false);
+    }
+
+    private async Task<int> MergeCoreAsync(string deviceId, IReadOnlyList<SyncItem> items, ISyncApplier applier, CancellationToken ct)
     {
         var applied = 0;
         var now = DateTime.UtcNow;
@@ -316,9 +412,6 @@ public sealed class LibrarySyncService : ILibrarySyncService
                 DebugLogger.Warn(DebugLogger.Category.State, "Sync.ApplyFailed", $"{item.Kind}/{item.Id}: {ex.Message}");
             }
         }
-        Store.TouchDevice(deviceId, deviceName, Store.CurrentSeq);
-        if (applied > 0) DebugLogger.Info(DebugLogger.Category.State, "Sync.Pushed", $"device={deviceId}, applied={applied}/{items.Count}");
-        Changed?.Invoke(this, EventArgs.Empty);
         return applied;
     }
 

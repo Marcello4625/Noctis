@@ -62,6 +62,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Beta 2 went up with -VersionCode 2 alone, so Settings still read "Noctis 1.0.0" like beta 1
+# (testers: "you didn't bump the version"). A new versionCode needs a new visible name too.
+if ($VersionCode -gt 0 -and -not $VersionName -and -not $UseDebugKey) {
+    throw "-VersionCode $VersionCode needs -VersionName too (e.g. -VersionName '1.0.0 beta $VersionCode'); otherwise users see the same version as the last upload."
+}
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $jbr = 'C:\Program Files\Android\Android Studio\jbr'
 $java = Join-Path $jbr 'bin\java.exe'
@@ -113,6 +118,17 @@ try {
     # rebuild after a -UseDebugKey run leaves the debug-signed bundle in place (observed:
     # "Skipping target _Sign because all output files are up-to-date").
     Remove-Item $signedAab -ErrorAction SilentlyContinue
+    # An upload build starts clean. Incremental builds kept a cached AndroidManifest.xml when only
+    # the version changed (a bundle built after a test build carried "1.0.0 beta 4 (test)"), and
+    # deleting just those manifests dropped 453 library resources from the bundle (11-15). Wiping
+    # obj\Release and bin\Release gives the complete bundle beta 3 was. Debug-key runs stay incremental.
+    if (-not $UseDebugKey) {
+        $projectDir = Split-Path $project
+        foreach ($dir in 'obj\Release', 'bin\Release') {
+            $path = Join-Path $projectDir $dir
+            if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+        }
+    }
 
     $buildArgs = @(
         # -nodeReuse:false and UseSharedCompilation=false: no MSBuild node or VBCSCompiler

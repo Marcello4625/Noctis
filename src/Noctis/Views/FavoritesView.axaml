@@ -9,15 +9,117 @@
              x:Class="Noctis.Views.FavoritesView"
              x:DataType="vm:FavoritesViewModel"
              Focusable="True"
+             Classes.hover-zoom="{Binding IsHoverZoom}"
+             Classes.wide-album-gap="{Binding IsWideAlbumSpacing}"
              Background="{DynamicResource AppMainBackground}">
 
     <UserControl.Resources>
         <conv:ArtworkPathConverter x:Key="ArtworkConverter" />
     </UserControl.Resources>
 
+    <UserControl.Styles>
+        <!-- Album spacing as on the Albums page: 1.6.9's 8px between covers by default,
+             GitHub #210's 18px with Settings › "Wider spacing between albums". -->
+        <Style Selector="Button.album-tile">
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Padding" Value="4" />
+        </Style>
+        <Style Selector=".wide-album-gap Button.album-tile">
+            <Setter Property="Margin" Value="3,2" />
+            <Setter Property="Padding" Value="6" />
+        </Style>
+        <Style Selector="DockPanel.favorites-dock">
+            <Setter Property="Margin" Value="12,8,2,8" />
+        </Style>
+        <Style Selector=".wide-album-gap DockPanel.favorites-dock">
+            <Setter Property="Margin" Value="12,13,2,8" />
+        </Style>
+        <!-- The favorite artists' portraits stay still on hover and press, as on the Artists page
+             (the picture is the affordance). -->
+        <Style Selector="Button.artist-tile:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector="Button.artist-tile:pressed /template/ ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+    </UserControl.Styles>
+
     <Grid RowDefinitions="*">
         <!-- Right margin trimmed to 2 so the vertical scrollbar sits at the window edge. -->
-        <DockPanel Grid.Row="0" Margin="12,8,2,8">
+        <!-- The top margin is moved inside the scroller, room for a first-row cover's hover
+             grow (UpdateFirstRowRoom in code-behind). -->
+        <DockPanel x:Name="FavoritesDock" Grid.Row="0" Classes="favorites-dock">
+
+        <!-- GitHub #318: the favorite artists (starred on the Artists page or an artist's
+             page), A to Z, as the Artists page's round portraits at a smaller size. A click opens
+             the artist, a right-click gives Add to Playlist / Remove from Favorites. Hidden when
+             there are none (or the search leaves none). Its bottom margin is more than the dock's
+             top margin, which the list below takes back inside its scroller (UpdateFirstRowRoom). -->
+        <ScrollViewer x:Name="FavoriteArtistsStrip"
+                      DockPanel.Dock="Top"
+                      IsVisible="{Binding HasFavoriteArtists}"
+                      HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollBarVisibility="Disabled"
+                      Margin="0,0,0,16">
+            <ItemsControl x:Name="FavoriteArtistsList" ItemsSource="{Binding FavoriteArtists}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <StackPanel Orientation="Horizontal" Spacing="8" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="m:Artist">
+                        <StackPanel Spacing="8" Width="112" Margin="0,6">
+                            <Button Classes="artist-tile"
+                                    AutomationProperties.Name="{Binding Name}"
+                                    ToolTip.Tip="{Binding Name}"
+                                    Focusable="False"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    Padding="0"
+                                    Width="96" Height="96"
+                                    CornerRadius="48"
+                                    HorizontalAlignment="Center"
+                                    Cursor="Hand"
+                                    Command="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).OpenFavoriteArtistCommand, FallbackValue={x:Null}}"
+                                    CommandParameter="{Binding}"
+                                    ContextRequested="OnFavoriteArtistContextRequested">
+                                <Button.Clip>
+                                    <EllipseGeometry Center="48,48" RadiusX="48" RadiusY="48" />
+                                </Button.Clip>
+                                <Border Width="96" Height="96"
+                                        CornerRadius="48"
+                                        Background="{DynamicResource ArtworkPlaceholderBackground}"
+                                        ClipToBounds="True">
+                                    <Panel>
+                                        <Path Data="{StaticResource ArtistsIcon}" Stretch="Uniform" Fill="{DynamicResource SystemControlForegroundBaseHighBrush}" Height="30"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              Opacity="0.35" />
+                                        <controls:CachedImage SourcePath="{Binding ImagePath}"
+                                                              DecodeWidth="256"
+                                                              Stretch="UniformToFill"
+                                                              Width="96"
+                                                              Height="96"
+                                                              IsVisible="{Binding ImagePath, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                    </Panel>
+                                </Border>
+                            </Button>
+                            <controls:HighlightTextBlock DisplayText="{Binding Name}"
+                                                         HighlightText="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).SearchText, FallbackValue=''}"
+                                                         FontSize="13"
+                                                         FontWeight="SemiBold"
+                                                         TextWrapping="NoWrap"
+                                                         MaxLines="1"
+                                                         TextTrimming="CharacterEllipsis"
+                                                         TextAlignment="Center"
+                                                         MaxWidth="112"
+                                                         HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
 
         <!-- Content area with overlay for empty state -->
         <Grid>
@@ -31,6 +133,12 @@
                      ScrollViewer.VerticalScrollBarVisibility="Auto"
                      SelectionMode="Single"
                      AutoScrollToSelectedItem="False">
+                <!-- Rows scrolled off stay in the tree and take the next favorites (11-14). -->
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <controls:RetainingVirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
                 <ListBox.Styles>
                     <Style Selector="ListBoxItem">
                         <Setter Property="Focusable" Value="False" />
@@ -38,22 +146,19 @@
                 </ListBox.Styles>
                 <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="m:FavoriteItemRow">
-                        <ItemsControl ItemsSource="{Binding Items}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <!-- Column count mirrors the VM's row chunk size (cover-size setting) -->
-                                    <UniformGrid Columns="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).GridColumns}" Rows="1" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
+                        <!-- Column count mirrors the VM's row chunk size (cover-size setting). A row
+                             re-used for other favorites keeps its tiles (TileRow, 11-14). -->
+                        <controls:TileRow Items="{Binding Items}"
+                                          Columns="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).GridColumns}" Rows="1">
+                            <controls:TileRow.ItemTemplate>
                                 <DataTemplate x:DataType="m:FavoriteItem">
                                     <!-- Single button per item — left-click routed in code-behind -->
                                     <Button Classes="album-tile"
                                             AutomationProperties.Name="{Binding Title}"
                                             Focusable="False"
-                                            Margin="2"
                                             HorizontalAlignment="Stretch"
-                                            VerticalAlignment="Top"
+                                            VerticalAlignment="Stretch"
+                                            VerticalContentAlignment="Top"
                                             helpers:DragFileBehavior.EnableFileDrag="True"
                                             Tag="{Binding}"
                                             Loaded="OnAlbumTileLoaded"
@@ -63,12 +168,17 @@
                                              the track menu for a song, the album menu for an album. -->
 
                                         <StackPanel Classes="tile-text" Spacing="0" HorizontalAlignment="Stretch">
+                                            <!-- Album Hover Zoom (GitHub #218, as on the Albums page): only the
+                                                 artwork grows, round its own centre, with the glow behind it; the
+                                                 title lines stay put. Styles.axaml, .hover-zoom; TileHoverZoom. -->
+                                            <Panel Classes="tile-art" HorizontalAlignment="Center">
+                                            <Border Classes="tile-glow" CornerRadius="6" />
                                             <!-- Artwork with the hover overlay -->
                                             <Border Width="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).TileArtworkSize}"
                                                     Height="{Binding $parent[UserControl].((vm:FavoritesViewModel)DataContext).TileArtworkSize}"
                                                     CornerRadius="6"
                                                     ClipToBounds="True"
-                                                    Background="#1AFFFFFF">
+                                                    Background="{DynamicResource ChipBackground}">
                                                 <Panel>
                                                     <TextBlock Text="{loc:T Favorites.Text}"
                                                                FontSize="40"
@@ -112,6 +222,7 @@
                                                     </Button>
                                                 </Panel>
                                             </Border>
+                                            </Panel>
                                             <!-- Title + explicit badge; the heart sits at the line's right end (09-13) -->
                                             <Grid ColumnDefinitions="*,Auto" Margin="0,5,0,0">
                                                 <controls:HighlightTextBlock Grid.Column="0"
@@ -145,11 +256,22 @@
                                         </StackPanel>
                                     </Button>
                                 </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                            </controls:TileRow.ItemTemplate>
+                        </controls:TileRow>
                     </DataTemplate>
                 </ListBox.ItemTemplate>
             </ListBox>
+
+            <!-- Rubber-band selection, as on Albums: placed from code while a drag that began on
+                 empty space (page margins, the gaps between covers) sweeps the grid. -->
+            <Canvas x:Name="BandLayer" IsHitTestVisible="False" ClipToBounds="True">
+                <Border x:Name="BandRect"
+                        IsVisible="False"
+                        CornerRadius="3"
+                        BorderThickness="1"
+                        Background="{DynamicResource SelectionFillBrush}"
+                        BorderBrush="{DynamicResource SelectionStrokeBrush}" />
+            </Canvas>
 
             <!-- Empty state overlay: no favorites at all -->
             <StackPanel IsVisible="{Binding ShowNoFavorites}"

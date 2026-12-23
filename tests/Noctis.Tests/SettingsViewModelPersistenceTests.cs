@@ -130,11 +130,11 @@ public class SettingsViewModelPersistenceTests : IDisposable
     {
         var vm = CreateViewModel();
         await vm.LoadAsync();
-        Assert.True(vm.ImportDroppedMedia);
+        Assert.False(vm.ImportDroppedMedia); // off on a new install (2026-11-14)
         Assert.True(vm.PlayPauseFadeEnabled);
         Assert.Equal(300, vm.PlayPauseFadeMs);
 
-        vm.ImportDroppedMedia = false;
+        vm.ImportDroppedMedia = true;
         vm.PlayPauseFadeEnabled = false;
         vm.PlayPauseFadeMs = 750;
         await vm.SaveAsync();
@@ -142,7 +142,7 @@ public class SettingsViewModelPersistenceTests : IDisposable
         var reloaded = CreateViewModel();
         await reloaded.LoadAsync();
 
-        Assert.False(reloaded.ImportDroppedMedia);
+        Assert.True(reloaded.ImportDroppedMedia);
         Assert.False(reloaded.PlayPauseFadeEnabled);
         Assert.Equal(750, reloaded.PlayPauseFadeMs);
     }
@@ -429,8 +429,9 @@ public class SettingsViewModelPersistenceTests : IDisposable
         var vm = CreateViewModel();
         await vm.LoadAsync();
         Assert.True(vm.IsMediaServerConnected);
-        Assert.Equal("https://music.example.com", vm.MediaServerUrl);
-        Assert.Equal("demo", vm.MediaServerUsername);
+        var entry = Assert.Single(vm.MediaServers); // GitHub #268: listed as a connected server
+        Assert.Equal("https://music.example.com", entry.Url);
+        Assert.Equal("demo", entry.Username);
         Assert.Equal(string.Empty, vm.MediaServerPassword); // secret never surfaces in the box
 
         // The trap: an unrelated save merges from disk and must not drop the connection.
@@ -540,5 +541,176 @@ public class SettingsViewModelPersistenceTests : IDisposable
         Assert.Contains("[Profile] Avatar set", DebugLog.Snapshot());
         await vm.ClearProfileAvatarCommand.ExecuteAsync(null);
         Assert.Contains("[Profile] Avatar removed", DebugLog.Snapshot());
+    }
+
+    /// <summary>
+    /// settings.json on disk (a real PersistenceService), where a gated update from another
+    /// writer lands right after the next settings read: the window between SaveAsync's merge
+    /// read and its write.
+    /// </summary>
+    private sealed class GapWriter : TestPersistenceService, IPersistenceService
+    {
+        private readonly PersistenceService _real;
+        public GapWriter(PersistenceService real) => _real = real;
+        public Action<AppSettings>? Gap;
+        public override async Task<AppSettings> LoadSettingsAsync()
+        {
+            var settings = await _real.LoadSettingsAsync();
+            if (Interlocked.Exchange(ref Gap, null) is { } gap) await _real.UpdateSettingsAsync(gap);
+            return settings;
+        }
+        public override Task SaveSettingsAsync(AppSettings settings) => _real.SaveSettingsAsync(settings);
+        public Task UpdateSettingsAsync(Action<AppSettings> change) => _real.UpdateSettingsAsync(change);
+    }
+
+    /// <summary>
+    /// SaveAsync read the file (MergeExternalSettingChangesAsync) outside the settings.json gate
+    /// and saved under it, so a gated update from elsewhere (the lyrics page's background, the
+    /// library's exclusions) that landed in between was overwritten by the copy read before it.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Save_KeepsAGatedUpdateThatLandedAfterItsRead()
+    {
+        var real = new PersistenceService(_root);
+        var persistence = new GapWriter(real);
+        var vm = new SettingsViewModel(persistence, new FakeLibraryService(), new NoOpPlayHistoryService());
+        await vm.LoadAsync();
+        vm.DeveloperMode = true;
+        await vm.SaveAsync();
+        await Task.Delay(300); // any save a toggle queued
+
+        persistence.Gap = s =>
+        {
+            s.LyricsBackgroundColorHex = "#123456";
+            s.ExcludedFilePaths = new List<string> { @"D:\Music\removed.flac" };
+        };
+        await vm.SaveAsync();
+        Assert.Null(persistence.Gap);
+
+        var saved = await real.LoadSettingsAsync();
+        Assert.Equal("#123456", saved.LyricsBackgroundColorHex);
+        Assert.Equal(new[] { @"D:\Music\removed.flac" }, saved.ExcludedFilePaths);
+        Assert.True(saved.DeveloperMode);
+    }
+
+    /// <summary>
+    /// GitHub #245: a data folder shared by two computers, the other one on a newer Noctis. This
+    /// build keeps the settings it does not know (top level, nested objects, members of list
+    /// entries) when the Settings page saves a change through its changed-fields save, and when a
+    /// later launch saves again, so they are still there when this computer is updated.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Save_KeepsSettingsFromANewerVersion()
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "settings.json");
+        var linkA = Guid.NewGuid();
+        var linkB = Guid.NewGuid();
+        await File.WriteAllTextAsync(path, $$"""
+        {
+          "developerMode": false,
+          "futureFlag": true,
+          "futureObject": { "mode": "Wide", "nested": { "deep": [1, "two"], "n": 7 } },
+          "folderRules": [ { "path": "D:\\Music\\Live", "include": false, "enabled": true, "futureRuleField": "x" } ],
+          "albumLinks": [ { "albumId": "{{linkA}}", "sourceAlbumId": "{{linkB}}", "futureLinkField": 3 } ],
+          "writtenByVersion": "9.9.0"
+        }
+        """);
+
+        var vm = CreateViewModel();
+        await vm.LoadAsync();
+        vm.DeveloperMode = true;
+        await vm.SaveAsync();
+        await Task.Delay(300); // any save a toggle queued
+        // The next launch on this computer saves once more.
+        var next = CreateViewModel();
+        await next.LoadAsync();
+        await next.SaveAsync();
+        await Task.Delay(300);
+
+        var raw = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        Assert.True(raw["developerMode"]!.GetValue<bool>());
+        Assert.True(raw["futureFlag"]!.GetValue<bool>());
+        Assert.Equal("""{"mode":"Wide","nested":{"deep":[1,"two"],"n":7}}""", raw["futureObject"]!.ToJsonString());
+        Assert.Equal("x", raw["folderRules"]![0]!["futureRuleField"]!.GetValue<string>());
+        Assert.Equal(3, raw["albumLinks"]![0]!["futureLinkField"]!.GetValue<int>());
+        Assert.Equal("9.9.0", raw["writtenByVersion"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// GitHub #245, Reset Settings: a reset writes a fresh install's settings, so the settings of
+    /// the newer version go back to their defaults as well (they are dropped from the file, as a
+    /// fresh install never had them); the newer version's stamp goes with them.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task ResetSettings_StillWritesAFreshInstallsSettings()
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "settings.json");
+        await File.WriteAllTextAsync(path, """{ "developerMode": true, "futureFlag": true, "writtenByVersion": "9.9.0" }""");
+
+        var vm = CreateViewModel();
+        await vm.LoadAsync();
+        var defaults = vm.CreateResetSettings();
+        await vm.WriteDefaultSettingsAsync(defaults);
+        vm.ResetSettingsToDefaults(defaults);
+        await vm.SaveAsync();
+        await Task.Delay(300);
+
+        var raw = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        Assert.False(raw["developerMode"]!.GetValue<bool>());
+        Assert.False(raw.ContainsKey("futureFlag"));
+        Assert.NotEqual("9.9.0", raw["writtenByVersion"]?.GetValue<string>());
+    }
+
+    /// <summary>
+    /// 11-27 log: "Slow.SettingsSave ms=289" beside a 274 ms UI.Stall after a mini player menu
+    /// click. With the file gate free, the save's load (deserialize, computers.json read, DPAPI)
+    /// and its update (settings.json.bak copy, computers.json write, DPAPI, serialize) ran
+    /// synchronously on the UI thread up to the final write. They now start on the thread pool;
+    /// the save still lands, with the merge semantics the tests above pin.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Save_DoesItsFileWorkOffTheUiThread()
+    {
+        var recording = new ThreadRecordingPersistence(new PersistenceService(_root));
+        var vm = new SettingsViewModel(recording, new FakeLibraryService(), new NoOpPlayHistoryService());
+        await vm.LoadAsync();
+        recording.Calls.Clear();
+
+        vm.DeveloperMode = true;
+        await vm.SaveAsync();
+
+        Assert.Contains(recording.Calls, c => c.Op == "load");
+        Assert.Contains(recording.Calls, c => c.Op == "update");
+        Assert.All(recording.Calls, c => Assert.False(c.OnUiThread, $"{c.Op} ran on the UI thread"));
+        Assert.True((await new PersistenceService(_root).LoadSettingsAsync()).DeveloperMode);
+    }
+
+    private sealed class ThreadRecordingPersistence(PersistenceService inner) : IPersistenceService
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<(string Op, bool OnUiThread)> Calls = new();
+        private void Note(string op) => Calls.Enqueue((op, Avalonia.Threading.Dispatcher.UIThread.CheckAccess()));
+
+        public string DataDirectory => inner.DataDirectory;
+        public Task<AppSettings> LoadSettingsAsync() { Note("load"); return inner.LoadSettingsAsync(); }
+        public Task SaveSettingsAsync(AppSettings settings) { Note("save"); return inner.SaveSettingsAsync(settings); }
+        public Task UpdateSettingsAsync(Action<AppSettings> change) { Note("update"); return inner.UpdateSettingsAsync(change); }
+        public bool SettingsLoadFailed => inner.SettingsLoadFailed;
+        public Task<List<Track>?> LoadLibraryAsync() => inner.LoadLibraryAsync();
+        public Task SaveLibraryAsync(List<Track> tracks) => inner.SaveLibraryAsync(tracks);
+        public bool LibraryLoadFailed => inner.LibraryLoadFailed;
+        public string? LastCorruptFilePath => inner.LastCorruptFilePath;
+        public Task<List<Playlist>> LoadPlaylistsAsync() => inner.LoadPlaylistsAsync();
+        public Task SavePlaylistsAsync(List<Playlist> playlists) => inner.SavePlaylistsAsync(playlists);
+        public Task<QueueState?> LoadQueueStateAsync() => inner.LoadQueueStateAsync();
+        public Task SaveQueueStateAsync(QueueState state) => inner.SaveQueueStateAsync(state);
+        public Task SaveQueuePositionAsync(Guid? currentTrackId, double positionSeconds) => inner.SaveQueuePositionAsync(currentTrackId, positionSeconds);
+        public Task<LibraryIndexCache?> LoadIndexCacheAsync() => inner.LoadIndexCacheAsync();
+        public Task SaveIndexCacheAsync(LibraryIndexCache cache) => inner.SaveIndexCacheAsync(cache);
+        public string GetArtworkPath(Guid albumId) => inner.GetArtworkPath(albumId);
+        public void SaveArtwork(Guid albumId, byte[] imageData) => inner.SaveArtwork(albumId, imageData);
+        public string GetAnimatedCoverPath(Guid albumId, Guid? trackId, string extension) => inner.GetAnimatedCoverPath(albumId, trackId, extension);
+        public void EnsureAnimatedCoverDir() => inner.EnsureAnimatedCoverDir();
     }
 }

@@ -13,14 +13,37 @@ using Noctis.Services;
 
 namespace Noctis.Mobile.ViewModels;
 
-/// <summary>One accent swatch; the names and colours are the desktop's (App.AccentPresets).</summary>
+/// <summary>One accent swatch; the names and colours are the desktop's (App.AccentPresets), but
+/// for <see cref="Artwork"/>, Match Artwork, which has no colour of its own.</summary>
 public sealed record AccentSwatch(string Name, string Hex)
 {
     /// <summary>The preset's name in the current language; <see cref="Name"/> is the one saved.</summary>
     public string DisplayName => Loc.T("Mobile.Accent." + Name);
 
+    /// <summary>Match Artwork: the accent follows the playing cover.</summary>
+    public bool IsArtwork => Hex.Length == 0;
+
     // Immutable: not an AvaloniaObject, so the static Accents list can be built off the UI thread.
-    public IBrush Brush { get; } = new ImmutableSolidColorBrush(Color.Parse(Hex));
+    public IBrush Brush { get; } = Hex.Length == 0 ? ArtworkBrush : new ImmutableSolidColorBrush(Color.Parse(Hex));
+
+    /// <summary>Match Artwork's swatch: the hue wheel, a cover's every colour (the swatch carries
+    /// a white note glyph on top, so it reads as "from the music" rather than a colour picker).
+    /// Every stop keeps the white note and tick at 3:1 or more (3.45:1 the least, the green;
+    /// a first draft's #FF5E62 red read 2.99:1 in the theme sweep), hence no yellow.</summary>
+    public static IBrush ArtworkBrush { get; } = new ImmutableConicGradientBrush(
+        new[]
+        {
+            new ImmutableGradientStop(0.00, Color.Parse("#E5383B")),
+            new ImmutableGradientStop(0.17, Color.Parse("#E8590C")),
+            new ImmutableGradientStop(0.33, Color.Parse("#2F9E44")),
+            new ImmutableGradientStop(0.50, Color.Parse("#0C8599")),
+            new ImmutableGradientStop(0.67, Color.Parse("#3B5BDB")),
+            new ImmutableGradientStop(0.83, Color.Parse("#9C36B5")),
+            new ImmutableGradientStop(1.00, Color.Parse("#E5383B")),
+        });
+
+    /// <summary>The Match Artwork swatch, last on the Accent page.</summary>
+    public static AccentSwatch Artwork { get; } = new("MatchArtwork", "");
 }
 
 /// <summary>One configured music folder as Settings lists it: the root as saved (a SAF tree
@@ -52,7 +75,7 @@ public sealed record SettingsFolder(string Root, string Name, bool AccessLost)
 public sealed record LicenseEntry(string Name, string License, string Detail);
 
 /// <summary>Settings is one sheet: its top level, or one of the pages pushed inside it.</summary>
-public enum SettingsPane { Main, Folders, Lyrics, Background, Scrobbling, History, Accent, PlayerBar, Downloads, WhatsNew, Licenses, Language, Theme }
+public enum SettingsPane { Main, Folders, Lyrics, Background, Scrobbling, History, Accent, PlayerBar, Downloads, WhatsNew, Licenses, Language, Theme, Hidden, TabBar, ArtistSeparators, ReplayGain, GenreSeparators }
 
 /// <summary>One line of Settings › Theme: a small preview of the theme (its page, a card and the
 /// chrome glass on it, its accent when it has one), its name, and a tick on the one in use.</summary>
@@ -113,14 +136,23 @@ public sealed partial class LanguageChoice : ObservableObject
 /// </summary>
 public sealed partial class SettingsPageViewModel : MobilePage
 {
-    /// <summary>Nine of the desktop presets, one per hue around the wheel (red, orange, yellow,
-    /// green, teal, blue, indigo, purple, pink), Crimson first as the default: five over four.</summary>
+    /// <summary>Seventeen of the desktop presets round the wheel, Crimson first as the default
+    /// (beta feedback 11-07 asked for more): the first nine, then a pastel peach, lime, a deep
+    /// forest, mint, sky, lilac, and two neutrals (silver, slate). With Match Artwork last they
+    /// fill three rows of six (<see cref="AccentChoices"/>). Any two stay clearly apart (CIE76
+    /// delta E 25 or more), which is why Coral (15 from Crimson) and Violet (17 from Indigo) are out.</summary>
     public static IReadOnlyList<AccentSwatch> Accents { get; } = new AccentSwatch[]
     {
-        new("Crimson", "#E74856"), new("Tangerine", "#FF8547"), new("Gold", "#F4D24B"), new("Emerald", "#12C76F"),
-        new("Teal", "#0FA3B1"), new("Cerulean", "#2A7FCF"), new("Indigo", "#4338CA"), new("Orchid", "#C45CE0"),
-        new("Rose", "#E754B5"),
+        new("Crimson", "#E74856"), new("Tangerine", "#FF8547"), new("Peach", "#FFB59A"), new("Gold", "#F4D24B"),
+        new("Lime", "#7ED957"), new("Emerald", "#12C76F"),
+        new("Forest", "#22714A"), new("Mint", "#8FE3C4"), new("Teal", "#0FA3B1"), new("Sky", "#39B5F0"),
+        new("Cerulean", "#2A7FCF"), new("Indigo", "#4338CA"),
+        new("Lilac", "#B39DDB"), new("Orchid", "#C45CE0"), new("Rose", "#E754B5"), new("Silver", "#B8BCC4"),
+        new("Slate", "#5B6C8F"),
     };
+
+    /// <summary>The Accent page's swatches: the presets, then Match Artwork.</summary>
+    public static IReadOnlyList<AccentSwatch> AccentChoiceList { get; } = Accents.Append(AccentSwatch.Artwork).ToArray();
 
     private static string SignInTitle => Loc.T("Mobile.Account.SignInTitle");
 
@@ -130,7 +162,9 @@ public sealed partial class SettingsPageViewModel : MobilePage
     private bool _loaded;
     private SavedFields _setBeforeLoad;
     private string _accentHex = MobileTheme.DefaultAccent;
-    // The saved accent's name when it is not one of the nine ("Scarlet", picked on an earlier
+    // Settings › Accent › Match Artwork: the playing cover's colour stands in for _accentHex.
+    private bool _accentFollowsArtwork;
+    // The saved accent's name when it is not one of the presets ("Scarlet", picked on an earlier
     // phone build or on the desktop): kept, shown and saved back as it was.
     private string? _savedAccentName;
 
@@ -140,13 +174,20 @@ public sealed partial class SettingsPageViewModel : MobilePage
         Background = new BackgroundSettingsViewModel(shell);
         Scrobbling = new ScrobblingSettingsViewModel(shell);
         History = new ListeningHistoryViewModel(shell);
+        TabBar = new TabBarSettingsViewModel(shell);
+        ArtistSeparators = new ArtistSeparatorsViewModel(shell);
+        GenreSeparators = new GenreSeparatorsViewModel(shell);
         Shell.Library.Folders.CollectionChanged += OnFoldersChanged;
         Shell.Library.PropertyChanged += OnLibraryChanged;
+        Shell.Library.Refreshed += OnLibraryRefreshed;
         Shell.Lyrics.PropertyChanged += OnLyricsChanged;
         Shell.PropertyChanged += OnShellChanged;
+        Shell.Player.PropertyChanged += OnPlayerChanged;
         Background.PropertyChanged += OnSubPageChanged;
         Scrobbling.PropertyChanged += OnSubPageChanged;
         History.PropertyChanged += OnSubPageChanged;
+        ArtistSeparators.PropertyChanged += OnSubPageChanged;
+        GenreSeparators.PropertyChanged += OnSubPageChanged;
         if (Shell.Account != null) Shell.Account.StateChanged += OnAccountChanged;
         RefreshStats();
     }
@@ -160,12 +201,21 @@ public sealed partial class SettingsPageViewModel : MobilePage
     public ScrobblingSettingsViewModel Scrobbling { get; }
     public ListeningHistoryViewModel History { get; }
 
+    /// <summary>Settings › Tab Bar: which tabs are on the bottom bar, in what order.</summary>
+    public TabBarSettingsViewModel TabBar { get; }
+
+    /// <summary>Settings › Artist Separators: what splits one artist tag into several artists.</summary>
+    public ArtistSeparatorsViewModel ArtistSeparators { get; }
+
+    /// <summary>Settings › Genre Separators: what splits one genre tag into several genres (GitHub #260).</summary>
+    public GenreSeparatorsViewModel GenreSeparators { get; }
+
     /// <summary>The clock behind the profile row's "Synced 5 min ago"; tests pin it.</summary>
     internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
 
     public IReadOnlyList<string> Appearances => MobileTheme.Appearances;
     public IReadOnlyList<string> DarkThemes => MobileTheme.DarkThemes;
-    public IReadOnlyList<AccentSwatch> AccentChoices => Accents;
+    public IReadOnlyList<AccentSwatch> AccentChoices => AccentChoiceList;
 
     // ── The pages inside the sheet ──
 
@@ -179,7 +229,8 @@ public sealed partial class SettingsPageViewModel : MobilePage
     [NotifyPropertyChangedFor(nameof(ShowsFoldersPane), nameof(ShowsLyricsPane), nameof(ShowsBackgroundPane), nameof(ShowsScrobblingPane),
         nameof(ShowsHistoryPane), nameof(ShowsAccentPane), nameof(ShowsPlayerBarPane), nameof(ShowsDownloadsPane),
         nameof(ShowsWhatsNewPane), nameof(ShowsLicensesPane), nameof(ShowsLanguagePane), nameof(ShowsThemePane),
-        nameof(LanguageListSource))]
+        nameof(ShowsHiddenPane), nameof(ShowsTabBarPane), nameof(ShowsArtistSeparatorsPane), nameof(ShowsReplayGainPane),
+        nameof(ShowsGenreSeparatorsPane), nameof(LanguageListSource))]
     private SettingsPane _shownSubPane = SettingsPane.Folders;
 
     public bool IsMainPane => Pane == SettingsPane.Main;
@@ -196,6 +247,10 @@ public sealed partial class SettingsPageViewModel : MobilePage
     public bool ShowsLicensesPane => ShownSubPane == SettingsPane.Licenses;
     public bool ShowsLanguagePane => ShownSubPane == SettingsPane.Language;
     public bool ShowsThemePane => ShownSubPane == SettingsPane.Theme;
+    public bool ShowsTabBarPane => ShownSubPane == SettingsPane.TabBar;
+    public bool ShowsArtistSeparatorsPane => ShownSubPane == SettingsPane.ArtistSeparators;
+    public bool ShowsReplayGainPane => ShownSubPane == SettingsPane.ReplayGain;
+    public bool ShowsGenreSeparatorsPane => ShownSubPane == SettingsPane.GenreSeparators;
 
     /// <summary>The header's title: "Settings", or the pushed page's name.</summary>
     public string HeaderTitle => Pane switch
@@ -212,12 +267,23 @@ public sealed partial class SettingsPageViewModel : MobilePage
         SettingsPane.Licenses => Loc.T("Mobile.Settings.Licenses"),
         SettingsPane.Language => Loc.T("Settings.Language.Title"),
         SettingsPane.Theme => Loc.T("Mobile.Settings.Theme"),
+        SettingsPane.Hidden => Loc.T("Mobile.Settings.Hidden"),
+        SettingsPane.TabBar => Loc.T("Mobile.Settings.TabBar"),
+        SettingsPane.ArtistSeparators => Loc.T("Mobile.Settings.ArtistSeparators"),
+        SettingsPane.ReplayGain => Loc.T("Settings.ReplayGain"),
+        SettingsPane.GenreSeparators => Loc.T("Mobile.Settings.GenreSeparators"),
         _ => Title,
     };
 
     partial void OnPaneChanged(SettingsPane value)
     {
-        if (value != SettingsPane.Main) ShownSubPane = value;
+        if (value != SettingsPane.Main)
+        {
+            // The saved separators are applied at start, possibly after this sheet was made.
+            if (value == SettingsPane.ArtistSeparators) ArtistSeparators.Sync();
+            else if (value == SettingsPane.GenreSeparators) GenreSeparators.Sync();
+            ShownSubPane = value;
+        }
         else
         {
             FolderToRemove = null;   // a question left open on Music Folders does not wait there
@@ -392,16 +458,28 @@ public sealed partial class SettingsPageViewModel : MobilePage
     public string ThemeRowName => Named(Loc.T("Mobile.Settings.Theme"), ThemeValue);
     public string AccentRowName => Named(Loc.T("Mobile.Settings.Accent"), AccentName);
 
-    /// <summary>The accent's dot on the Accent row.</summary>
+    /// <summary>The accent's dot on the Accent row (Match Artwork's own swatch while it is on).</summary>
     public IBrush AccentBrush => UsesThemeAccent && PhoneThemes.DarkOrInk(DarkTheme).Accent is { } own ? new ImmutableSolidColorBrush(own)
+        : UsesArtworkAccent ? AccentSwatch.ArtworkBrush
         : Color.TryParse(_accentHex, out var colour) ? new ImmutableSolidColorBrush(colour) : Accents[0].Brush;
 
-    /// <summary>The accent's preset name ("Crimson"); a saved accent outside the nine keeps the
+    /// <summary>The accent's preset name ("Crimson"); a saved accent outside the presets keeps the
     /// name it was saved with ("Scarlet"), else "Custom" (a colour picked on the desktop).</summary>
-    public string AccentName => UsesThemeAccent ? Loc.T("Mobile.Accent.MatchTheme") :
+    public string AccentName => UsesThemeAccent ? Loc.T("Mobile.Accent.MatchTheme")
+        : UsesArtworkAccent ? Loc.T("Mobile.Accent.MatchArtwork")
+        : FixedAccentName;
+
+    /// <summary>The chosen colour's name, Match Artwork or not: what shows when nothing plays.</summary>
+    public string FixedAccentName =>
         AccentPresetName is var name && Accents.Any(a => a.Name == name) ? Loc.T("Mobile.Accent." + name)
         : name == CustomAccent ? Loc.T("Mobile.Accent.Custom")
         : name;
+
+    /// <summary>Match Artwork is on (and Match Theme is not wearing a colour theme's accent).</summary>
+    public bool UsesArtworkAccent => _accentFollowsArtwork && !UsesThemeAccent;
+
+    /// <summary>Match Artwork is chosen: the setting as saved.</summary>
+    public bool AccentFollowsArtwork => _accentFollowsArtwork;
 
     private const string CustomAccent = "Custom";
 
@@ -437,6 +515,42 @@ public sealed partial class SettingsPageViewModel : MobilePage
         var items = new List<OptionsMenuItem>();
         foreach (var style in NowPlayingArtworkStyles.All)
             items.Add(new OptionsMenuItem(Shell, ArtworkStyleLabel(style), Shell.NowPlayingArtwork == style, () => Shell.NowPlayingArtwork = style));
+        Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
+    }
+
+    /// <summary>The Animated Covers row's value: Off, Wi-Fi Only or Always.</summary>
+    public string AnimatedCoversValue => AnimatedCoversLabel(Shell.AnimatedCovers);
+
+    internal static string AnimatedCoversLabel(AnimatedCoversSetting setting) => Loc.T("Mobile.AnimatedCovers." + setting);
+
+    public string AnimatedCoversRowName => Named(Loc.T("Mobile.Settings.AnimatedCovers"), AnimatedCoversValue);
+
+    /// <summary>The Animated Covers row: Off / Wi-Fi Only / Always on the glass pop menu, as Now
+    /// Playing Artwork; a pick applies at once.</summary>
+    [RelayCommand]
+    private void ShowAnimatedCoversMenu()
+    {
+        var items = new List<OptionsMenuItem>();
+        foreach (var setting in AnimatedCoversSettings.All)
+            items.Add(new OptionsMenuItem(Shell, AnimatedCoversLabel(setting), Shell.AnimatedCovers == setting, () => Shell.AnimatedCovers = setting));
+        Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
+    }
+
+    /// <summary>The Now Playing Background row's value: Colour Wash or Blurred Cover.</summary>
+    public string NowPlayingBackgroundValue => BackgroundStyleLabel(Shell.NowPlayingBackground);
+
+    internal static string BackgroundStyleLabel(NowPlayingBackgroundStyle style) => Loc.T("Mobile.NowPlayingBackground." + style);
+
+    public string NowPlayingBackgroundRowName => Named(Loc.T("Mobile.Settings.NowPlayingBrightness"), NowPlayingBackgroundValue);
+
+    /// <summary>The Now Playing Background row: Colour Wash / Blurred Cover on the glass pop menu,
+    /// as Now Playing Artwork; a pick applies at once.</summary>
+    [RelayCommand]
+    private void ShowNowPlayingBackgroundMenu()
+    {
+        var items = new List<OptionsMenuItem>();
+        foreach (var style in NowPlayingBackgroundStyles.All)
+            items.Add(new OptionsMenuItem(Shell, BackgroundStyleLabel(style), Shell.NowPlayingBackground == style, () => Shell.NowPlayingBackground = style));
         Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
     }
 
@@ -534,6 +648,24 @@ public sealed partial class SettingsPageViewModel : MobilePage
     /// <summary>The theme's accent is the one worn (Match Theme on, a colour theme, not Light).</summary>
     public bool UsesThemeAccent => AccentFollowsTheme && ShowsMatchTheme && Appearance != "Light";
 
+    /// <summary>The swatch the Accent grid ticks: none while Match Theme wears the theme's own
+    /// accent (Crimson ticked on Forest read as the colour in use), else the saved one. Setting
+    /// one is a pick, so a tap on the saved swatch while nothing is ticked turns Match Theme off.</summary>
+    public AccentSwatch? ShownAccent
+    {
+        get => UsesThemeAccent ? null : SelectedAccent;
+        set
+        {
+            // The grid writes null back when Match Theme clears it: not a pick.
+            if (value == null) return;
+            if (Equals(value, SelectedAccent))
+            {
+                if (UsesThemeAccent) OnSelectedAccentChanged(value);
+            }
+            else SelectedAccent = value;
+        }
+    }
+
     /// <summary>Settings › Library › Show in Song Rows: Off, Ratings or Favorites on the glass menu.</summary>
     [RelayCommand]
     private void ShowSongRowsMenu()
@@ -545,6 +677,24 @@ public sealed partial class SettingsPageViewModel : MobilePage
     }
 
     public string SongRowsRowName => Named(Loc.T("Mobile.Settings.SongRows"), Shell.SongRowMarkLabel);
+
+    /// <summary>Settings › Library › Scan Library: Every Start, Daily, Weekly or Manual Only on the
+    /// glass menu (LibraryViewModel.ScanSchedule). Rescan Library scans whatever is picked.</summary>
+    [RelayCommand]
+    private void ShowScanScheduleMenu()
+    {
+        var items = Enum.GetValues<ScanSchedule>()
+            .Select(s => new OptionsMenuItem(Shell, ScanScheduleName(s), Shell.Library.ScanSchedule == s, () => Shell.Library.SetScanSchedule(s)))
+            .ToList();
+        Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
+    }
+
+    internal static string ScanScheduleName(ScanSchedule schedule) => Loc.T("Mobile.Settings.ScanSchedule." + schedule);
+
+    /// <summary>The Scan Library row's value ("Every Start").</summary>
+    public string ScanScheduleValue => ScanScheduleName(Shell.Library.ScanSchedule);
+
+    public string ScanScheduleRowName => Named(Loc.T("Mobile.Settings.ScanSchedule"), ScanScheduleValue);
 
 
     // ── Lyrics ──
@@ -560,10 +710,46 @@ public sealed partial class SettingsPageViewModel : MobilePage
 
     public string LyricsRowName => Named(Loc.T("Tab.Lyrics"), LyricsValue);
 
+    // ── ReplayGain ──
+
+    /// <summary>The ReplayGain row's value and the pane's Mode row: Off, Track or Album
+    /// (the choices live on <see cref="NowPlayingViewModel"/>, which hands them to the player).</summary>
+    public string ReplayGainValue => ReplayGainModeLabel(Shell.Player.ReplayGainMode);
+
+    internal static string ReplayGainModeLabel(ReplayGainMode mode) => mode switch
+    {
+        ReplayGainMode.Track => Loc.T("Mobile.ReplayGain.Track"),
+        ReplayGainMode.Album => Loc.T("Mobile.ReplayGain.Album"),
+        _ => Loc.T("Mobile.Off"),
+    };
+
+    public string ReplayGainRowName => Named(Loc.T("Settings.ReplayGain"), ReplayGainValue);
+    public string ReplayGainModeRowName => Named(Loc.T("Settings.Mode"), ReplayGainValue);
+
+    /// <summary>Settings › ReplayGain › Mode: Off, Track or Album on the glass menu.</summary>
+    [RelayCommand]
+    private void ShowReplayGainModeMenu()
+    {
+        var items = Enum.GetValues<ReplayGainMode>()
+            .Select(mode => new OptionsMenuItem(Shell, ReplayGainModeLabel(mode), Shell.Player.ReplayGainMode == mode, () => Shell.Player.ReplayGainMode = mode))
+            .ToList();
+        Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
+    }
+
+    private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(NowPlayingViewModel.ReplayGainMode)) return;
+        OnPropertyChanged(nameof(ReplayGainValue));
+        OnPropertyChanged(nameof(ReplayGainRowName));
+        OnPropertyChanged(nameof(ReplayGainModeRowName));
+    }
+
     // ── Listening ──
 
     public string ScrobblingRowName => Named(Loc.T("Mobile.Settings.Scrobbling"), Scrobbling.Summary);
     public string HistoryRowName => Named(Loc.T("Mobile.Settings.ListeningHistory"), History.Summary);
+    public string ArtistSeparatorsRowName => Named(Loc.T("Mobile.Settings.ArtistSeparators"), ArtistSeparators.Summary);
+    public string GenreSeparatorsRowName => Named(Loc.T("Mobile.Settings.GenreSeparators"), GenreSeparators.Summary);
 
     /// <summary>Pick Up on Computer and its footnote: only while signed in (the queue goes to the
     /// account's computer; signed out there is none, though the account service is there).</summary>
@@ -720,9 +906,9 @@ public sealed partial class SettingsPageViewModel : MobilePage
 
     private void RefreshStats()
     {
-        SongsStat = Shell.Library.IsLoaded ? Shell.Library.SongCount.ToString("N0") : "—";
-        AlbumsStat = Shell.Library.IsLoaded ? Shell.Library.AlbumCount.ToString("N0") : "—";
-        ArtistsStat = Shell.Library.IsLoaded ? Shell.Library.ArtistCount.ToString("N0") : "—";
+        SongsStat = Shell.Library.IsLoaded ? Shell.Library.SongCount.ToString("N0", Loc.Instance.Culture) : "—";
+        AlbumsStat = Shell.Library.IsLoaded ? Shell.Library.AlbumCount.ToString("N0", Loc.Instance.Culture) : "—";
+        ArtistsStat = Shell.Library.IsLoaded ? Shell.Library.ArtistCount.ToString("N0", Loc.Instance.Culture) : "—";
         if (Shell.Account is not { } account)
         {
             ShowDownloadStats(0, 0);
@@ -772,14 +958,18 @@ public sealed partial class SettingsPageViewModel : MobilePage
     public string VersionValue => VersionText.StartsWith("Noctis ", StringComparison.Ordinal) ? VersionText["Noctis ".Length..] : VersionText;
     public string VersionRowName => Named(Loc.T("Mobile.Settings.Version"), VersionValue);
 
-    /// <summary>What's New: the phone has no release feed, so the page says what this build's Settings
-    /// holds; the Downloads line only where there is an account (and so a Downloads page).</summary>
+    /// <summary>What's New: the phone has no release feed, so the page lists this build's changes;
+    /// the lines about the computer only where there is an account.</summary>
     public IReadOnlyList<string> WhatsNewItems => new[]
     {
-        Loc.T("Mobile.WhatsNew.Settings"),
-        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.Downloads") : null,
-        Loc.T("Mobile.WhatsNew.Licenses"),
-        Loc.T("Mobile.WhatsNew.Language"),
+        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.PlayOnComputer") : null,
+        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.PlaylistSync") : null,
+        Loc.T("Mobile.WhatsNew.AnimatedCovers"),
+        Loc.T("Mobile.WhatsNew.Stats"),
+        Loc.T("Mobile.WhatsNew.Lyrics"),
+        Loc.T("Mobile.WhatsNew.Library"),
+        Loc.T("Mobile.WhatsNew.Artist"),
+        Loc.T("Mobile.WhatsNew.Fixes"),
     }.OfType<string>().ToArray();
 
     /// <summary>Open-Source Licenses: the bundled decoder and the main libraries the phone app is built on.</summary>
@@ -914,8 +1104,11 @@ public sealed partial class SettingsPageViewModel : MobilePage
                 {
                     _accentHex = string.IsNullOrWhiteSpace(settings.AccentColorHex) ? MobileTheme.DefaultAccent : settings.AccentColorHex;
                     _savedAccentName = settings.AccentPresetName;
+                    _accentFollowsArtwork = settings.MobileAccentFollowsArtwork;
                     AccentChanged();
-                    SelectedAccent = Accents.FirstOrDefault(a => string.Equals(a.Hex, _accentHex, StringComparison.OrdinalIgnoreCase));
+                    SelectedAccent = _accentFollowsArtwork
+                        ? AccentSwatch.Artwork
+                        : Accents.FirstOrDefault(a => string.Equals(a.Hex, _accentHex, StringComparison.OrdinalIgnoreCase));
                 }
                 if (!kept.HasFlag(SavedFields.TextScale))
                     LyricsTextScale = Math.Clamp(settings.MobileLyricsTextScale, 0.8, 1.6);
@@ -1012,12 +1205,20 @@ public sealed partial class SettingsPageViewModel : MobilePage
         Background.Relabel();
         Scrobbling.Relabel();
         History.Relabel();
+        TabBar.Relabel();
+        ArtistSeparators.Relabel();
+        GenreSeparators.Relabel();
+        // The account card's numbers carry the language too ("48 МБ", "5 201" stayed Russian
+        // after picking English).
+        RefreshStats();
     }
     partial void OnDarkThemeChanged(string value) => ThemeChanged(SavedFields.DarkTheme);
 
     partial void OnSelectedAccentChanged(AccentSwatch? value)
     {
-        if (value != null) _accentHex = value.Hex;
+        // Match Artwork keeps the chosen colour as its fallback; a colour turns it off.
+        if (value != null) _accentFollowsArtwork = value.IsArtwork;
+        if (value is { IsArtwork: false }) _accentHex = value.Hex;
         var fields = SavedFields.Accent;
         // A swatch picked while the theme's accent showed: the pick is what the user wants to see.
         if (value != null && !_loading && UsesThemeAccent)
@@ -1032,9 +1233,13 @@ public sealed partial class SettingsPageViewModel : MobilePage
     private void AccentChanged()
     {
         OnPropertyChanged(nameof(AccentName));
+        OnPropertyChanged(nameof(FixedAccentName));
         OnPropertyChanged(nameof(AccentRowName));
         OnPropertyChanged(nameof(AccentBrush));
         OnPropertyChanged(nameof(UsesThemeAccent));
+        OnPropertyChanged(nameof(UsesArtworkAccent));
+        OnPropertyChanged(nameof(AccentFollowsArtwork));
+        OnPropertyChanged(nameof(ShownAccent));
     }
 
     /// <summary>The lyrics follow each step at once; settings.json is written once the slider
@@ -1069,7 +1274,12 @@ public sealed partial class SettingsPageViewModel : MobilePage
         else QueueSave(field);
     }
 
-    private void ApplyTheme() => Shell.Theme?.ApplyTheme(Appearance, DarkTheme, _accentHex, AccentFollowsTheme);
+    private void ApplyTheme()
+    {
+        Shell.Theme?.ApplyTheme(Appearance, DarkTheme, _accentHex, AccentFollowsTheme, _accentFollowsArtwork);
+        // After the host: turned on mid-song, the playing cover's colour blends in from the chosen accent.
+        Shell.AccentFollowsArtwork = _accentFollowsArtwork;
+    }
 
     /// <summary>The settings.json fields a save writes: only those the user changed.</summary>
     [Flags]
@@ -1107,6 +1317,7 @@ public sealed partial class SettingsPageViewModel : MobilePage
                 {
                     settings.AccentColorHex = _accentHex;
                     settings.AccentPresetName = AccentPresetName;
+                    settings.MobileAccentFollowsArtwork = _accentFollowsArtwork;
                 }
                 if (fields.HasFlag(SavedFields.TextScale)) settings.MobileLyricsTextScale = LyricsTextScale;
                 if (fields.HasFlag(SavedFields.Language)) settings.Language = Language;
@@ -1182,6 +1393,10 @@ public sealed partial class SettingsPageViewModel : MobilePage
                 OnPropertyChanged(nameof(RescanSubtitle));
                 OnPropertyChanged(nameof(RescanRowName));
                 break;
+            case nameof(LibraryViewModel.ScanSchedule):
+                OnPropertyChanged(nameof(ScanScheduleValue));
+                OnPropertyChanged(nameof(ScanScheduleRowName));
+                break;
             // A scan stopped on a dead grant: ask each folder again whether it is readable.
             case nameof(LibraryViewModel.NeedsReconnect):
             case nameof(LibraryViewModel.ShowAllMusicLost):
@@ -1212,6 +1427,10 @@ public sealed partial class SettingsPageViewModel : MobilePage
             OnPropertyChanged(nameof(PlayerBarValue));
             OnPropertyChanged(nameof(PlayerBarRowName));
         }
+        else if (e.PropertyName == nameof(ShellViewModel.BarTabs))
+        {
+            TabBar.Sync();
+        }
         else if (e.PropertyName == nameof(ShellViewModel.SongRowMark))
         {
             OnPropertyChanged(nameof(SongRowsRowName));
@@ -1220,6 +1439,16 @@ public sealed partial class SettingsPageViewModel : MobilePage
         {
             OnPropertyChanged(nameof(NowPlayingArtworkValue));
             OnPropertyChanged(nameof(NowPlayingArtworkRowName));
+        }
+        else if (e.PropertyName == nameof(ShellViewModel.AnimatedCovers))
+        {
+            OnPropertyChanged(nameof(AnimatedCoversValue));
+            OnPropertyChanged(nameof(AnimatedCoversRowName));
+        }
+        else if (e.PropertyName == nameof(ShellViewModel.NowPlayingBackground))
+        {
+            OnPropertyChanged(nameof(NowPlayingBackgroundValue));
+            OnPropertyChanged(nameof(NowPlayingBackgroundRowName));
         }
     }
 
@@ -1230,6 +1459,8 @@ public sealed partial class SettingsPageViewModel : MobilePage
         OnPropertyChanged(nameof(BackgroundRowName));
         OnPropertyChanged(nameof(ScrobblingRowName));
         OnPropertyChanged(nameof(HistoryRowName));
+        OnPropertyChanged(nameof(ArtistSeparatorsRowName));
+        OnPropertyChanged(nameof(GenreSeparatorsRowName));
     }
 
     private void OnAccountChanged(object? sender, EventArgs e)
@@ -1244,6 +1475,14 @@ public sealed partial class SettingsPageViewModel : MobilePage
         });
     }
 
+    /// <summary>Settings' view is the biggest page there is (every pane, the Background,
+    /// Scrobbling and History panes included): built on every open it froze the sheet's rise for
+    /// 0.7-0.9 s on the emulator (frame stall monitor, 11-06).</summary>
+    public override bool KeepsView => true;
+
+    /// <summary>The grouped sheet (PageBackdrop) with its rounded top.</summary>
+    public override bool DrawsOwnBackdrop => true;
+
     public override void OnClosed()
     {
         // A Remove Folder question does not outlive the sheet (DismissSheet does not close prompts).
@@ -1251,13 +1490,18 @@ public sealed partial class SettingsPageViewModel : MobilePage
         DropQuestion();
         Shell.Library.Folders.CollectionChanged -= OnFoldersChanged;
         Shell.Library.PropertyChanged -= OnLibraryChanged;
+        Shell.Library.Refreshed -= OnLibraryRefreshed;
         Shell.Lyrics.PropertyChanged -= OnLyricsChanged;
         Shell.PropertyChanged -= OnShellChanged;
+        Shell.Player.PropertyChanged -= OnPlayerChanged;
         Background.PropertyChanged -= OnSubPageChanged;
         Background.Detach();
         Scrobbling.PropertyChanged -= OnSubPageChanged;
         Scrobbling.Detach();
         History.PropertyChanged -= OnSubPageChanged;
+        History.Detach();
+        ArtistSeparators.PropertyChanged -= OnSubPageChanged;
+        GenreSeparators.PropertyChanged -= OnSubPageChanged;
         if (Shell.Account != null) Shell.Account.StateChanged -= OnAccountChanged;
     }
 }

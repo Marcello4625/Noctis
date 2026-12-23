@@ -29,9 +29,9 @@ namespace Noctis.Services;
 // format differs, so the VLC-facing format stays fixed).
 //
 // Linux (GitHub #127) runs the same chain into one PulseAudio stream
-// (PulseSimpleWavePlayer) at a fixed engine rate. There is no session handle on
-// that stream, so the user's volume is applied in the chain (OutputLevelProvider,
-// see LevelControl), and the sound server follows default-sink changes itself.
+// (PulseSimpleWavePlayer) at a fixed engine rate, and the sound server follows
+// default-sink changes itself. On both the user's volume is applied in the chain
+// (OutputLevelProvider, see LevelControl); the Windows session stays at 100 %.
 public sealed class GaplessSink : IDisposable
 {
     private readonly object _gate = new();
@@ -79,34 +79,13 @@ public sealed class GaplessSink : IDisposable
     public int SampleRate { get; }
     public int Channels { get; }
 
-    /// <summary>
-    /// Raised after the output was rebuilt on a (new) device. The fresh WASAPI
-    /// stream registers a brand-new audio session at Windows' default level —
-    /// the owner must re-assert the user volume or playback jumps to 100%. The
-    /// new output renders silence until the owner calls <see cref="ReleaseRebuildHold"/>
-    /// (at most <see cref="RebuildHoldMaxMs"/>).
-    /// </summary>
-    public event Action? Rebuilt;
-
-    // Fail-safe for the rebuild hold: past it the audio plays at whatever level the
-    // new session has rather than not at all. The owner's re-assert gives up at 1.5 s.
-    private const int RebuildHoldMaxMs = 2000;
-    private long _rebuildHoldStart; // Stopwatch timestamp of the pending hold
-
-    /// <summary>Ends the silence a rebuild put on the new output (see <see cref="Rebuilt"/>),
-    /// once the user volume is on the new session or the owner gave up on it.</summary>
-    public void ReleaseRebuildHold()
-    {
-        if (_muteGate.ReleaseHold())
-            DebugLogger.Info(DebugLogger.Category.Playback, "GaplessEngine.RebuildHoldReleased",
-                $"heldMs={Stopwatch.GetElapsedTime(Interlocked.Read(ref _rebuildHoldStart)).TotalMilliseconds:0}");
-    }
-
-    public static GaplessSink? TryCreate(string? deviceId = null)
+    /// <param name="multichannel">Settings → Audio → Multichannel output, already off while
+    /// Headphone surround is on: run the engine at the startup device's 4–8 channel layout.</param>
+    public static GaplessSink? TryCreate(string? deviceId = null, bool multichannel = false)
     {
         try
         {
-            return new GaplessSink(deviceId);
+            return new GaplessSink(deviceId, multichannel);
         }
         catch (Exception ex)
         {
@@ -115,7 +94,7 @@ public sealed class GaplessSink : IDisposable
         }
     }
 
-    private GaplessSink(string? pinnedDeviceId)
+    private GaplessSink(string? pinnedDeviceId, bool multichannel)
     {
         var openStart = Stopwatch.GetTimestamp();
         WaveFormat mix;
@@ -136,7 +115,10 @@ public sealed class GaplessSink : IDisposable
             // the engine runs at a fixed rate instead of reading a device format.
             mix = WaveFormat.CreateIeeeFloatWaveFormat(LinuxEngineSampleRate, 2);
         }
-        (SampleRate, Channels) = EngineFormat(mix.SampleRate);
+        (SampleRate, Channels) = EngineFormat(mix.SampleRate, multichannel ? MixChannelsOverrideForTests ?? mix.Channels : 2);
+        if (Channels > 2)
+            DebugLogger.Info(DebugLogger.Category.Playback, "GaplessEngine.Multichannel",
+                $"channels={Channels}, deviceMask=0x{MultichannelLayout.MaskOf(mix):X}");
         // 200ms pre-buffer before a FRESH segment renders (kills the input-start
         // buzz of chopping ramping delivery against silence); the gapless splice
         // is unaffected — a staged segment holds seconds and passes instantly.
@@ -184,11 +166,13 @@ public sealed class GaplessSink : IDisposable
         renderSource = _muteGate;
         // Beat pulse for the flowing-artwork lyrics background: tapped post-mute so a
         // muted player shows a still backdrop, stamped with this sink's output depth
-        // so the visual beat lands when the audible one does.
-        renderSource = new BeatTapProvider(renderSource, RequestedOutputLatencyMs);
-        // The user's volume where no OS session carries it (Linux, see LevelControl).
-        // After the beat tap, like the Windows session level, so the visuals do not
-        // follow the slider. A pass-through at level 1, which Windows never leaves.
+        // so the visual beat lands when the audible one does. The depth the lyrics clock
+        // uses (CurrentOutputLatencyMs): on Linux the pulse server reports it (about 110 ms
+        // of the 200 asked for, more with a Bluetooth sink); the fixed 200 put the EQ bars
+        // and the beat behind the sound there.
+        renderSource = new BeatTapProvider(renderSource, () => TapLatencyMs);
+        // The user's volume (see LevelControl). After the beat tap, so the visuals do not
+        // follow the slider. A pass-through at level 1 (slider 100, no ReplayGain boost).
         _level = new OutputLevelProvider(renderSource);
         renderSource = _level;
         // Always-on stall probe: the render thread is MANAGED — a scheduler
@@ -196,7 +180,7 @@ public sealed class GaplessSink : IDisposable
         // audible in the air but invisible to any PCM tap. Logging inter-read
         // gaps turns those into session-log lines with timestamps. It also
         // boosts the render thread on first read (see StallProbe).
-        _probe = new StallProbe(renderSource, StallThresholdMs(RequestedOutputLatencyMs),
+        _probe = new StallProbe(renderSource, StallThresholdMs(RequestedOutputLatencyMs), QueuedAheadMs,
             () => !Provider.Parked && Provider.ActiveSegment != null);
         _renderSource = _probe;
         (_out, _outDevice, _) = CreateOutput();
@@ -269,6 +253,13 @@ public sealed class GaplessSink : IDisposable
     }
 
     /// <summary>
+    /// <see cref="CurrentOutputLatencyMs"/> without its lock, for the render thread's meter tap
+    /// (the lock is held while an output is swapped, which waits on the render thread).
+    /// </summary>
+    private int TapLatencyMs =>
+        Volatile.Read(ref _out) is PulseSimpleWavePlayer { LatencyMs: { } ms } ? ms : RequestedOutputLatencyMs;
+
+    /// <summary>
     /// Read gap the stall probe logs, for an output of <paramref name="latencyMs"/>: 25 ms on
     /// the 100 ms WASAPI stream (2+ missed 10 ms periods). The 200 ms pulse stream runs its
     /// PipeWire graph at a 2048-frame quantum (harness: node.latency 90 ms, quantum 2048 at
@@ -278,12 +269,59 @@ public sealed class GaplessSink : IDisposable
     /// </summary>
     internal static int StallThresholdMs(int latencyMs) => latencyMs > OutputLatencyMs ? 60 : 25;
 
+    /// <summary>
+    /// Audio queued at the device right after a render read, the most a render stall can last
+    /// before the sound runs out: WasapiOut tops its buffer up to full on every period event,
+    /// so the whole requested buffer (the stall probe raises it to the largest single read,
+    /// WasapiOut's first fill of the buffer the device granted). The pulse server keeps 110 ms
+    /// of the 200 ms stream (see <see cref="LinuxOutputLatencyMs"/>).
+    /// </summary>
+    private static int QueuedAheadMs =>
+        !OperatingSystem.IsWindows() && !NullWavePlayer.SilentMode ? 110 : OutputLatencyMs;
+
+    /// <summary>
+    /// The RenderStall line. "playing" says music was playing (a gap over rendered zeros is not
+    /// heard). "underrun" says the gap outlasted the audio queued at the device, so the sound
+    /// actually ran out: the 11-27 report's 25-40 ms gen0 stalls read as cuts next to the real
+    /// one, a 760 ms blocking gen2. Pure; internal for tests.
+    /// </summary>
+    internal static string RenderStallLine(double gapMs, double gcPauseMs, int gen0, int gen1, int gen2,
+        bool playing, int queuedMs) =>
+        // Invariant: on a comma-decimal Windows "{x:F1}" printed "27,0", and the log readers expect a dot.
+        string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"gapMs={gapMs:F1}, gcPauseMs={gcPauseMs:F1}, gcs={gen0}/{gen1}/{gen2}, " +
+            $"playing={playing}, queuedMs={queuedMs}, underrun={IsUnderrun(gapMs, queuedMs)}");
+
+    /// <summary>
+    /// The RenderStall line's tail when a collection sat in the gap: the last GC's generation and
+    /// kind (bg = background gen2, blocking otherwise; "compacted" when it moved objects), its
+    /// longest pause, the bytes it promoted, the heap and committed memory after it, and the latency
+    /// mode in force. The 11-29 field log showed 102 stalls of 25-54 ms, every one a GC, with no way
+    /// to tell what the collections were. "gcIndex" is the collection's number, the same as in the
+    /// GC line GcWatch writes for a gen2 while music plays (its reason and memory load). Internal for tests.
+    /// </summary>
+    internal static string LastGcLine(GCMemoryInfo info, System.Runtime.GCLatencyMode mode)
+    {
+        var maxPause = 0.0;
+        foreach (var p in info.PauseDurations) maxPause = Math.Max(maxPause, p.TotalMilliseconds);
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"lastGc=gen{info.Generation}{(info.Concurrent ? " bg" : "")}{(info.Compacted ? " compacted" : "")}, gcIndex={info.Index}, " +
+            $"lastPauseMs={maxPause:F1}, promotedMB={info.PromotedBytes / 1048576.0:F1}, " +
+            $"heapMB={info.HeapSizeBytes / 1048576}, committedMB={info.TotalCommittedBytes / 1048576}, " +
+            $"fragmentedMB={info.FragmentedBytes / 1048576}, latency={mode}");
+    }
+
+    /// <summary>Whether a render gap of <paramref name="gapMs"/> drained <paramref name="queuedMs"/> of queued audio. Pure; internal for tests.</summary>
+    internal static bool IsUnderrun(double gapMs, int queuedMs) => gapMs > queuedMs;
+
     private static string OutputName =>
         NullWavePlayer.SilentMode ? "null" : OperatingSystem.IsWindows() ? "wasapi" : "pulse";
 
     /// <summary>
     /// The user's volume as an <see cref="IOutputLevel"/> applied in this sink's render
-    /// chain, for platforms without an OS session handle on the engine's stream (Linux).
+    /// chain, on Windows and Linux alike. It used to ride the Windows process session, which
+    /// crackles under big steps, so the player fed it through a paced ramp (1.7 s for 0 to
+    /// 100); here every value is slewed per sample in ~15 ms and survives output rebuilds.
     /// </summary>
     internal IOutputLevel LevelControl => new SinkLevel(_level);
 
@@ -292,6 +330,8 @@ public sealed class GaplessSink : IDisposable
         // The stage is always the one rendering, rebuilds included (it sits upstream
         // of the output that gets replaced).
         public bool HoldsActiveSession => true;
+
+        public bool AppliesPerSample => true;
 
         public bool SetLevel(double value)
         {
@@ -314,8 +354,22 @@ public sealed class GaplessSink : IDisposable
     /// the rate is halved into range (a 384 kHz device runs the engine at 192 kHz): LibVLC's
     /// callbacks deliver the wrong amount of audio there (see <see cref="AmemRate"/>).
     /// </summary>
-    internal static (int SampleRate, int Channels) EngineFormat(int mixSampleRate) =>
-        (mixSampleRate < 44100 ? 48000 : AmemRate.Fit(mixSampleRate), 2);
+    internal static (int SampleRate, int Channels) EngineFormat(int mixSampleRate) => EngineFormat(mixSampleRate, 2);
+
+    /// <summary>Tests: the startup device's channel count a multichannel engine opens at, in place
+    /// of the real device's (silent mode renders into no device, so any layout can be exercised).</summary>
+    internal static int? MixChannelsOverrideForTests { get; set; }
+
+    /// <summary>
+    /// With Multichannel output on, the engine keeps a 4–8 channel startup device's own channel
+    /// count (VLC renders 5.1/7.1 sources discretely and stereo onto FL/FR, see
+    /// <see cref="MultichannelLayout"/>); anything else stays stereo as above. A later move to a
+    /// stereo device downmixes in shared mode's AUTOCONVERTPCM, the explicit speaker mask
+    /// (<see cref="CreateOutput"/>) telling it which channel is which.
+    /// </summary>
+    internal static (int SampleRate, int Channels) EngineFormat(int mixSampleRate, int multichannelDeviceChannels) =>
+        (mixSampleRate < 44100 ? 48000 : AmemRate.Fit(mixSampleRate),
+         MultichannelLayout.IsSupported(multichannelDeviceChannels) ? multichannelDeviceChannels : 2);
 
     // ── Multi-channel upmix (Settings → Audio) ──
     // Read at output creation, so a change takes effect through the same rebuild
@@ -414,6 +468,13 @@ public sealed class GaplessSink : IDisposable
         }
     }
 
+    /// <summary>Speaker mask of a device's mix format, or 0 when it cannot be read.</summary>
+    private static int MixMaskOf(MMDevice device)
+    {
+        try { return MultichannelLayout.MaskOf(device.AudioClient.MixFormat); }
+        catch { return 0; }
+    }
+
     /// <summary>Channels in a device's mix format, or 2 when it cannot be read.</summary>
     private static int MixChannelsOf(MMDevice device)
     {
@@ -437,6 +498,8 @@ public sealed class GaplessSink : IDisposable
             device = ResolveDesiredDevice(out id)
                      ?? throw new InvalidOperationException("no render endpoint available");
             wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: OutputLatencyMs);
+            // Before the first sample: older versions left the user's volume on this session.
+            SessionVolumeReset.Shared.ApplyTo(device);
         }
         else
         {
@@ -446,7 +509,9 @@ public sealed class GaplessSink : IDisposable
         {
             ISampleProvider render = _renderSource;
             var mode = UpmixMode;
-            if (mode != Services.UpmixMode.Off)
+            // A multichannel engine spreads stereo inputs per segment instead (EnginePlay):
+            // the output stage only ever upmixes a stereo/mono engine.
+            if (mode != Services.UpmixMode.Off && Channels <= 2)
             {
                 // device == null on the silent/Linux paths: stereo either way.
                 var deviceChannels = device != null ? MixChannelsOf(device) : 2;
@@ -458,7 +523,14 @@ public sealed class GaplessSink : IDisposable
                     DebugLogger.Info(DebugLogger.Category.Playback, "GaplessEngine.Upmix", $"mode={mode}, channels={deviceChannels}");
                 }
             }
-            wasapiOut.Init(new SampleToWaveProvider(render));
+            // Above stereo, say which speaker each channel is (WAVEFORMATEXTENSIBLE mask): a bare
+            // WAVEFORMATEX leaves that to the driver. The data is in Windows' order already
+            // (MultichannelLayout.ToWaveOrder at the engine's input, UpmixSampleProvider's layout).
+            var renderChannels = render.WaveFormat.Channels;
+            wasapiOut.Init(renderChannels > 2
+                ? new MultichannelLayout.MaskedWaveProvider(render, 32,
+                    MultichannelLayout.MaskFor(renderChannels, device != null ? MixMaskOf(device) : 0))
+                : ToWaveProvider(render));
         }
         catch
         {
@@ -468,6 +540,40 @@ public sealed class GaplessSink : IDisposable
         }
         wasapiOut.PlaybackStopped += OnPlaybackStopped;
         return (wasapiOut, device, id);
+    }
+
+    /// <summary>The float chain as the bytes WasapiOut reads. Internal for tests.</summary>
+    internal static IWaveProvider ToWaveProvider(ISampleProvider render) => new RenderWaveProvider(render);
+
+    // NAudio's SampleToWaveProvider wraps the byte buffer in a new WaveBuffer on every
+    // read: 32 bytes per 10 ms period on the render thread (GaplessRenderAllocationTests,
+    // 11-27). WasapiOut reads into the same byte[] each period, so the float view onto it
+    // is made once per buffer; the samples read are the same.
+    private sealed class RenderWaveProvider : IWaveProvider
+    {
+        private readonly ISampleProvider _source;
+        private byte[]? _bytes;
+        private WaveBuffer? _view;
+
+        public RenderWaveProvider(ISampleProvider source)
+        {
+            if (source.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat)
+                throw new ArgumentException("Must be already floating point");
+            _source = source;
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, source.WaveFormat.Channels);
+        }
+
+        public WaveFormat WaveFormat { get; }
+
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            if (!ReferenceEquals(buffer, _bytes))
+            {
+                _view = new WaveBuffer(buffer);
+                _bytes = buffer;
+            }
+            return _source.Read(_view!.FloatBuffer, offset / 4, count / 4) * 4;
+        }
     }
 
     // The render thread died. With an exception the endpoint is gone (unplug,
@@ -584,14 +690,6 @@ public sealed class GaplessSink : IDisposable
                     (newOut, newDevice, id) = CreateOutput();
                     // New render thread: re-apply priority + MMCSS on first read.
                     _probe.RearmBoost();
-                    // The new session opens at its own level, not the user's: render silence
-                    // from the first sample until the owner re-asserted the volume. Without a
-                    // subscriber nothing would release it.
-                    if (Rebuilt != null)
-                    {
-                        Interlocked.Exchange(ref _rebuildHoldStart, Stopwatch.GetTimestamp());
-                        _muteGate.Hold(RebuildHoldMaxMs);
-                    }
                     if (_desiredPlaying) newOut.Play();
                     lock (_gate)
                     {
@@ -609,10 +707,12 @@ public sealed class GaplessSink : IDisposable
                         // The new output is subscribed and started per _desiredPlaying;
                         // if the player is still idle, the next watch tick parks it again.
                         _streamParked = false;
+                        // Not when a play is pending: the idle clock still read the time before
+                        // the park, so a rebuild that landed while a song was opening (headphones
+                        // connecting as Play is pressed) parked the fresh output two seconds later
+                        // and it had to be started a second time (field log 11-20, Bluetooth).
+                        if (_desiredPlaying) _idle.Touch(Environment.TickCount64);
                     }
-                    try { Rebuilt?.Invoke(); } catch { /* subscriber's problem, not the sink's */ }
-                    // After the volume re-assert is kicked off: the format read is COM work
-                    // that must not widen the fresh session's 100% window.
                     if (DebugLogger.IsEnabled)
                         DebugLogger.Info(DebugLogger.Category.Playback, "GaplessEngine.SinkRebuilt",
                             $"attempt={attempt}, playing={_desiredPlaying}, {DesiredDeviceFormats()}");
@@ -872,18 +972,21 @@ public sealed class GaplessSink : IDisposable
 
         private readonly ISampleProvider _inner;
         private readonly int _thresholdMs;
-        private readonly Func<bool> _audible;
+        private readonly int _queuedMs;
+        private int _largestRead;
+        private readonly Func<bool> _playing;
         private long _lastReadTick;
         private TimeSpan _lastGcPause;
         private int _lastGen0, _lastGen1, _lastGen2;
         private bool _boosted;
         public WaveFormat WaveFormat => _inner.WaveFormat;
 
-        public StallProbe(ISampleProvider inner, int thresholdMs, Func<bool> audible)
+        public StallProbe(ISampleProvider inner, int thresholdMs, int queuedMs, Func<bool> playing)
         {
             _inner = inner;
             _thresholdMs = thresholdMs;
-            _audible = audible;
+            _queuedMs = queuedMs;
+            _playing = playing;
         }
 
         // The boost latches per render thread; a rebuilt WasapiOut spins up a
@@ -891,6 +994,7 @@ public sealed class GaplessSink : IDisposable
         public void RearmBoost()
         {
             _boosted = false;
+            _largestRead = 0; // the new output's buffer may differ
             _lastReadTick = 0; // don't count the dead-sink gap as a render stall
         }
 
@@ -908,8 +1012,11 @@ public sealed class GaplessSink : IDisposable
                     {
                         uint taskIndex = 0;
                         var handle = AvSetMmThreadCharacteristics("Pro Audio", ref taskIndex);
-                        DebugLogger.Info(DebugLogger.Category.Playback, "GaplessEngine.RenderBoost",
-                            $"mmcss={(handle != IntPtr.Zero ? "ok" : "failed")}");
+                        // Off this thread like the stall line below: with NOCTIS_VLC_LOG the line is
+                        // an AutoFlush file write, and on a slow data disk (11-29: a saturated HDD
+                        // blocked such writes for 0.3-5 s) it would hold the stream's first fill.
+                        DebugLogger.LogOffThread(DebugLogger.Category.Playback, DebugLogger.Level.Info,
+                            "GaplessEngine.RenderBoost", $"mmcss={(handle != IntPtr.Zero ? "ok" : "failed")}");
                     }
                 }
                 catch { /* boost is best-effort */ }
@@ -933,22 +1040,34 @@ public sealed class GaplessSink : IDisposable
             var gcPause = GC.GetTotalPauseDuration();
             int gen0 = GC.CollectionCount(0), gen1 = GC.CollectionCount(1), gen2 = GC.CollectionCount(2);
             var gapMs = (now - last) * 1000.0 / Stopwatch.Frequency;
+            if (count > _largestRead) _largestRead = count;
             if (last != 0 && gapMs > _thresholdMs)
             {
                 // Logged off this thread: with Developer Mode on the line goes through
                 // DebugLog's lock into CrashJournal's AutoFlush file write, and that time
                 // landed inside the NEXT gap — one stall could log its way into the next.
-                var meta = $"gapMs={gapMs:F1}, gcPauseMs={(gcPause - _lastGcPause).TotalMilliseconds:F1}, " +
-                           $"gcs={gen0 - _lastGen0}/{gen1 - _lastGen1}/{gen2 - _lastGen2}, " +
-                           // A gap while the provider renders zeros (paused, nothing loaded,
-                           // the idle stream after startup) is not heard; say which it was
-                           // (11-03: a startup trim's 120 ms gap read as an audible stall).
-                           $"audible={_audible()}";
-                ThreadPool.QueueUserWorkItem(static m =>
+                // A gap while the provider renders zeros (paused, nothing loaded, the idle
+                // stream after startup) is not heard (11-03: a startup trim's 120 ms gap read
+                // as an audible stall), and one shorter than the queued audio is ridden through.
+                var fmt = WaveFormat;
+                var largestReadMs = (int)((long)_largestRead / Math.Max(1, fmt.Channels) * 1000 / Math.Max(1, fmt.SampleRate));
+                var meta = RenderStallLine(gapMs, (gcPause - _lastGcPause).TotalMilliseconds,
+                    gen0 - _lastGen0, gen1 - _lastGen1, gen2 - _lastGen2, _playing(),
+                    Math.Max(_queuedMs, largestReadMs));
+                var gcInGap = gcPause > _lastGcPause;
+                ThreadPool.QueueUserWorkItem(static s =>
                 {
-                    try { DebugLogger.Warn(DebugLogger.Category.Playback, "GaplessEngine.RenderStall", m); }
+                    try
+                    {
+                        // The last collection's shape, read here and not on the render thread
+                        // (GetGCMemoryInfo allocates): which kind it was, how much it copied, the
+                        // heap it ran on and the latency mode, so a field log tells a blocking gen2
+                        // from an ephemeral one and shows the heap the pause scaled with.
+                        var line = s.gcInGap ? s.meta + ", " + LastGcLine(GC.GetGCMemoryInfo(GCKind.Any), System.Runtime.GCSettings.LatencyMode) : s.meta;
+                        DebugLogger.Warn(DebugLogger.Category.Playback, "GaplessEngine.RenderStall", line);
+                    }
                     catch { /* diagnostic only */ }
-                }, meta, preferLocal: false);
+                }, (meta, gcInGap), preferLocal: false);
             }
             _lastGcPause = gcPause;
             _lastGen0 = gen0; _lastGen1 = gen1; _lastGen2 = gen2;

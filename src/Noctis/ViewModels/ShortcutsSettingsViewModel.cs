@@ -44,12 +44,16 @@ public static class ShortcutKeyFormatter
         if (m.HasFlag(KeyModifiers.Alt)) parts.Add(isMac ? "⌥" : "Alt");
         if (m.HasFlag(KeyModifiers.Shift)) parts.Add(isMac ? "⇧" : "Shift");
         if (m.HasFlag(KeyModifiers.Meta)) parts.Add(isMac ? "⌘" : "Win");
-        parts.Add(KeyName(gesture.Key));
+        parts.Add(KeyName(gesture.Key, isMac));
         return parts;
     }
 
-    public static string KeyName(Key key) => key switch
+    public static string KeyName(Key key, bool isMac = false) => key switch
     {
+        // The Mac keyboard labels these "delete", "delete ⌦" and "return"; its menus show them as symbols.
+        Key.Back when isMac => "⌫",
+        Key.Delete when isMac => "⌦",
+        Key.Return when isMac => "↩",
         Key.Left => "←",
         Key.Right => "→",
         Key.Up => "↑",
@@ -104,6 +108,10 @@ public sealed partial class ShortcutRowViewModel : ObservableObject
     [ObservableProperty] private bool _isDefault = true;
     [ObservableProperty] private string? _conflictMessage;
 
+    /// <summary>False while the action's feature is switched off (Built-in Features): the
+    /// row is hidden, which also keeps Settings search from finding it.</summary>
+    [ObservableProperty] private bool _isAvailable = true;
+
     public bool HasConflict => ConflictMessage is not null;
 
     internal ShortcutRowViewModel(ShortcutsSettingsViewModel owner, ShortcutService service, ShortcutDescriptor descriptor, bool isMac)
@@ -128,6 +136,8 @@ public sealed partial class ShortcutRowViewModel : ObservableObject
 
     internal void Refresh()
     {
+        IsAvailable = !_service.IsDisabled(Action);
+        if (!IsAvailable && IsRecording) CancelRecord();
         var gesture = _service.Get(Action);
         IsUnbound = gesture is null;
         GestureParts = gesture is null ? new[] { Loc.T("Shortcuts.NotSet") } : ShortcutKeyFormatter.Parts(gesture, _isMac);
@@ -214,6 +224,44 @@ public sealed partial class ShortcutRowViewModel : ObservableObject
 }
 
 /// <summary>
+/// A fixed key of the song lists (select all, clear, Delete, Undo / Redo, checkbox mode),
+/// listed read-only under the rebindable actions so the keys can be found (12-05). They are
+/// page keys like the queue's, kept off every rebindable default (ShortcutDefaultsTests).
+/// </summary>
+public sealed class FixedShortcutRow : ObservableObject
+{
+    private readonly string _labelKey;
+
+    public FixedShortcutRow(string labelKey, KeyGesture gesture, bool isMac)
+    {
+        _labelKey = labelKey;
+        GestureParts = ShortcutKeyFormatter.Parts(gesture, isMac);
+    }
+
+    public string Label => Loc.T(_labelKey);
+    public IReadOnlyList<string> GestureParts { get; }
+
+    internal void Relabel() => OnPropertyChanged(nameof(Label));
+
+    /// <summary>The song lists' keys, in the gestures this platform uses.</summary>
+    public static IReadOnlyList<FixedShortcutRow> SongListKeys(bool isMac)
+    {
+        var primary = isMac ? KeyModifiers.Meta : KeyModifiers.Control;
+        return new[]
+        {
+            new FixedShortcutRow("Shortcuts.Fixed.SelectAll", new KeyGesture(Key.A, primary), isMac),
+            new FixedShortcutRow("Shortcuts.Fixed.ClearSelection", new KeyGesture(Key.Escape), isMac),
+            // The Mac "delete" key is Backspace (PlatformHelper.IsDeleteKey).
+            new FixedShortcutRow("Shortcuts.Fixed.Remove", new KeyGesture(isMac ? Key.Back : Key.Delete), isMac),
+            new FixedShortcutRow("Shortcuts.Fixed.Undo", new KeyGesture(Key.Z, primary), isMac),
+            new FixedShortcutRow("Shortcuts.Fixed.Redo",
+                isMac ? new KeyGesture(Key.Z, KeyModifiers.Meta | KeyModifiers.Shift) : new KeyGesture(Key.Y, KeyModifiers.Control), isMac),
+            new FixedShortcutRow("Shortcuts.Fixed.CheckMode", new KeyGesture(Key.Space), isMac),
+        };
+    }
+}
+
+/// <summary>
 /// The Shortcuts tab: every rebindable action grouped for display, backed by the
 /// shared <see cref="ShortcutService"/>.
 /// </summary>
@@ -224,6 +272,9 @@ public sealed partial class ShortcutsSettingsViewModel : ObservableObject
     public ObservableCollection<ShortcutRowViewModel> Rows { get; } = new();
     public IReadOnlyList<ShortcutGroup> Groups { get; }
 
+    /// <summary>The song lists' fixed keys, shown under the groups (read-only).</summary>
+    public IReadOnlyList<FixedShortcutRow> SongListKeys { get; }
+
     public ShortcutsSettingsViewModel(ShortcutService service, bool? isMac = null)
     {
         _service = service;
@@ -231,6 +282,7 @@ public sealed partial class ShortcutsSettingsViewModel : ObservableObject
 
         foreach (var d in ShortcutDefaults.All)
             Rows.Add(new ShortcutRowViewModel(this, service, d, mac));
+        SongListKeys = FixedShortcutRow.SongListKeys(mac);
 
         Groups = Rows
             .GroupBy(r => r.Group)
@@ -245,6 +297,7 @@ public sealed partial class ShortcutsSettingsViewModel : ObservableObject
         {
             foreach (var group in Groups) group.Relabel();
             foreach (var row in Rows) row.Relabel();
+            foreach (var row in SongListKeys) row.Relabel();
         };
     }
 

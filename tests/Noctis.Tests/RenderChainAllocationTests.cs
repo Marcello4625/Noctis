@@ -15,11 +15,13 @@ public class RenderChainAllocationTests
     private readonly ITestOutputHelper _out;
     public RenderChainAllocationTests(ITestOutputHelper output) => _out = output;
 
-    [Fact]
-    public void SteadyStateRenderRead_AllocatesAlmostNothing()
+    [Theory]
+    [InlineData(44100)]
+    [InlineData(48000)] // a 44.1 kHz input converted by the engine's rate stage
+    public void SteadyStateRenderRead_AllocatesAlmostNothing(int sinkRate)
     {
         const int rate = 44100, channels = 2, periodMs = 10;
-        var provider = new GaplessSpliceProvider(rate, channels, startThresholdMs: 200, startFadeMs: 5);
+        var provider = new GaplessSpliceProvider(sinkRate, channels, startThresholdMs: 200, startFadeMs: 5);
         var segment = new GaplessTrackSegment(rate, channels, source: null, capacitySeconds: 30);
         provider.Enqueue(segment);
         var block = new short[rate * channels]; // 1 s of a 441 Hz tone
@@ -30,8 +32,8 @@ public class RenderChainAllocationTests
         ISampleProvider chain = new MuteGateProvider(provider);
         chain = new BeatTapProvider(chain, 100);
         chain = new OutputLevelProvider(chain);
-        var bytes = new SampleToWaveProvider(chain);
-        var buffer = new byte[rate * periodMs / 1000 * channels * 4];
+        var bytes = GaplessSink.ToWaveProvider(chain); // what GaplessSink hands its WasapiOut
+        var buffer = new byte[sinkRate * periodMs / 1000 * channels * 4];
 
         for (int i = 0; i < 100; i++) bytes.Read(buffer, 0, buffer.Length); // warm-up (JIT, first-read state)
         const int reads = 1000; // 10 s of audio
@@ -40,8 +42,8 @@ public class RenderChainAllocationTests
         var perRead = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)reads;
         _out.WriteLine($"render chain: {perRead:F1} bytes allocated per 10 ms read");
 
-        // NAudio's SampleToWaveProvider wraps the buffer in a WaveBuffer per call (~40 B);
-        // anything beyond a few hundred bytes would be the chain itself allocating.
-        Assert.True(perRead < 256, $"render chain allocated {perRead:F1} B per read");
+        // NAudio's SampleToWaveProvider wrapped the buffer in a WaveBuffer per call (~40 B);
+        // the sink's own adapter makes that view once (11-27), so the read is garbage-free.
+        Assert.True(perRead == 0, $"render chain allocated {perRead:F1} B per read");
     }
 }

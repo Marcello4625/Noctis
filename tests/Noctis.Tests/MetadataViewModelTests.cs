@@ -88,6 +88,96 @@ public class MetadataViewModelTests
         Assert.Empty(meta.ClearedYearPaths);
     }
 
+    // ── Version (Discord, coleman 11-19): a per-song field, Mixed like its neighbours ──
+
+    [Fact]
+    public async Task TrackScope_Version_IsSavedTrimmed_AndWrittenToTheFile()
+    {
+        var tracks = Album("Unplugged", "Oasis", 1);
+        using var p = new TestPersistenceService();
+        var meta = new FakeMetadataService();
+        var vm = new MetadataViewModel(tracks[0], meta, new FakeLibraryService { TrackList = tracks.ToList() },
+            p, new FakeAnimatedCoverService());
+        await vm.InitializeAsync();
+        Assert.Equal("", vm.SongVersion);
+
+        vm.SongVersion = "  Acoustic ";
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("Acoustic", tracks[0].Version);
+        Assert.Equal("Track 1", tracks[0].Title);           // the title is left alone
+        Assert.Contains(tracks[0].FilePath, meta.WrittenTagPaths);
+        Assert.Empty(meta.ClearedVersionPaths);
+    }
+
+    [Fact]
+    public async Task TrackScope_EmptyingTheVersion_ClearsItInTheFile()
+    {
+        var tracks = Album("Unplugged", "Oasis", 1);
+        tracks[0].Version = "Acoustic";
+        using var p = new TestPersistenceService();
+        var meta = new FakeMetadataService();
+        var vm = new MetadataViewModel(tracks[0], meta, new FakeLibraryService { TrackList = tracks.ToList() },
+            p, new FakeAnimatedCoverService());
+        await vm.InitializeAsync();
+        Assert.Equal("Acoustic", vm.SongVersion);
+
+        vm.SongVersion = "";
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("", tracks[0].Version);
+        Assert.Equal(new[] { tracks[0].FilePath }, meta.ClearedVersionPaths);
+    }
+
+    [Fact]
+    public async Task MultiSelect_MixedVersion_LoadsBlank_AndAnUnrelatedEditKeepsEachSongsVersion()
+    {
+        var tracks = Album("Unplugged", "Oasis", 2);
+        tracks[0].Version = "Acoustic";
+        tracks[1].Version = "Live";
+        using var p = new TestPersistenceService();
+        var meta = new FakeMetadataService();
+        var vm = new MetadataViewModel(tracks[0], meta, new FakeLibraryService { TrackList = tracks.ToList() }, p,
+            new FakeAnimatedCoverService(), albumScoped: true, albumTracks: tracks.ToList(), multiSelect: true);
+        await vm.InitializeAsync();
+
+        Assert.Equal("", vm.SongVersion);
+        Assert.Equal(Noctis.Localization.Loc.T("Metadata.Mixed"), vm.SongVersionWatermark);
+
+        vm.Comment = "edited";
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("Acoustic", tracks[0].Version);
+        Assert.Equal("Live", tracks[1].Version);
+        Assert.Empty(meta.ClearedVersionPaths);
+    }
+
+    [Fact]
+    public async Task MultiSelect_TypedVersion_FansOut_AndEmptyingASharedOne_ClearsEveryFile()
+    {
+        var tracks = Album("Unplugged", "Oasis", 2);
+        using var p = new TestPersistenceService();
+        var meta = new FakeMetadataService();
+        var vm = new MetadataViewModel(tracks[0], meta, new FakeLibraryService { TrackList = tracks.ToList() }, p,
+            new FakeAnimatedCoverService(), albumScoped: true, albumTracks: tracks.ToList(), multiSelect: true);
+        await vm.InitializeAsync();
+        Assert.Equal("", vm.SongVersionWatermark);   // not mixed: both empty
+
+        vm.SongVersion = "Remastered 2011";
+        await vm.SaveCommand.ExecuteAsync(null);
+        Assert.All(tracks, t => Assert.Equal("Remastered 2011", t.Version));
+
+        var vm2 = new MetadataViewModel(tracks[0], meta, new FakeLibraryService { TrackList = tracks.ToList() }, p,
+            new FakeAnimatedCoverService(), albumScoped: true, albumTracks: tracks.ToList(), multiSelect: true);
+        await vm2.InitializeAsync();
+        Assert.Equal("Remastered 2011", vm2.SongVersion);
+        vm2.SongVersion = "";
+        await vm2.SaveCommand.ExecuteAsync(null);
+
+        Assert.All(tracks, t => Assert.Equal("", t.Version));
+        Assert.Equal(tracks.Select(t => t.FilePath).OrderBy(x => x), meta.ClearedVersionPaths.OrderBy(x => x));
+    }
+
     // ── Album scope: play count ──
 
     [Fact]
@@ -215,10 +305,12 @@ public class MetadataViewModelTests
 
     // A cover write that fails (the playing file LibVLC holds, a read-only file) used to be
     // ignored: the dialog closed as saved and the failed track was stamped with the new
-    // cover's fingerprint, so the old cover came back on its next re-read.
+    // cover's fingerprint, so the old cover came back on its next re-read. Save closes the
+    // window at once now (Discord 11-23); the failure is reported (SaveErrorMessage, shown
+    // in the notice pill) and the failed track keeps its fingerprint.
 
     [Fact]
-    public async Task AddArtwork_FailedWrite_KeepsDialogOpenAndTrackFingerprint()
+    public async Task AddArtwork_FailedWrite_ReportsTheFileAndKeepsTrackFingerprint()
     {
         var tracks = Album("A", "X", 3);
         foreach (var t in tracks) t.ArtworkHash = "OLD";
@@ -233,7 +325,7 @@ public class MetadataViewModelTests
         SetNewArtwork(vm, art);
         await vm.SaveCommand.ExecuteAsync(null);
 
-        Assert.False(closed);
+        Assert.True(closed);
         Assert.Contains(Path.GetFileName(tracks[1].FilePath), vm.SaveErrorMessage);
         Assert.Equal("OLD", tracks[1].ArtworkHash);
         Assert.Equal(TrackArtwork.Fingerprint(art), tracks[0].ArtworkHash);
@@ -241,7 +333,7 @@ public class MetadataViewModelTests
     }
 
     [Fact]
-    public async Task RemoveArtwork_FailedWrite_KeepsDialogOpenAndTrackFingerprint()
+    public async Task RemoveArtwork_FailedWrite_ReportsTheFileAndKeepsTrackFingerprint()
     {
         var tracks = Album("A", "X", 2);
         foreach (var t in tracks) t.ArtworkHash = "OLD";
@@ -255,7 +347,7 @@ public class MetadataViewModelTests
         vm.RemoveArtworkCommand.Execute(null);
         await vm.SaveCommand.ExecuteAsync(null);
 
-        Assert.False(closed);
+        Assert.True(closed);
         Assert.Contains(Path.GetFileName(tracks[0].FilePath), vm.SaveErrorMessage);
         Assert.Equal("OLD", tracks[0].ArtworkHash);
         Assert.Null(tracks[1].ArtworkHash);
@@ -1311,6 +1403,110 @@ public class MetadataViewModelTests
         Assert.True(File.Exists(p.GetAnimatedCoverPath(tracks[0].AlbumId, null, ".mp4")));
     }
 
+    // ── A song moved to another album takes its own loop along (GitHub #287 follow-up) ──
+
+    private static readonly byte[] OwnLoop = Enumerable.Range(0, 1500).Select(i => (byte)(i * 3)).ToArray();
+    private static readonly byte[] OtherLoop = Enumerable.Range(0, 1500).Select(i => (byte)(i * 5 + 1)).ToArray();
+
+    private static async Task MoveOneSongAsync(List<Track> tracks, TestPersistenceService p, IAnimatedCoverService covers, string newAlbum)
+    {
+        var vm = new MetadataViewModel(tracks[0], new FakeMetadataService(), new FakeLibraryService { TrackList = tracks.ToList() },
+            p, covers, albumScoped: false);
+        await vm.InitializeAsync();
+        vm.Album = newAlbum;
+        await vm.SaveCommand.ExecuteAsync(null);
+    }
+
+    [Fact]
+    public async Task SongScope_MovingASongWithItsOwnLoop_TakesTheLoopAlong_NothingLeftUnderTheOldAlbum()
+    {
+        var tracks = Album("Wings of Love", "Erasure", 2);
+        using var p = new TestPersistenceService();
+        p.EnsureAnimatedCoverDir();
+        var covers = new AnimatedCoverService(p);
+        File.WriteAllBytes(p.GetAnimatedCoverPath(tracks[0].AlbumId, null, ".mp4"), OtherLoop);   // the old album's
+        var own = p.GetAnimatedCoverPath(tracks[0].AlbumId, tracks[0].Id, ".mp4");
+        File.WriteAllBytes(own, OwnLoop);                                                          // the song's own
+
+        await MoveOneSongAsync(tracks, p, covers, "Ship of Fools");
+
+        Assert.False(File.Exists(own), "the song's loop stayed under the album it left");
+        var shown = covers.Resolve(tracks[0]);
+        Assert.NotNull(shown);
+        Assert.Equal(OwnLoop, File.ReadAllBytes(shown!));
+        Assert.Equal(OtherLoop, File.ReadAllBytes(p.GetAnimatedCoverPath(tracks[1].AlbumId, null, ".mp4")));
+    }
+
+    [Fact]
+    public async Task SongScope_MovingASongIntoAnAlbumWithItsOwnLoop_KeepsThatAlbumsLoop()
+    {
+        var tracks = Album("Wings of Love", "Erasure", 2);
+        using var p = new TestPersistenceService();
+        p.EnsureAnimatedCoverDir();
+        var covers = new AnimatedCoverService(p);
+        File.WriteAllBytes(p.GetAnimatedCoverPath(tracks[0].AlbumId, null, ".mp4"), OwnLoop);      // the old album's
+        var target = Track.ComputeAlbumId("Erasure", "Ship of Fools");
+        var targetLoop = p.GetAnimatedCoverPath(target, null, ".mp4");
+        File.WriteAllBytes(targetLoop, OtherLoop);                                                 // the new album's
+
+        await MoveOneSongAsync(tracks, p, covers, "Ship of Fools");
+
+        Assert.Equal(target, tracks[0].AlbumId);
+        Assert.Equal(OtherLoop, File.ReadAllBytes(targetLoop));                                    // not overwritten
+        Assert.Equal(targetLoop, covers.Resolve(tracks[0]));
+    }
+
+    [Fact]
+    public async Task SongScope_MovingASongWhoseOwnLoopDiffersFromTheNewAlbums_KeepsItAsItsOwn()
+    {
+        var tracks = Album("Wings of Love", "Erasure", 2);
+        using var p = new TestPersistenceService();
+        p.EnsureAnimatedCoverDir();
+        var covers = new AnimatedCoverService(p);
+        var own = p.GetAnimatedCoverPath(tracks[0].AlbumId, tracks[0].Id, ".mp4");
+        File.WriteAllBytes(own, OwnLoop);
+        var target = Track.ComputeAlbumId("Erasure", "Ship of Fools");
+        File.WriteAllBytes(p.GetAnimatedCoverPath(target, null, ".mp4"), OtherLoop);
+
+        await MoveOneSongAsync(tracks, p, covers, "Ship of Fools");
+
+        Assert.False(File.Exists(own));
+        Assert.Equal(p.GetAnimatedCoverPath(target, tracks[0].Id, ".mp4"), covers.Resolve(tracks[0]));
+        Assert.Equal(OwnLoop, File.ReadAllBytes(covers.Resolve(tracks[0])!));
+    }
+
+    [Fact]
+    public async Task SongScope_TheSameLoopSavedOnEverySong_IsKeptOnce_GitHub287()
+    {
+        // Edit Info of each song › Animated Artwork › pick › Save: every song saved its own
+        // copy of the same bytes (animated_covers/<album>__<song>.mp4), and the album's other
+        // songs showed none. The songs of one album share one file now.
+        var tracks = Album("Mixtape", "Someone", 3);
+        using var p = new TestPersistenceService();
+        var covers = new AnimatedCoverService(p);
+        var src = Path.Combine(Path.GetTempPath(), $"noctis-287-{Guid.NewGuid():N}.mp4");
+        File.WriteAllBytes(src, Enumerable.Range(0, 2048).Select(i => (byte)i).ToArray());
+        try
+        {
+            foreach (var t in tracks)
+            {
+                var vm = new MetadataViewModel(t, new FakeMetadataService(), new FakeLibraryService { TrackList = tracks.ToList() },
+                    p, covers, albumScoped: false);
+                await vm.InitializeAsync();
+                SetNewAnimatedCover(vm, src);
+                await vm.SaveCommand.ExecuteAsync(null);
+            }
+
+            var folder = Path.GetDirectoryName(p.GetAnimatedCoverPath(tracks[0].AlbumId, null, ".mp4"))!;
+            var kept = Assert.Single(Directory.GetFiles(folder, "*.mp4", SearchOption.AllDirectories));
+            Assert.All(tracks, t => Assert.Equal(kept, covers.Resolve(t)));
+        }
+        finally
+        {
+            File.Delete(src);
+        }
+    }
+
     private static MetadataViewModel NewAlbumVm(
         List<Track> tracks, IPersistenceService persistence,
         out FakeMetadataService meta, out FakeLibraryService library)
@@ -1371,6 +1567,14 @@ public class MetadataViewModelTests
         public bool ClearYear(string filePath)
         {
             lock (_gate) ClearedYearPaths.Add(filePath);
+            return true;
+        }
+
+        public List<string> ClearedVersionPaths { get; } = new();
+
+        public bool ClearVersion(string filePath)
+        {
+            lock (_gate) ClearedVersionPaths.Add(filePath);
             return true;
         }
 

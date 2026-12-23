@@ -72,8 +72,28 @@ public class MobileAccountTests
         {
             Probes.Add(serverUrl);
             if (ProbeGate != null) await ProbeGate.Task.WaitAsync(ct);
+            if (ProbeErrors.TryGetValue(serverUrl, out var perUrl)) throw perUrl;
             if (ProbeError != null) throw ProbeError;
             return Fingerprint;
+        }
+
+        /// <summary>The probe's error for one address only (the other port may answer).</summary>
+        public Dictionary<string, Exception> ProbeErrors { get; } = new();
+
+        /// <summary>Addresses whose certificate the platform trusts (a public name behind a proxy).</summary>
+        public HashSet<string> WebTrusted { get; } = new();
+        public List<(string Url, string User, string Password, string Fingerprint)> PublicSignIns { get; } = new();
+
+        public async Task<NoctisProbe> ProbeAsync(string serverUrl, CancellationToken ct = default)
+            => new(await ProbeFingerprintAsync(serverUrl, ct), WebTrusted.Contains(serverUrl));
+
+        public Task SignInAtPublicAddressAsync(string serverUrl, string userName, string password, string seenFingerprint, CancellationToken ct = default)
+        {
+            PublicSignIns.Add((serverUrl, userName, password, seenFingerprint));
+            if (SignInError != null) return Task.FromException(SignInError);
+            Account = SignedInAs(userName) with { ServerUrl = serverUrl, Fingerprint = seenFingerprint, PublicUrl = serverUrl };
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
         }
 
         public Task SignInAsync(string serverUrl, string userName, string password, string confirmedFingerprint, CancellationToken ct = default)
@@ -103,7 +123,7 @@ public class MobileAccountTests
             AvatarPath = null;
             if (removeDownloads) DownloadedIds.Clear();
             // As the service does (NoctisAccountService.SignOutAsync): a final report with nothing running.
-            DownloadProgress?.Invoke(this, new NoctisDownloadProgress(0, 0, 0, DownloadedBytes));
+            DownloadProgress?.Invoke(this, new NoctisDownloadProgress(0, 0, 0, DownloadedBytes, CalledOff: true));
             StateChanged?.Invoke(this, EventArgs.Empty);
             return Task.CompletedTask;
         }
@@ -136,15 +156,68 @@ public class MobileAccountTests
         public void RaiseSyncProgress(NoctisSyncProgress progress) => SyncProgress?.Invoke(this, progress);
 
         public bool IsRemote(Track track) => track.FilePath.StartsWith("noctis-remote://", StringComparison.Ordinal);
+
+        /// <summary>Phone files the sync paired with a desktop song: phone track id -> desktop id.</summary>
+        public Dictionary<Guid, Guid> Links { get; } = new();
+        public Guid? DesktopIdOf(Track track) => IsRemote(track) ? track.Id : Links.TryGetValue(track.Id, out var d) ? d : null;
         public bool IsDownloaded(Track track) => DownloadedIds.Contains(track.Id);
+        /// <summary>When each download was saved (Home's Downloaded rail order); none = unknown.</summary>
+        public Dictionary<Guid, DateTime> DownloadedTimes { get; } = new();
+        public DateTime? DownloadedAt(Track track) =>
+            DownloadedIds.Contains(track.Id) && DownloadedTimes.TryGetValue(track.Id, out var at) ? at : null;
         public long DownloadedBytes => DownloadedIds.Count * 5L * 1024 * 1024;
         public int DownloadedCount => DownloadedIds.Count;
+
+        /// <summary>Thrown by DownloadAsync instead, when set (Wi-Fi only on mobile data…).</summary>
+        public Exception? DownloadError { get; set; }
+
+        /// <summary>Set: DownloadAsync waits for it and lands nothing itself (the test says what landed).</summary>
+        public TaskCompletionSource? DownloadGate { get; set; }
 
         public Task DownloadAsync(IEnumerable<Track> tracks, CancellationToken ct = default)
         {
             var list = tracks.ToList();
             DownloadCalls.Add(list);
+            if (DownloadError != null) return Task.FromException(DownloadError);
+            if (DownloadGate is { } gate) return gate.Task;
             foreach (var t in list) DownloadedIds.Add(t.Id);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>What UnfinishedDownloadsAsync lists (a run the last start left unfinished).</summary>
+        public List<Track> Unfinished { get; } = new();
+        public Task<IReadOnlyList<Track>> UnfinishedDownloadsAsync() => Task.FromResult<IReadOnlyList<Track>>(Unfinished.ToList());
+
+        /// <summary>Wi-Fi only on mobile data (DownloadsWaitForWifiAsync).</summary>
+        public bool WaitsForWifi { get; set; }
+        public Task<bool> DownloadsWaitForWifiAsync() => Task.FromResult(WaitsForWifi);
+
+        /// <summary>Settings › Downloads › Wi-Fi only (DownloadsWifiOnlyAsync).</summary>
+        public bool WifiOnly { get; set; }
+        public Task<bool> DownloadsWifiOnlyAsync() => Task.FromResult(WifiOnly);
+
+        /// <summary>On Wi-Fi (or Ethernet) now (IsOnWifiNow).</summary>
+        public bool IsOnWifiNow { get; set; } = true;
+
+        /// <summary>PauseDownloadsAsync calls; <see cref="OnPause"/> runs in each (a test ends its gated run).</summary>
+        public int PauseCalls { get; private set; }
+        public Action? OnPause { get; set; }
+
+        public Task PauseDownloadsAsync()
+        {
+            PauseCalls++;
+            OnPause?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        /// <summary>CancelDownloadsAsync calls (the download notification's Cancel).</summary>
+        public int CancelCalls { get; private set; }
+
+        public Task CancelDownloadsAsync()
+        {
+            CancelCalls++;
+            // As the service does: a final report with nothing running, called off.
+            DownloadProgress?.Invoke(this, new NoctisDownloadProgress(0, 0, 0, DownloadedBytes, CalledOff: true));
             return Task.CompletedTask;
         }
 
@@ -170,8 +243,16 @@ public class MobileAccountTests
         {
             RemoveAllCalls++;
             DownloadedIds.Clear();
+            // As the service does (NoctisAccountService.RemoveAllDownloadsAsync): a final report with nothing running.
+            DownloadProgress?.Invoke(this, new NoctisDownloadProgress(0, 0, 0, DownloadedBytes, CalledOff: true));
             return Task.CompletedTask;
         }
+
+        /// <summary>Downloaded songs the computer no longer has (shown while their id is downloaded).</summary>
+        public List<Track> NotOnComputer { get; } = new();
+        public bool IsNotOnComputer(Track track) => NotOnComputer.Contains(track) && DownloadedIds.Contains(track.Id);
+        public IReadOnlyList<Track> NotOnComputerTracks => NotOnComputer.Where(t => DownloadedIds.Contains(t.Id)).ToList();
+        public long NotOnComputerBytes => NotOnComputerTracks.Count * 5L * 1024 * 1024;
 
         public string? ResolvePlaybackUri(string filePath) => null;
 
@@ -199,6 +280,47 @@ public class MobileAccountTests
                 return UploadResult;
             }
             finally { IsUploading = false; }
+        }
+
+        // ── The computer's player (Account › Remote) ──
+
+        /// <summary>What the computer's player answers; an exception is thrown instead when set.</summary>
+        public ComputerPlayback Playback { get; set; } = new(null, false, 0, 0, 50, false, ComputerRepeat.Off, null, 0);
+        public Exception? PlaybackError { get; set; }
+        /// <summary>Each ask: whether it wanted Up Next.</summary>
+        public List<bool> PlaybackAsks { get; } = new();
+        public List<ComputerCommand> Commands { get; } = new();
+        public Exception? CommandError { get; set; }
+        public List<Guid> CoverAsks { get; } = new();
+        public string? CoverPath { get; set; }
+        /// <summary>Thrown by the cover fetch instead, when set.</summary>
+        public Exception? CoverError { get; set; }
+
+        private ComputerPlayback Answer(bool withQueue) =>
+            withQueue ? Playback with { UpNext = Playback.UpNext ?? Array.Empty<ComputerTrack>() } : Playback with { UpNext = null, UpNextTotal = 0 };
+
+        /// <summary>When set, asks / presses answer through it (a test holds one in flight).</summary>
+        public Func<bool, Task<ComputerPlayback>>? PlaybackHook { get; set; }
+        public Func<ComputerCommand, Task<ComputerPlayback>>? CommandHook { get; set; }
+
+        public Task<ComputerPlayback> GetComputerPlaybackAsync(bool withQueue, CancellationToken ct = default)
+        {
+            PlaybackAsks.Add(withQueue);
+            if (PlaybackHook is { } hook) return hook(withQueue);
+            return PlaybackError != null ? Task.FromException<ComputerPlayback>(PlaybackError) : Task.FromResult(Answer(withQueue));
+        }
+
+        public Task<ComputerPlayback> ControlComputerAsync(ComputerCommand command, bool withQueue, CancellationToken ct = default)
+        {
+            Commands.Add(command);
+            if (CommandHook is { } hook) return hook(command);
+            return CommandError != null ? Task.FromException<ComputerPlayback>(CommandError) : Task.FromResult(Answer(withQueue));
+        }
+
+        public Task<string?> GetComputerCoverAsync(Guid albumId, CancellationToken ct = default)
+        {
+            CoverAsks.Add(albumId);
+            return CoverError != null ? Task.FromException<string?>(CoverError) : Task.FromResult(CoverPath);
         }
     }
 
@@ -244,9 +366,32 @@ public class MobileAccountTests
     [InlineData("192.168.1.20:70000", null)]
     [InlineData("", null)]
     [InlineData("   ", null)]
+    // Discord 12-10 (Halil): a domain behind an https reverse proxy got ":4747" added and never connected.
+    [InlineData("https://example.com", "https://example.com:443")]
+    [InlineData("https://music.example.com/", "https://music.example.com:443")]
+    [InlineData("music.example.com", "https://music.example.com:443")]
+    [InlineData("https://example.com:4747", "https://example.com:4747")]   // a typed port is kept
+    [InlineData("https://example.com:8443", "https://example.com:8443")]
+    [InlineData("studio-pc", "https://studio-pc:4747")]                    // home-network names: the computer itself
+    [InlineData("https://studio-pc.lan", "https://studio-pc.lan:4747")]
+    [InlineData("https://192.168.1.20", "https://192.168.1.20:4747")]
+    [InlineData("https://203.0.113.7", "https://203.0.113.7:4747")]        // any IP is the computer (a port forward)
     public void NormalizeServerAddress_AcceptsAHostOrAnHttpsRootOnly(string typed, string? expected)
     {
         Assert.Equal(expected, AccountPageViewModel.NormalizeServerAddress(typed));
+    }
+
+    [Theory]
+    [InlineData("https://example.com", "https://example.com:443|https://example.com:4747")]
+    [InlineData("studio-pc.local", "https://studio-pc.local:4747|https://studio-pc.local:443")]
+    [InlineData("192.168.1.20", "https://192.168.1.20:4747")]
+    [InlineData("[fe80::1]", "https://[fe80::1]:4747")]
+    [InlineData("https://example.com:443", "https://example.com:443")]
+    [InlineData("example.com:4747", "https://example.com:4747")]
+    [InlineData("http://example.com", "")]
+    public void WithNoPortTyped_BothUsualPortsAreTried_BestGuessFirst(string typed, string expected)
+    {
+        Assert.Equal(expected, string.Join('|', AccountPageViewModel.ServerAddressCandidates(typed)));
     }
 
     [Fact]
@@ -364,6 +509,146 @@ public class MobileAccountTests
         Assert.False(page.IsBusy);
         Assert.False(page.IsConfirmingFingerprint);                       // a retry re-checks the fingerprint
         Assert.Equal(0, account.Syncs);
+    }
+
+    /// <summary>Discord 12-10 (Halil): "https://example.com" behind a reverse proxy is asked on
+    /// 443 and signs in there.</summary>
+    [Fact]
+    public async Task SignIn_ADomainWithoutAPort_GoesToTheProxyPort()
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount();
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = "https://music.example.com";
+        page.UserName = "owner";
+        page.Password = "pw";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.Equal(new[] { "https://music.example.com:443" }, account.Probes);
+        Assert.True(page.IsConfirmingFingerprint);
+
+        await page.TrustAndSignInCommand.ExecuteAsync(null);
+        Assert.Equal("https://music.example.com:443", Assert.Single(account.SignIns).Url);
+    }
+
+    /// <summary>12-12: a public address whose certificate the phone already trusts for that name
+    /// (the owner's reverse proxy) has no security code on the computer to compare with: the
+    /// sign-in goes straight through, and the address is kept as the account's public one.</summary>
+    [Fact]
+    public async Task SignIn_AtAPublicAddressTheWebVouchesFor_SkipsTheCodeToCompare()
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount();
+        account.WebTrusted.Add("https://music.example.com:443");
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = "https://music.example.com";
+        page.UserName = " owner ";
+        page.Password = "hunter2";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.False(page.IsConfirmingFingerprint);
+        Assert.Empty(account.SignIns);
+        Assert.Equal(("https://music.example.com:443", "owner", "hunter2", Fingerprint), Assert.Single(account.PublicSignIns));
+        Assert.True(page.IsSignedIn);
+        Assert.Equal(string.Empty, page.Password);
+        Assert.Equal(1, account.Syncs);
+        Assert.False(page.HasError);
+        Assert.False(page.IsBusy);
+
+        // A wrong password there is said under the password, and nothing is kept.
+        using var rig2 = MobileFixtures.MakeRig();
+        var wrong = new FakeAccount { SignInError = new NoctisServerException(NoctisErrorKind.BadCredentials, "no") };
+        wrong.WebTrusted.Add("https://music.example.com:443");
+        var page2 = OpenAccount(ShellWith(rig2, wrong));
+        page2.ServerAddress = "music.example.com";
+        page2.UserName = "owner";
+        page2.Password = "nope";
+        await page2.SignInCommand.ExecuteAsync(null);
+        Assert.False(page2.IsSignedIn);
+        Assert.True(page2.HasError);
+        Assert.Equal(AccountField.Credentials, page2.ErrorField);
+        Assert.Equal(0, wrong.Syncs);
+    }
+
+    /// <summary>The computer's own address, or a name the platform does not vouch for: the
+    /// security code is compared as before.</summary>
+    [Fact]
+    public async Task SignIn_AtAnAddressTheWebDoesNotVouchFor_StillComparesTheCode()
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount();
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = "https://music.example.com";
+        page.UserName = "owner";
+        page.Password = "pw";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.True(page.IsConfirmingFingerprint);
+        Assert.Empty(account.PublicSignIns);
+        Assert.False(page.IsSignedIn);
+    }
+
+    /// <summary>A domain forwarded straight to the computer (no proxy): nothing on 443, so the
+    /// server's own port is tried and the address that answered is the one signed in to.</summary>
+    [Theory]
+    [InlineData(NoctisErrorKind.Unreachable)]
+    [InlineData(NoctisErrorKind.NotNoctis)]
+    public async Task SignIn_ADomainWithoutAPort_FallsBackToTheServersPort(NoctisErrorKind onProxyPort)
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount();
+        account.ProbeErrors["https://home.example.com:443"] = new NoctisServerException(onProxyPort, "no");
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = "home.example.com";
+        page.UserName = "owner";
+        page.Password = "pw";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.Equal(new[] { "https://home.example.com:443", "https://home.example.com:4747" }, account.Probes);
+        Assert.False(page.HasError);
+        Assert.True(page.IsConfirmingFingerprint);
+        Assert.Equal("https://home.example.com:4747", page.ServerAddress);
+
+        await page.TrustAndSignInCommand.ExecuteAsync(null);
+        Assert.Equal("https://home.example.com:4747", Assert.Single(account.SignIns).Url);
+    }
+
+    [Fact]
+    public async Task SignIn_NeitherPortAnswers_SaysSoOnce_AboutTheBestGuess()
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount();
+        account.ProbeErrors["https://home.example.com:443"] = new NoctisServerException(NoctisErrorKind.Unreachable, "no");
+        account.ProbeErrors["https://home.example.com:4747"] = new NoctisServerException(NoctisErrorKind.NotNoctis, "no");
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = "home.example.com";
+        page.UserName = "owner";
+        page.Password = "pw";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, account.Probes.Count);
+        Assert.Equal(AccountPageViewModel.Describe(NoctisErrorKind.Unreachable, signedIn: false), page.ErrorText);
+        Assert.False(page.IsConfirmingFingerprint);
+        Assert.False(page.IsBusy);
+    }
+
+    /// <summary>A typed port, an IP address, or an error that is not about the port: one try.</summary>
+    [Theory]
+    [InlineData("https://home.example.com:443", NoctisErrorKind.Unreachable)]
+    [InlineData("192.168.1.20", NoctisErrorKind.Unreachable)]
+    [InlineData("home.example.com", NoctisErrorKind.UnknownHost)]
+    public async Task SignIn_NoSecondPort_WhenThePortWasTyped_OrIsNotTheProblem(string typed, NoctisErrorKind kind)
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount { ProbeError = new NoctisServerException(kind, "no") };
+        var page = OpenAccount(ShellWith(rig, account));
+        page.ServerAddress = typed;
+        page.UserName = "owner";
+        page.Password = "pw";
+        await page.SignInCommand.ExecuteAsync(null);
+
+        Assert.Single(account.Probes);
+        Assert.True(page.HasError);
     }
 
     [Fact]
@@ -820,7 +1105,7 @@ public class MobileAccountTests
         Assert.Equal("Downloads finished · 77 missing on your computer", page.DownloadText);
 
         account.RaiseDownloadProgress(new NoctisDownloadProgress(3, 1, 3, 0, Missing: 2));
-        Assert.Equal("Downloading 1 of 4 · 2 missing on your computer · 1 failed", page.DownloadText);
+        Assert.Equal("Downloading 1 of 7 · 2 missing on your computer · 1 failed", page.DownloadText);   // the failed stay in the total
         Assert.Equal("This song's file is missing on your computer.", AccountPageViewModel.Describe(NoctisErrorKind.FileMissing, true));
     }
 
@@ -985,14 +1270,15 @@ public class MobileAccountTests
         var row = MobileFixtures.Named<Button>(page, "SendSongsButton");
         Assert.True(row.IsEffectivelyVisible);
         Assert.True(row.IsEnabled);
-        Assert.Equal("Send to computer", MobileFixtures.Named<TextBlock>(page, "SendSongsLabel").Text);   // the tile's short label
+        Assert.False(MobileFixtures.Named<Avalonia.Controls.Control>(page, "StopSendingIcon").IsVisible);   // icon only: the send arrow
         Assert.Equal("Send phone songs to computer", Avalonia.Automation.AutomationProperties.GetName(row));
         Assert.False(MobileFixtures.Named<TextBlock>(page, "UploadLabel").IsEffectivelyVisible);   // no status yet
 
         account.UploadGate = new TaskCompletionSource();
         row.Command!.Execute(null);
         window.UpdateLayout();
-        Assert.Equal("Stop sending", MobileFixtures.Named<TextBlock>(page, "SendSongsLabel").Text);
+        Assert.True(MobileFixtures.Named<Avalonia.Controls.Control>(page, "StopSendingIcon").IsVisible);
+        Assert.Equal("Stop sending", Avalonia.Automation.AutomationProperties.GetName(row));
         var status = MobileFixtures.Named<TextBlock>(page, "UploadLabel");
         Assert.True(status.IsEffectivelyVisible);
         Assert.Equal("Sending 3 of 40", status.Text);
@@ -1017,6 +1303,80 @@ public class MobileAccountTests
         await page.ConfirmRemoveDownloadsCommand.ExecuteAsync(null);
         Assert.False(page.CanRemoveDownloads);                             // nothing left
         Assert.Equal(string.Empty, page.DownloadText);                     // not "Downloads finished" over none
+    }
+
+    /// <summary>Downloads whose song the computer no longer has: a row under Downloaded ("No longer on
+    /// your computer", hidden with none) opens their list; each row's Remove deletes that one, Remove
+    /// All asks first (red) and then deletes the rest; the row follows.</summary>
+    [Fact]
+    public async Task NotOnComputer_RowOpensTheList_RemoveAndRemoveAll()
+    {
+        var a = RemoteSong("A");
+        var b = RemoteSong("B");
+        var c = RemoteSong("C");
+        using var rig = MobileFixtures.MakeRig(new[] { a, b, c });
+        var account = new FakeAccount { Account = FakeAccount.SignedInAs() };
+        foreach (var t in new[] { a, b, c }) account.DownloadedIds.Add(t.Id);
+        var shell = ShellWith(rig, account);
+        var page = OpenAccount(shell);
+        Assert.False(page.HasNotOnComputer);
+
+        account.NotOnComputer.AddRange(new[] { a, b });
+        account.RaiseStateChanged();
+        Assert.True(page.HasNotOnComputer);
+        Assert.Equal("2 songs · 10 MB", page.NotOnComputerValue);
+        Assert.Equal("No longer on your computer: 2 songs · 10 MB", page.NotOnComputerText);
+
+        page.OpenNotOnComputerCommand.Execute(null);
+        var list = Assert.IsType<SongListPageViewModel>(shell.CurrentPage);
+        Assert.Equal("No longer on your computer", list.Title);
+        Assert.True(list.CanRemoveSongs);
+        Assert.Equal(new[] { a, b }, list.Songs);
+
+        await list.RemoveSongCommand.ExecuteAsync(a);
+        Assert.Equal(new[] { a }, Assert.Single(account.RemoveCalls));
+        Assert.Equal(new[] { b }, list.Songs);
+
+        list.AskRemoveAllCommand.Execute(null);
+        var prompt = Assert.IsType<PromptViewModel>(shell.Prompt);
+        Assert.Equal("Remove these songs?", prompt.Title);
+        Assert.Equal("This removes 1 song from this phone. Your computer no longer has them, so they can't be downloaded again.", prompt.Message);
+        Assert.Single(account.RemoveCalls);                                // nothing removed before the answer
+        var remove = Assert.Single(prompt.Actions);
+        Assert.True(remove.IsDestructive);
+        await remove.RunCommand.ExecuteAsync(null);
+        Assert.Equal(new[] { b }, account.RemoveCalls[1]);
+        Assert.Empty(list.Songs);
+        Assert.True(account.IsDownloaded(c));                               // an ordinary download stays
+
+        account.RaiseStateChanged();
+        Assert.False(page.HasNotOnComputer);
+    }
+
+    /// <summary>Other lists offer neither Remove nor Remove All.</summary>
+    [Fact]
+    public void OtherSongLists_OfferNoRemove()
+    {
+        using var rig = MobileFixtures.MakeRig(new[] { RemoteSong("A") });
+        var list = new SongListPageViewModel(rig.Shell, "Nav.Songs", () => rig.Shell.Library.Songs);
+        Assert.False(list.CanRemoveSongs);
+    }
+
+    /// <summary>Sign out with downloads on the phone says they stay (they play on).</summary>
+    [Fact]
+    public async Task SignOutQuestion_SaysKeptDownloadsStay()
+    {
+        using var rig = MobileFixtures.MakeRig();
+        var account = new FakeAccount { Account = FakeAccount.SignedInAs() };
+        var shell = ShellWith(rig, account);
+        var page = OpenAccount(shell);
+        page.AskSignOutCommand.Execute(null);
+        Assert.Equal("Its songs leave this phone's library. You can sign in again any time.", Assert.IsType<PromptViewModel>(shell.Prompt).Message);
+        page.CancelSignOutCommand.Execute(null);
+
+        await page.DownloadAllCommand.ExecuteAsync(null);
+        page.AskSignOutCommand.Execute(null);
+        Assert.StartsWith("Its songs leave this phone's library, except downloaded ones", Assert.IsType<PromptViewModel>(shell.Prompt).Message);
     }
 
     /// <summary>Settings' profile card said "Synced 5 min ago" for as long as the sheet stayed

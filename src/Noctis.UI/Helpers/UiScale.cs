@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using Noctis.Controls;
@@ -110,6 +112,8 @@ public static class UiScale
         {
             _installed = true;
             TemplatedControl.TemplateAppliedEvent.AddClassHandler<Window>(OnWindowTemplateApplied);
+            TemplatedControl.TemplateAppliedEvent.AddClassHandler<OverlayPopupHost>(OnPopupHostTemplateApplied);
+            TemplatedControl.TemplateAppliedEvent.AddClassHandler<PopupRoot>(OnPopupHostTemplateApplied);
         }
         UpdatePopupStyle();
     }
@@ -147,6 +151,27 @@ public static class UiScale
         return Math.Round(Math.Max(eff, floor), 2);
     }
 
+    /// <summary>
+    /// Where a window goes, and the client size it gets, so its whole frame (the client area plus
+    /// <paramref name="frameExtra"/>, the title bar and borders, in DIPs) lies inside
+    /// <paramref name="workingArea"/> (pixels, at <paramref name="scaling"/>): moved back first,
+    /// made smaller only when it cannot fit. Interface Size 200% doubled the minimum and the
+    /// window grew right and down from where it stood, off its screen (GitHub #145).
+    /// </summary>
+    public static (PixelPoint Position, Size ClientSize) FitInWorkingArea(PixelPoint position, Size clientSize,
+        Size frameExtra, double scaling, PixelRect workingArea)
+    {
+        if (!(scaling > 0) || workingArea.Width <= 0 || workingArea.Height <= 0) return (position, clientSize);
+        var width = Math.Max(1, Math.Min(clientSize.Width, workingArea.Width / scaling - frameExtra.Width));
+        var height = Math.Max(1, Math.Min(clientSize.Height, workingArea.Height / scaling - frameExtra.Height));
+        // Hair of tolerance: 1200 x 1.5 is 1800 px, not 1801.
+        var frameWidth = (int)Math.Ceiling((width + frameExtra.Width) * scaling - 1e-6);
+        var frameHeight = (int)Math.Ceiling((height + frameExtra.Height) * scaling - 1e-6);
+        var x = Math.Max(workingArea.X, Math.Min(position.X, workingArea.Right - frameWidth));
+        var y = Math.Max(workingArea.Y, Math.Min(position.Y, workingArea.Bottom - frameHeight));
+        return (new PixelPoint(x, y), new Size(width, height));
+    }
+
     private static void OnWindowTemplateApplied(Window window, TemplateAppliedEventArgs e)
     {
         if (GetExclude(window)) return;
@@ -163,6 +188,24 @@ public static class UiScale
         host.Child = presenter;
         decorator.Child = host;
         Hosts.Add(new WeakReference<UiScaleHost>(host));
+    }
+
+    /// <summary>
+    /// Splices a <see cref="PopupScaleFit"/> between a popup host's LayoutTransformControl (the
+    /// Fluent OverlayPopupHost / PopupRoot templates: LayoutTransformControl &gt; content) and its
+    /// content, once, when the template is applied. A template of another shape is left alone.
+    /// </summary>
+    private static void OnPopupHostTemplateApplied(TemplatedControl host, TemplateAppliedEventArgs e)
+    {
+        if (host.GetVisualChildren().OfType<LayoutTransformControl>().FirstOrDefault() is not { } scaler
+            || scaler.Child is not { } content || content is PopupScaleFit)
+            return;
+        scaler.Child = null;
+        // The LayoutTransformControl gave its child the scale as a RenderTransform; the fit
+        // takes it over (Child changed), the content must not keep a second copy.
+        content.ClearValue(Visual.RenderTransformProperty);
+        content.ClearValue(Visual.RenderTransformOriginProperty);
+        scaler.Child = new PopupScaleFit { Child = content };
     }
 
     /// <summary>
@@ -215,4 +258,59 @@ public static class UiScale
             },
         });
     }
+}
+
+/// <summary>
+/// Keeps a scaled popup's content inside the host that clips it (Discord 11-29: the tooltip's
+/// right and bottom edge sliced at Interface Size 125 / 150 / 163 %; menus and flyouts too).
+///
+/// The popup host is its content's size times the scale, rounded up to whole pixels. Its
+/// LayoutTransformControl arranges the content at that size divided by the scale, which is off
+/// the layout-rounding grid (146 / 1.5 = 97.33), and layout rounding then rounded the content
+/// UP to the next whole unit (98): scaled, it came out up to one unit times the scale larger
+/// than the host. This decorator takes the LayoutTransformControl's arrange unrounded and hands
+/// its content the largest on-grid size within it (97), never less than the content measured:
+/// the content still fills its host (a drop-down as wide as its box, a popup with a set size)
+/// and never overshoots it. Without a transform (100 %) the host size is already on the grid,
+/// so the content gets exactly what it got before.
+/// </summary>
+internal sealed class PopupScaleFit : Decorator
+{
+    public PopupScaleFit()
+    {
+        // Its own arrange stays as the LayoutTransformControl gave it; the snap happens below.
+        UseLayoutRounding = false;
+    }
+
+    /// <summary>UseLayoutRounding is inherited: off here, it went off for the whole popup, so a
+    /// tooltip's text kept a fractional width (41.74), the popup window came out a pixel short and
+    /// the text wrapped its last letters out of sight ("Shuffl", "Repeat:" in the mini player's
+    /// menu, 12-10, logged live). It also kept the snap in ArrangeOverride from ever running. The
+    /// content keeps the app's rounding.</summary>
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == ChildProperty && change.NewValue is Layoutable child)
+            child.UseLayoutRounding = true;
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        if (Child is not { } child) return finalSize;
+        var size = finalSize;
+        if (child.UseLayoutRounding)
+        {
+            var scale = Avalonia.Layout.LayoutHelper.GetLayoutScale(child);
+            size = new Size(
+                Math.Max(Floor(finalSize.Width, scale), child.DesiredSize.Width),
+                Math.Max(Floor(finalSize.Height, scale), child.DesiredSize.Height));
+        }
+        child.Arrange(new Rect(size));
+        return finalSize;
+    }
+
+    /// <summary>The largest value on the 1/<paramref name="scale"/> grid at or under
+    /// <paramref name="value"/> (a hair of tolerance so 97.0000001 stays 97).</summary>
+    internal static double Floor(double value, double scale) =>
+        double.IsFinite(value) && scale > 0 ? Math.Floor(value * scale + 1e-6) / scale : value;
 }

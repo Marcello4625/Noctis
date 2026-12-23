@@ -27,6 +27,11 @@ public sealed partial class ShellViewModel : ObservableObject
         Player.PropertyChanged += OnPlayerChanged;
         Player.PlayRecorded += OnPlayRecorded;
         Player.PlayCountThresholdPercent = () => PlayCountThresholdPercent;
+        // A finished scan may have brought or taken sidecars: lyrics are looked up afresh.
+        Library.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(LibraryViewModel.IsScanning) && !Library.IsScanning) Lyrics.ForgetLookups();
+        };
         Search = new SearchPageViewModel(this);
     }
 
@@ -93,6 +98,8 @@ public sealed partial class ShellViewModel : ObservableObject
             try { Account?.DecidePlay(track, verdict); }
             catch (Exception ex) { DebugLog.Write("Account", $"Marking a desktop play failed: {ex.Message}"); }
         };
+        // The computer's "Don't scrobble" list, as the last sync brought it, holds for plays the phone sends itself.
+        scrobbler.ComputerExcluded ??= () => Account?.ComputerScrobbling?.Excluded;
         _ = scrobbler.EnsureLoadedAsync();
     }
 
@@ -106,9 +113,22 @@ public sealed partial class ShellViewModel : ObservableObject
     /// typed sign-in.</summary>
     public IQrScanner? QrScanner { get; init; }
 
+    /// <summary>Notifications, asked at run time on Android 13 and later (GitHub #316); null in tests
+    /// unless injected, and below Android 13 nothing is asked.</summary>
+    public INotificationPermission? NotificationPermission { get; set; }
+
+    private NotificationsViewModel? _notifications;
+
+    /// <summary>The start's note on notifications and Settings › Downloads › Notifications.</summary>
+    public NotificationsViewModel Notifications => _notifications ??= new NotificationsViewModel(this);
+
     /// <summary>The album page's description paragraph (Last.fm on Android); null in tests unless
     /// injected, and the paragraph then stays hidden.</summary>
     public IAlbumDescriptionSource? AlbumDescriptions { get; init; }
+
+    /// <summary>The artist page's biography paragraph (Last.fm on Android, the album description's
+    /// twin); null in tests unless injected, and the paragraph then stays hidden.</summary>
+    public IArtistBiographySource? ArtistBiographies { get; init; }
 
     /// <summary>The connected Last.fm account's charts for Home's From Your Last.fm and Discover
     /// on Last.fm (GitHub #177); null in tests unless injected, and both sections then stay hidden.</summary>
@@ -155,6 +175,9 @@ public sealed partial class ShellViewModel : ObservableObject
             value.SyncProgress += OnAccountSyncProgress;
             _profileAvatarPath = AccountAvatarPath();
             _downloadedCount = value.DownloadedCount;
+            _signedIn = value.IsSignedIn ? 1 : 0;
+            Library.Account = value;   // the Library's source choice (On This Phone / From Computer)
+            Library.NotifyAccountChanged();
         }
     }
     private readonly INoctisAccountService? _account;
@@ -177,7 +200,18 @@ public sealed partial class ShellViewModel : ObservableObject
         if (_account is not { } account) return;
         var downloaded = account.DownloadedCount;
         if (Interlocked.Exchange(ref _downloadedCount, downloaded) != downloaded) Marshal(Library.NotifyDownloadsChanged);
+        var signedIn = account.IsSignedIn ? 1 : 0;
+        if (Interlocked.Exchange(ref _signedIn, signedIn) != signedIn)
+            Marshal(() =>
+            {
+                Library.NotifyAccountChanged();
+                OnPropertyChanged(nameof(ShowsHomeRemote));
+            });
     }
+
+    // Signed in (1) or not, as last seen: the Library's source button shows only signed in (or
+    // while the computer's songs are still listed), and StateChanged fires on every download step.
+    private int _signedIn;
 
     /// <summary>
     /// A sync writes the desktop's playlists straight into playlists.json and sign-out drops them,
@@ -189,11 +223,38 @@ public sealed partial class ShellViewModel : ObservableObject
 
     public bool HasAccount => Account != null;
 
+    /// <summary>The system notification for downloads from the computer (Android); null in tests
+    /// unless injected, and the in-app progress still shows.</summary>
+    public IDownloadNotifier? DownloadNotifier { get; init; }
+
+    /// <summary>Keeps the process running while downloads run in the background (Android); null in
+    /// tests unless injected, and downloads then run only while the process does.</summary>
+    public IDownloadKeeper? DownloadKeeper { get; init; }
+
+    /// <summary>Runs the app again for downloads left waiting, even in the background (Android: a
+    /// JobScheduler job); null in tests unless injected, and they then wait for the app in front.</summary>
+    public IDownloadWakeup? DownloadWakeup { get; init; }
+
+    private DownloadActivity? _downloads;
+
+    /// <summary>Where the downloads from the computer stand (album page row, Account page,
+    /// notification); null without an account. Made on first use, after the host's init values.</summary>
+    public DownloadActivity? Downloads => _account == null ? null
+        : _downloads ??= new DownloadActivity(_account, Marshal, DownloadNotifier, DownloadKeeper, DownloadWakeup)
+        {
+            IsInFront = () => !IsSuspended,
+            ResumeAfterSync = ResumeForWakeupAsync,
+        };
+
     /// <summary>Hops account events, which arrive on any thread, to the UI thread; tests pass a direct call.</summary>
     public Action<Action> Marshal { get; init; } = a => Avalonia.Threading.Dispatcher.UIThread.Post(a);
 
     /// <summary>The sync started by <see cref="InitializeAsync"/> when signed in; tests await it.</summary>
     internal Task StartupSync { get; private set; } = Task.CompletedTask;
+
+    /// <summary>The start's resume of unfinished downloads (done at once when signed out), set by
+    /// <see cref="InitializeAsync"/>: a wakeup run in a process the job started waits for it.</summary>
+    private readonly TaskCompletionSource<Task> _startupResume = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Pages pushed over the active tab's root, oldest first. A tab switch clears it.</summary>
     public ObservableCollection<MobilePage> Pages { get; } = new();
@@ -236,7 +297,7 @@ public sealed partial class ShellViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsHomeSelected), nameof(IsFavoritesSelected), nameof(IsLibrarySelected), nameof(IsSearchSelected),
-        nameof(IsPlaylistsSelected), nameof(IsHomeRootVisible), nameof(IsFavoritesRootVisible), nameof(IsLibraryRootVisible),
+        nameof(IsPlaylistsSelected), nameof(IsSongsSelected), nameof(IsAlbumsSelected), nameof(IsArtistsSelected), nameof(IsHomeRootVisible), nameof(IsFavoritesRootVisible), nameof(IsLibraryRootVisible),
         nameof(IsSearchRootVisible), nameof(IsPlaylistsRootVisible))]
     private MobileTab _selectedTab = MobileTab.Home;
 
@@ -385,7 +446,17 @@ public sealed partial class ShellViewModel : ObservableObject
         _lastFm?.Relabel();
         _playlistsRoot?.Relabel();
         _favoritesRoot?.Relabel();
+        _songsRoot?.Relabel();
+        _albumsRoot?.Relabel();
+        _artistsRoot?.Relabel();
+        _notifications?.Relabel();
         foreach (var page in Pages) page.Relabel();
+        OnPropertyChanged(nameof(SongRowMarkLabel)); // Settings › Show in Song Rows kept the old language
+        OnPropertyChanged(nameof(QueueHistoryToggleText));
+        OnPropertyChanged(nameof(IsRightToLeft));
+        OnPropertyChanged(nameof(FlowDirection));
+        OnPropertyChanged(nameof(TopSafePadding));
+        OnPropertyChanged(nameof(BottomSafePadding));
     }
 
     public bool IsHomeSelected => SelectedTab == MobileTab.Home;
@@ -393,6 +464,9 @@ public sealed partial class ShellViewModel : ObservableObject
     public bool IsLibrarySelected => SelectedTab == MobileTab.Library;
     public bool IsSearchSelected => SelectedTab == MobileTab.Search;
     public bool IsPlaylistsSelected => SelectedTab == MobileTab.Playlists;
+    public bool IsSongsSelected => SelectedTab == MobileTab.Songs;
+    public bool IsAlbumsSelected => SelectedTab == MobileTab.Albums;
+    public bool IsArtistsSelected => SelectedTab == MobileTab.Artists;
 
     public bool HasPage => CurrentPage != null;
     public bool IsHomeRootVisible => IsHomeSelected && !HasPage;
@@ -403,20 +477,115 @@ public sealed partial class ShellViewModel : ObservableObject
 
     private PlaylistListPageViewModel? _playlistsRoot;
     private SongListPageViewModel? _favoritesRoot;
+    private SongListPageViewModel? _songsRoot;
+    private AlbumGridPageViewModel? _albumsRoot;
+    private ArtistListPageViewModel? _artistsRoot;
 
-    /// <summary>The Playlists tab's root: the playlist list, embedded under the tab's own title.
-    /// Made on first use; it re-reads on every library refresh.</summary>
-    public PlaylistListPageViewModel PlaylistsRoot =>
-        _playlistsRoot ??= new PlaylistListPageViewModel(this) { IsEmbedded = true };
+    // Every tab's root is made on first use while its tab is on the bar and null otherwise: a root
+    // re-reads on every library refresh, so a tab taken off the bar closes and drops its root
+    // (OnBarTabsChanged) and a bar without it builds and refreshes none.
+
+    /// <summary>The Playlists tab's root: the playlist list, embedded under the tab's own title.</summary>
+    public PlaylistListPageViewModel? PlaylistsRoot => _playlistsRoot ??= HasTab(MobileTab.Playlists)
+        ? new PlaylistListPageViewModel(this) { IsEmbedded = true }
+        : null;
 
     /// <summary>The Favorites tab's root: the favourite songs, embedded under the tab's title.</summary>
-    public SongListPageViewModel FavoritesRoot =>
-        _favoritesRoot ??= new SongListPageViewModel(this, "Nav.Favorites", Library.Favourites) { IsEmbedded = true, OffersFavouritesFilter = false };
+    public SongListPageViewModel? FavoritesRoot => _favoritesRoot ??= HasTab(MobileTab.Favorites)
+        ? new SongListPageViewModel(this, "Nav.Favorites", Library.Favourites, sortKey: "Nav.Favorites") { IsEmbedded = true, OffersFavouritesFilter = false }
+        : null;
+
+    /// <summary>The Songs tab's root: every song, embedded under the tab's title (the Library row's page).</summary>
+    public SongListPageViewModel? SongsRoot => _songsRoot ??= HasTab(MobileTab.Songs)
+        ? new SongListPageViewModel(this, "Nav.Songs", Library.SourceSongs, sortKey: "Nav.Songs") { IsEmbedded = true }
+        : null;
+
+    /// <summary>The Albums tab's root: the album grid, embedded under the tab's title.</summary>
+    public AlbumGridPageViewModel? AlbumsRoot => _albumsRoot ??= HasTab(MobileTab.Albums)
+        ? new AlbumGridPageViewModel(this) { IsEmbedded = true }
+        : null;
+
+    /// <summary>The Artists tab's root: the artist circles, embedded under the tab's title.</summary>
+    public ArtistListPageViewModel? ArtistsRoot => _artistsRoot ??= HasTab(MobileTab.Artists)
+        ? new ArtistListPageViewModel(this) { IsEmbedded = true }
+        : null;
+
+    /// <summary>Settings › Tab Bar: the tabs on the bottom bar, in order (TabBarTabs). Set through
+    /// <see cref="SetBarTabs"/>; the bar, its pill and the roots follow at once.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StartTab), nameof(HasSearchTab))]
+    private IReadOnlyList<MobileTab> _barTabs = TabBarTabs.Defaults;
+
+    public bool HasTab(MobileTab tab) => BarTabs.Contains(tab);
+
+    /// <summary>Search is on the bar: the folded bar's round Search button stands only then.</summary>
+    public bool HasSearchTab => HasTab(MobileTab.Search);
+
+    /// <summary>Where Back from another tab returns: Home while it is on the bar, else the first tab.</summary>
+    public MobileTab StartTab => HasTab(MobileTab.Home) ? MobileTab.Home : BarTabs[0];
+
+    /// <summary>Puts <paramref name="tabs"/> on the bar (normalized: TabBarTabs.Normalize) and saves it.</summary>
+    public void SetBarTabs(IEnumerable<MobileTab> tabs)
+    {
+        var next = TabBarTabs.Normalize(tabs);
+        if (next.SequenceEqual(BarTabs)) return;
+        BarTabs = next;
+    }
+
+    partial void OnBarTabsChanged(IReadOnlyList<MobileTab> value)
+    {
+        Drop(ref _playlistsRoot, MobileTab.Playlists);
+        Drop(ref _favoritesRoot, MobileTab.Favorites);
+        Drop(ref _songsRoot, MobileTab.Songs);
+        Drop(ref _albumsRoot, MobileTab.Albums);
+        Drop(ref _artistsRoot, MobileTab.Artists);
+        OnPropertyChanged(nameof(PlaylistsRoot));
+        OnPropertyChanged(nameof(FavoritesRoot));
+        OnPropertyChanged(nameof(SongsRoot));
+        OnPropertyChanged(nameof(AlbumsRoot));
+        OnPropertyChanged(nameof(ArtistsRoot));
+        // The tab shown left the bar: its root goes, the start tab's comes (the pages pushed over
+        // it, and a sheet such as Settings, stay where they are).
+        if (!value.Contains(SelectedTab)) SelectedTab = StartTab;
+        SavePlayerBarSettings(nameof(BarTabs));
+
+        void Drop<T>(ref T? root, MobileTab tab) where T : MobilePage
+        {
+            if (root == null || value.Contains(tab)) return;
+            root.OnClosed();
+            root = null;
+        }
+    }
 
     // The sides too: in landscape the 3-button navigation bar or a side cutout sits left or
-    // right, and without them the content drew under it.
-    public Thickness TopSafePadding => new(SafeArea.Left, SafeArea.Top, SafeArea.Right, 0);
-    public Thickness BottomSafePadding => new(SafeArea.Left, 0, SafeArea.Right, SafeArea.Bottom);
+    // right, and without them the content drew under it. The insets are the screen's own sides:
+    // under a right-to-left layout a margin's Left is the screen's right, so they swap.
+    public Thickness TopSafePadding => IsRightToLeft
+        ? new(SafeArea.Right, SafeArea.Top, SafeArea.Left, 0)
+        : new(SafeArea.Left, SafeArea.Top, SafeArea.Right, 0);
+    public Thickness BottomSafePadding => IsRightToLeft
+        ? new(SafeArea.Right, 0, SafeArea.Left, SafeArea.Bottom)
+        : new(SafeArea.Left, 0, SafeArea.Right, SafeArea.Bottom);
+
+    /// <summary>
+    /// The phone reads right to left when the strings it shows are a right-to-left language
+    /// (Arabic): the setting, or the phone's own language when it ships, as <see cref="Loc.Resolve"/>
+    /// picks it. A Hebrew phone shows the English strings, so it stays left to right. The shell
+    /// sets it at its root (ShellView), so every page, sheet and menu mirrors with it, live on a
+    /// language change (<see cref="Relabel"/>); what must not mirror (media transport, times)
+    /// sets LeftToRight itself. The desktop is not touched.
+    /// </summary>
+    public bool IsRightToLeft => IsRightToLeftLanguage(Loc.Instance.Culture.Name);
+
+    public Avalonia.Media.FlowDirection FlowDirection =>
+        IsRightToLeft ? Avalonia.Media.FlowDirection.RightToLeft : Avalonia.Media.FlowDirection.LeftToRight;
+
+    /// <summary>Whether the translation <paramref name="cultureName"/> resolves to is written right to left.</summary>
+    internal static bool IsRightToLeftLanguage(string cultureName)
+    {
+        try { return System.Globalization.CultureInfo.GetCultureInfo(Loc.Resolve(cultureName)).TextInfo.IsRightToLeft; }
+        catch (System.Globalization.CultureNotFoundException) { return false; }
+    }
 
     /// <summary>The floating pill: whenever a track is loaded and Now Playing is not covering it;
     /// a song list's Select mode puts its action bar in the pill's place.</summary>
@@ -490,17 +659,94 @@ public sealed partial class ShellViewModel : ObservableObject
         if (value) UnfoldTabBar();
     }
 
+    // Whether the player had a song when the mini bar's visibility was last raised for it.
+    private bool _miniBarHadTrack;
+
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
         OnPlayerChangedForPickUp(e);
-        if (e.PropertyName is nameof(NowPlayingViewModel.HasTrack) or nameof(NowPlayingViewModel.CurrentTrack))
+        // Only when the player gains or loses its song: every Next and Previous raised these with
+        // the same values, and the shell re-ran its chrome layout for them in the button's press
+        // (Duckyvictus 11-26, "next and previous ... lag and stutter when switching between songs";
+        // 4.9 of a skip's 12.7 ms headless on a 6,072-song queue). The other inputs (Now Playing
+        // open, selecting, the tab bar folded) raise these themselves.
+        if (e.PropertyName is nameof(NowPlayingViewModel.HasTrack) or nameof(NowPlayingViewModel.CurrentTrack)
+            && Player.HasTrack != _miniBarHadTrack)
         {
+            _miniBarHadTrack = Player.HasTrack;
             OnPropertyChanged(nameof(IsMiniBarVisible));
             OnPropertyChanged(nameof(IsMiniBarExpandedVisible));
             OnPropertyChanged(nameof(IsMiniBarInlineVisible));
         }
         if (e.PropertyName is nameof(NowPlayingViewModel.CurrentTrack))
+        {
             MiniTint.Load(Player.CurrentTrack?.AlbumArtworkPath);
+            UpdateArtworkAccent();
+        }
+    }
+
+    // ── Settings › Accent › Match Artwork: the accent takes the playing cover's colour ──
+
+    /// <summary>
+    /// Match Artwork is on (Settings and the app set it alongside <see cref="IThemeHost.ApplyTheme(string, string, string, bool, bool)"/>).
+    /// While on, every playing cover's vibrant colour goes to <see cref="Theme"/>; turned on
+    /// mid-song, the current cover's goes at once. Off, no cover is decoded for it.
+    /// </summary>
+    public bool AccentFollowsArtwork
+    {
+        get => _accentFollowsArtwork;
+        set
+        {
+            if (_accentFollowsArtwork == value) return;
+            _accentFollowsArtwork = value;
+            UpdateArtworkAccent();
+        }
+    }
+    private bool _accentFollowsArtwork;
+
+    /// <summary>A cover path to the colour the accent tames, the desktop's "Accent follows album
+    /// art" one (<see cref="ArtworkVibrantColor.GetAccentSourceHex"/>: the cover's dominant
+    /// colourful region, not its edge); null without readable artwork. Tests inject one.</summary>
+    public Func<string, string?> ArtworkAccentSource { get; init; } = ArtworkVibrantColor.GetAccentSourceHex;
+
+    /// <summary>Runs <see cref="ArtworkAccentSource"/> (a Skia decode) off the UI thread; tests run it inline.</summary>
+    public Func<Func<string?>, Task<string?>> RunArtworkAccent { get; init; } = work => Task.Run(work);
+
+    /// <summary>The latest Match Artwork colour on its way to the host; tests await it.</summary>
+    public Task ArtworkAccentReady { get; private set; } = Task.CompletedTask;
+
+    private int _artworkAccentGeneration;
+
+    private void UpdateArtworkAccent()
+    {
+        var generation = ++_artworkAccentGeneration;
+        ArtworkAccentReady = Task.CompletedTask;
+        var path = AccentFollowsArtwork ? Player.CurrentTrack?.AlbumArtworkPath : null;
+        // Off, nothing playing or no cover: the host keeps (or goes back to) the chosen accent,
+        // and holds no stale cover for the next time Match Artwork is turned on.
+        if (string.IsNullOrEmpty(path))
+        {
+            Theme?.CoverColourChanged(null);
+            return;
+        }
+        ArtworkAccentReady = UpdateArtworkAccentAsync(path, generation);
+    }
+
+    private async Task UpdateArtworkAccentAsync(string path, int generation)
+    {
+        string? hex;
+        try
+        {
+            hex = await RunArtworkAccent(() => ArtworkAccentSource(path));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Artwork", $"Artwork accent failed: {ex.Message}");
+            hex = null;
+        }
+        // A later track (or Match Artwork turned off) won the race: only the newest paints.
+        if (generation != _artworkAccentGeneration) return;
+        Theme?.CoverColourChanged(hex != null && Avalonia.Media.Color.TryParse(hex, out var c) ? c : null);
     }
 
     // ── Mini player: the elapsed part of the song fills the capsule in the cover's colour ──
@@ -596,6 +842,60 @@ public sealed partial class ShellViewModel : ObservableObject
     /// <summary>Now Playing draws a disc in place of the square cover.</summary>
     public bool ShowsDiscArtwork => NowPlayingArtwork != NowPlayingArtworkStyle.Cover;
 
+    /// <summary>Beta 2 request: Settings › Appearance › Now Playing Background, -50 (darker) to
+    /// 50 (brighter), 0 the stock look. Saved with the player bar's settings and applied live:
+    /// brighter thins Now Playing's shade (to 40% of it at 50), darker lays black over it (60%
+    /// at -50).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NowPlayingShadeOpacity), nameof(NowPlayingDimOpacity), nameof(NowPlayingBrightnessLabel))]
+    private int _nowPlayingBrightness;
+
+    public const int NowPlayingBrightnessLimit = 50;
+
+    /// <summary>The opacity of Now Playing's shade (WashShade): 1 at 0 and darker.</summary>
+    public double NowPlayingShadeOpacity => 1 - 0.6 * Math.Max(0, NowPlayingBrightness) / NowPlayingBrightnessLimit;
+
+    /// <summary>The opacity of the black over the shade (WashDim): 0 at 0 and brighter.</summary>
+    public double NowPlayingDimOpacity => 0.6 * Math.Max(0, -NowPlayingBrightness) / NowPlayingBrightnessLimit;
+
+    /// <summary>The row's value: "0", "+20", "-35".</summary>
+    public string NowPlayingBrightnessLabel => NowPlayingBrightness.ToString("+0;-0;0", System.Globalization.CultureInfo.CurrentCulture);
+
+    /// <summary>Discord #mobile-beta request: Settings › Appearance › Now Playing Background's
+    /// style. Wash (the default) is the look above; Blurred Cover paints the cover itself, blurred
+    /// (BlurredCoverBackdrop), under a black tint, on Now Playing and its Lyrics. Saved with the
+    /// player bar's settings (MobileNowPlayingBackground) and applied live.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBlurredCoverBackground))]
+    private NowPlayingBackgroundStyle _nowPlayingBackground;
+
+    public bool IsBlurredCoverBackground => NowPlayingBackground == NowPlayingBackgroundStyle.BlurredCover;
+
+    public const int DefaultNowPlayingBlur = 50, DefaultNowPlayingDim = 15, NowPlayingDimLimit = 60;
+
+    /// <summary>Blurred Cover's Blur, 0-100: the cover's 128 px copy blurred at up to the wash's
+    /// own sigma (<see cref="NowPlayingBlurPercent"/>).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NowPlayingBlurPercent), nameof(NowPlayingBlurLabel))]
+    private int _nowPlayingBlur = DefaultNowPlayingBlur;
+
+    /// <summary>The Blur as PreBlurredArtworkConverter's percent of its stock sigma: 100 here is
+    /// three times it (the wash's 7.2 px at 128 px), 50 one and a half.</summary>
+    public int NowPlayingBlurPercent => NowPlayingBlur * 3;
+
+    /// <summary>Blurred Cover's Dim, 0-60: the black over it, in percent. The stock shade stays
+    /// under it at its brightest (40%, Brightness +50's), so white text reads on a white cover.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NowPlayingCoverDimOpacity), nameof(NowPlayingDimLabel))]
+    private int _nowPlayingDim = DefaultNowPlayingDim;
+
+    public double NowPlayingCoverDimOpacity => NowPlayingDim / 100.0;
+
+    public string NowPlayingBlurLabel => Percent(NowPlayingBlur);
+    public string NowPlayingDimLabel => Percent(NowPlayingDim);
+
+    private static string Percent(int value) => (value / 100.0).ToString("P0", System.Globalization.CultureInfo.CurrentCulture);
+
     /// <summary>The activity is in the background (MainActivity.OnPause: home, task switch or
     /// screen off): Now Playing's disc stops asking for frames until it is back.</summary>
     [ObservableProperty] private bool _isSuspended;
@@ -615,12 +915,84 @@ public sealed partial class ShellViewModel : ObservableObject
     partial void OnArtworkPageColorsChanged(bool value) => SavePlayerBarSettings(nameof(ArtworkPageColors));
     partial void OnSongRowMarkChanged(SongRowMark value) => SavePlayerBarSettings(nameof(SongRowMark));
     partial void OnNowPlayingArtworkChanged(NowPlayingArtworkStyle value) => SavePlayerBarSettings(nameof(NowPlayingArtwork));
+    partial void OnNowPlayingBrightnessChanged(int value) => SavePlayerBarSettings(nameof(NowPlayingBrightness));
+    partial void OnNowPlayingBackgroundChanged(NowPlayingBackgroundStyle value) => SavePlayerBarSettings(nameof(NowPlayingBackground));
+    partial void OnNowPlayingBlurChanged(int value) => SavePlayerBarSettings(nameof(NowPlayingBlur));
+    partial void OnNowPlayingDimChanged(int value) => SavePlayerBarSettings(nameof(NowPlayingDim));
 
-    private async Task LoadPlayerBarSettingsAsync()
+    /// <summary>Settings › Appearance › Liquid Glass Tab Pill (testers 11-06): the selected tab's
+    /// pill stays clear liquid glass at rest instead of settling into the dark tinted pill.
+    /// Off by default (the glass reads the bar's backdrop every frame it is shown).</summary>
+    [ObservableProperty] private bool _glassTabPill;
+    partial void OnGlassTabPillChanged(bool value) => SavePlayerBarSettings(nameof(GlassTabPill));
+
+    /// <summary>Settings › Appearance › Reduce Glass (beta testers 11-22: "in some menus it just feels
+    /// laggy"): every glass surface (the menus' card, the tab bar, mini player and other floating
+    /// bars, the header buttons, the tab pill) is a plain fill that reads nothing beneath it
+    /// (GlassPanel.ReduceGlass, set on ShellView). Off by default. While on, Liquid Glass Tab Pill
+    /// has nothing to draw and its switch is disabled; its value is kept for when this goes off.</summary>
+    [ObservableProperty] private bool _reduceGlass;
+    partial void OnReduceGlassChanged(bool value) => SavePlayerBarSettings(nameof(ReduceGlass));
+
+    /// <summary>Settings › Listening › Played Songs in Queue (Discord request 11-07): the Queue page
+    /// shows the songs already played above the current track (NowPlayingViewModel.PlayedSongs).
+    /// Off by default, the Queue page as it was.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowsQueueHistoryRows))]
+    private bool _showQueueHistory;
+    partial void OnShowQueueHistoryChanged(bool value) => SavePlayerBarSettings(nameof(ShowQueueHistory));
+
+    /// <summary>Settings › Listening › Keep Shuffle On (Discord 11-23, testers: "shuffle turns itself off
+    /// when I play something else"): while Shuffle is on, starting a list keeps it on and plays it
+    /// shuffled (NowPlayingViewModel.KeepShuffleOn). Off by default; saved under the desktop's key
+    /// (AppSettings.KeepShuffleOn).</summary>
+    [ObservableProperty] private bool _keepShuffleOn;
+    partial void OnKeepShuffleOnChanged(bool value)
+    {
+        Player.KeepShuffleOn = value;
+        SavePlayerBarSettings(nameof(KeepShuffleOn));
+    }
+
+    /// <summary>Settings › Listening › Previous Restarts the Song (Discord 12-16): past 3 seconds
+    /// Previous starts the song over (NowPlayingViewModel.PreviousRestartsSong). On by default;
+    /// saved under the desktop's key (AppSettings.PreviousRestartsSong).</summary>
+    [ObservableProperty] private bool _previousRestartsSong = true;
+    partial void OnPreviousRestartsSongChanged(bool value)
+    {
+        Player.PreviousRestartsSong = value;
+        SavePlayerBarSettings(nameof(PreviousRestartsSong));
+    }
+
+    /// <summary>Settings › Account › Show Remote on Home (Discord beta 11-22: "you have to go to the
+    /// settings/account page to find it"): a Remote button next to the profile picture on Home.
+    /// On by default; saved with the player bar's settings (MobileHomeRemote).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowsHomeRemote))]
+    private bool _showRemoteOnHome = true;
+    partial void OnShowRemoteOnHomeChanged(bool value) => SavePlayerBarSettings(nameof(ShowRemoteOnHome));
+
+    /// <summary>Home's Remote button shows: the switch is on and a computer is signed in (it goes
+    /// at sign-out, and comes back at sign-in, without a restart).</summary>
+    public bool ShowsHomeRemote => ShowRemoteOnHome && Account is { IsSignedIn: true };
+
+    /// <summary>The Queue page's History is folded to its title (its Hide); for this run of the app only.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowsQueueHistoryRows), nameof(QueueHistoryToggleText))]
+    private bool _isQueueHistoryCollapsed;
+
+    /// <summary>The History's rows are on screen: the setting is on and the section is not folded.</summary>
+    public bool ShowsQueueHistoryRows => ShowQueueHistory && !IsQueueHistoryCollapsed;
+
+    /// <summary>The History title's button: Hide while its rows show, Show once folded.</summary>
+    public string QueueHistoryToggleText => IsQueueHistoryCollapsed ? Loc.T("Mobile.Queue.ShowHistory") : Loc.T("Mobile.Queue.HideHistory");
+
+    [RelayCommand] private void ToggleQueueHistoryCollapsed() => IsQueueHistoryCollapsed = !IsQueueHistoryCollapsed;
+
+    private async Task LoadPlayerBarSettingsAsync(AppSettings? saved = null)
     {
         try
         {
-            var settings = await Library.Persistence.LoadSettingsAsync();
+            var settings = saved ?? await Library.Persistence.LoadSettingsAsync();
             // A switch flipped while this load ran keeps the user's value: the load used to put
             // the saved one back, and the flip was never saved either.
             _applyingPlayerBar = true;
@@ -633,6 +1005,19 @@ public sealed partial class ShellViewModel : ObservableObject
                     SongRowMark = Enum.TryParse<SongRowMark>(settings.MobileSongRowMark, ignoreCase: true, out var mark) && Enum.IsDefined(mark)
                         ? mark : SongRowMark.Ratings;
                 if (!_playerBarSetBeforeLoad.Contains(nameof(NowPlayingArtwork))) NowPlayingArtwork = NowPlayingArtworkStyles.Parse(settings.MobileNowPlayingArtwork);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(AnimatedCovers))) AnimatedCovers = AnimatedCoversSettings.Parse(settings.MobileAnimatedCovers);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(GlassTabPill))) GlassTabPill = settings.MobileGlassTabPill;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(ReduceGlass))) ReduceGlass = settings.MobileReduceGlass;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(ShowQueueHistory))) ShowQueueHistory = settings.MobileQueueShowHistory;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(KeepShuffleOn))) KeepShuffleOn = settings.KeepShuffleOn;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(PreviousRestartsSong))) PreviousRestartsSong = settings.PreviousRestartsSong;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(ShowRemoteOnHome))) ShowRemoteOnHome = settings.MobileHomeRemote;
+                if (!_playerBarSetBeforeLoad.Contains(nameof(BarTabs))) BarTabs = TabBarTabs.Decode(settings.MobileTabBar);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(NowPlayingBrightness)))
+                    NowPlayingBrightness = Math.Clamp(settings.MobileNowPlayingBrightness, -NowPlayingBrightnessLimit, NowPlayingBrightnessLimit);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(NowPlayingBackground))) NowPlayingBackground = NowPlayingBackgroundStyles.Parse(settings.MobileNowPlayingBackground);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(NowPlayingBlur))) NowPlayingBlur = Math.Clamp(settings.MobileNowPlayingBlur, 0, 100);
+                if (!_playerBarSetBeforeLoad.Contains(nameof(NowPlayingDim))) NowPlayingDim = Math.Clamp(settings.MobileNowPlayingDim, 0, NowPlayingDimLimit);
             }
             finally
             {
@@ -658,6 +1043,17 @@ public sealed partial class ShellViewModel : ObservableObject
         bool fill = ShowMiniProgressFill, line = ShowMiniProgressLine, pages = ArtworkPageColors;
         var mark = SongRowMark.ToString();
         var artwork = NowPlayingArtwork.ToString();
+        var animatedCovers = AnimatedCovers.ToString();
+        var brightness = NowPlayingBrightness;
+        var background = NowPlayingBackground.ToString();
+        int blur = NowPlayingBlur, dim = NowPlayingDim;
+        var glassPill = GlassTabPill;
+        var reduceGlass = ReduceGlass;
+        var queueHistory = ShowQueueHistory;
+        var keepShuffle = KeepShuffleOn;
+        var previousRestarts = PreviousRestartsSong;
+        var homeRemote = ShowRemoteOnHome;
+        var tabBar = TabBarTabs.Encode(BarTabs);
         PendingPlayerBarSave = _playerBarSaveChain = _playerBarSaveChain.ContinueWith(async _ =>
         {
             try
@@ -670,6 +1066,18 @@ public sealed partial class ShellViewModel : ObservableObject
                     settings.MobileArtworkPageColors = pages;
                     settings.MobileSongRowMark = mark;
                     settings.MobileNowPlayingArtwork = artwork;
+                    settings.MobileAnimatedCovers = animatedCovers;
+                    settings.MobileNowPlayingBrightness = brightness;
+                    settings.MobileNowPlayingBackground = background;
+                    settings.MobileNowPlayingBlur = blur;
+                    settings.MobileNowPlayingDim = dim;
+                    settings.MobileGlassTabPill = glassPill;
+                    settings.MobileReduceGlass = reduceGlass;
+                    settings.MobileQueueShowHistory = queueHistory;
+                    settings.KeepShuffleOn = keepShuffle;
+                    settings.PreviousRestartsSong = previousRestarts;
+                    settings.MobileHomeRemote = homeRemote;
+                    settings.MobileTabBar = tabBar;
                 });
             }
             catch (Exception ex)
@@ -690,12 +1098,16 @@ public sealed partial class ShellViewModel : ObservableObject
     private void RecordRemotePlay()
     {
         // PlayRecorded fires only while the recorded track is still CurrentTrack. Share with
-        // Computer off keeps the play on the phone.
-        if (!ShareHistoryWithComputer) return;
+        // Computer off keeps the play on the phone (its time noted: the computer's count never holds it).
         if (Account is not { } account || Player.CurrentTrack is not { } track) return;
         try
         {
             if (account.DesktopIdOf(track) is null) return;
+            if (!ShareHistoryWithComputer)
+            {
+                account.RecordKeptPlay(track, DateTime.UtcNow);
+                return;
+            }
             // With the scrobbler following playback, the play waits for its verdict (Through
             // Computer then has the computer send it on, once, only if it counted). Without one
             // nothing would ever decide it: it is sent as a plain count.
@@ -734,6 +1146,8 @@ public sealed partial class ShellViewModel : ObservableObject
         CloseSheet();
         if (IsPlayerUp) CloseNowPlaying();
         page.IsSheet = sheet;
+        page.PushedOver = Pages.Count > 0 ? Pages[^1] : null;
+        page.PushedOnTab = SelectedTab;
         Pages.Add(page);
         LastPageMove = PageMove.Push;
         CurrentPage = page;
@@ -806,9 +1220,9 @@ public sealed partial class ShellViewModel : ObservableObject
     /// <summary>
     /// Android Back: the topmost thing closes first — a ⋯ menu or its sheet, Queue, Lyrics, Now
     /// Playing, then pushed pages (a page's own inner page first), then the Library rows' Edit
-    /// mode finishes (as Done would), then a non-start tab returns to Home. Returns whether the
-    /// press was consumed; only at the Home root does the activity fall through to the system
-    /// default (finish).
+    /// mode finishes (as Done would), then a non-start tab returns to the start tab (Home, or the
+    /// bar's first tab without it: <see cref="StartTab"/>). Returns whether the press was consumed;
+    /// only at the start tab's root does the activity fall through to the system default (finish).
     /// </summary>
     public bool TryHandleBack()
     {
@@ -821,7 +1235,7 @@ public sealed partial class ShellViewModel : ObservableObject
         if (CurrentPage?.TryGoBackWithin() == true) return true;
         if (GoBack()) return true;
         if (_libraryRows is { IsEditing: true } rows) { rows.FinishEditing(); return true; }
-        if (SelectedTab != MobileTab.Home) { SelectedTab = MobileTab.Home; return true; }
+        if (SelectedTab != StartTab) { SelectedTab = StartTab; return true; }
         return false;
     }
 
@@ -868,11 +1282,11 @@ public sealed partial class ShellViewModel : ObservableObject
         Player.PlayTracks(songs, index, Loc.T("Nav.Songs"));
     }
 
-    [RelayCommand] private void OpenSongs() => Navigate(new SongListPageViewModel(this, "Nav.Songs", () => Library.Songs));
+    [RelayCommand] private void OpenSongs() => Navigate(new SongListPageViewModel(this, "Nav.Songs", Library.SourceSongs, sortKey: "Nav.Songs"));
 
-    [RelayCommand] private void OpenFavourites() => Navigate(new SongListPageViewModel(this, "Nav.Favorites", Library.Favourites) { OffersFavouritesFilter = false });
+    [RelayCommand] private void OpenFavourites() => Navigate(new SongListPageViewModel(this, "Nav.Favorites", Library.Favourites, sortKey: "Nav.Favorites") { OffersFavouritesFilter = false });
 
-    [RelayCommand] private void OpenRecentlyAdded() => Navigate(new SongListPageViewModel(this, "Mobile.RecentlyAdded", Library.RecentlyAdded));
+    [RelayCommand] private void OpenRecentlyAdded() => Navigate(new SongListPageViewModel(this, "Mobile.RecentlyAdded", Library.RecentlyAdded, sortKey: "Mobile.RecentlyAdded"));
 
     [RelayCommand] private void OpenAlbums() => Navigate(new AlbumGridPageViewModel(this));
 
@@ -883,9 +1297,56 @@ public sealed partial class ShellViewModel : ObservableObject
     // Library sections' › headers.
     [RelayCommand] private void OpenPinned() => Navigate(new RailGridPageViewModel(this, "Mobile.Pinned", () => Library.PinnedRail));
 
-    [RelayCommand] private void OpenOnRepeat() => Navigate(new SongListPageViewModel(this, "Mobile.OnRepeat", Library.OnRepeatTracks));
+    [RelayCommand] private void OpenOnRepeat() => Navigate(new SongListPageViewModel(this, "Mobile.OnRepeat", Library.OnRepeatTracks, sortKey: "Mobile.OnRepeat"));
+
+    /// <summary>Home › Most Played: every played song, in the list's Most Played sort until the
+    /// user picks another (then that one, as any list's).</summary>
+    [RelayCommand]
+    private void OpenMostPlayed()
+    {
+        var page = new SongListPageViewModel(this, "Home.MostPlayed", Library.MostPlayedTracks, sortKey: "Home.MostPlayed");
+        if (!TryGetListSort<SongSort>("Home.MostPlayed", out _, out _))
+            page.ChooseSort(page.SortChoices.First(c => c.Key is SongSort.MostPlayed));
+        Navigate(page);
+    }
 
     [RelayCommand] private void OpenRecentlyPlayed() => Navigate(new RailGridPageViewModel(this, "Mobile.RecentlyPlayed", () => Library.RecentlyPlayedRail));
+
+    /// <summary>Home's Listening Stats card and Settings › Listening History's figures (Discord
+    /// #mobile-beta, 11-22 and 11-29); built when first shown.</summary>
+    public ListeningStatsViewModel ListeningStats => _listeningStats ??= CreateListeningStats();
+    private ListeningStatsViewModel? _listeningStats;
+
+    private ListeningStatsViewModel CreateListeningStats()
+    {
+        var stats = new ListeningStatsViewModel(this);
+        stats.Refresh();
+        return stats;
+    }
+
+    /// <summary>Home's Listening Stats card: Settings › Listening History, the phone's history page
+    /// that holds the stats (Back goes to Settings' top level).</summary>
+    [RelayCommand]
+    private void OpenListeningStats()
+    {
+        if (Pages.OfType<SettingsPageViewModel>().FirstOrDefault() is { } open)
+        {
+            open.Pane = SettingsPane.History;
+            return;
+        }
+        var page = new SettingsPageViewModel(this) { Pane = SettingsPane.History };
+        Present(page);
+        _ = page.LoadAsync();
+    }
+
+    /// <summary>The play log was cleared: the card (once built) re-reads it.</summary>
+    internal void RefreshListeningStats() => _listeningStats?.Refresh();
+
+    /// <summary>Home › Top Artists: the rail's artists as a grid.</summary>
+    [RelayCommand] private void OpenTopArtists() => Navigate(new RailGridPageViewModel(this, "Home.TopArtists", () => Library.TopArtistsRail));
+
+    /// <summary>Home › Downloaded: every album with a song kept on this phone.</summary>
+    [RelayCommand] private void OpenDownloaded() => Navigate(new RailGridPageViewModel(this, "Mobile.Downloaded", Library.DownloadedAlbums));
 
     /// <summary>An album tile, row or link: the album page.</summary>
     [RelayCommand]
@@ -958,6 +1419,24 @@ public sealed partial class ShellViewModel : ObservableObject
         });
     }
 
+    /// <summary>The Playlists page's New Playlist (+): the Rename prompt's name field, empty; the
+    /// playlist is made as a song's "Add to Playlist › New playlist" makes one, with no songs yet.</summary>
+    [RelayCommand]
+    private void AskNewPlaylist() =>
+        ShowPrompt(new PromptViewModel(this, Loc.T("Mobile.Playlists.New"), string.Empty,
+            new[] { new PromptAction(Loc.T("Mobile.Create"), p => CreatePlaylistAsync(p.Entered)) })
+        {
+            HasField = true,
+            FieldPlaceholder = Loc.T("Mobile.PlaylistName"),
+        });
+
+    public async Task CreatePlaylistAsync(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return;
+        await Library.CreatePlaylistAsync(name);
+    }
+
     public async Task RenamePlaylistAsync(Playlist playlist, string name)
     {
         name = name.Trim();
@@ -992,6 +1471,49 @@ public sealed partial class ShellViewModel : ObservableObject
         await Library.DeletePlaylistAsync(playlist);
     }
 
+    /// <summary>Change Cover: a picture from the phone's picker becomes the playlist's cover (one of
+    /// the computer's takes it there too on the next sync). A file that is not a picture says so.</summary>
+    public async Task ChangePlaylistCoverAsync(Playlist playlist)
+    {
+        if (PlaylistFiles is not { } picker) return;
+        PickedPlaylistFile? image;
+        try
+        {
+            image = await picker.PickImageAsync();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Library", $"Picking a playlist cover failed: {ex.Message}");
+            return;
+        }
+        if (image is null) return;
+        if (!await Library.SetPlaylistCoverAsync(CurrentPlaylist(playlist), image.Content))
+            Player.Notice = Loc.T("Mobile.CoverNotPicture");
+    }
+
+    /// <summary>Remove Cover: back to the first song's cover, on the computer too for one of its playlists.</summary>
+    public async Task RemovePlaylistCoverAsync(Playlist playlist)
+    {
+        try
+        {
+            Account?.RecordPlaylistCoverRemoved(playlist.Id);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Account", $"Recording a cover removal failed: {ex.Message}");
+        }
+        await Library.RemovePlaylistCoverAsync(CurrentPlaylist(playlist));
+    }
+
+    /// <summary>Add Songs (a playlist's page and its menu): the library's songs on a sheet, ticked
+    /// ones added at Done. Only for a playlist the phone edits (not a smart one).</summary>
+    public void OpenAddSongs(Playlist playlist)
+    {
+        var current = CurrentPlaylist(playlist);
+        if (!AddSongsPageViewModel.CanAddTo(current) || Pages.Any(p => p is AddSongsPageViewModel)) return;
+        Present(new AddSongsPageViewModel(this, current));
+    }
+
     /// <summary>A song's Remove from Playlist (no question asked, as on the desktop and Apple's).</summary>
     public async Task RemoveFromPlaylistAsync(Playlist playlist, IReadOnlyList<Track> tracks)
     {
@@ -1022,7 +1544,14 @@ public sealed partial class ShellViewModel : ObservableObject
                 Navigate(new SongListPageViewModel(this, mix.TitleKey, () => mix.TrackIds.Select(Library.Service.GetTrackById).OfType<Track>()));
                 break;
             case Track track:
-                // A song plays the rail it sits on: On Repeat, else the pinned songs.
+                // A song plays the rail it sits on: Most Played (its own tile: the same song can sit
+                // on On Repeat too), On Repeat, else the pinned songs.
+                if (Library.MostPlayedRail.FirstOrDefault(i => ReferenceEquals(i, item)) != null)
+                {
+                    var mostPlayed = Library.MostPlayedRail.Select(CurrentPayload).OfType<Track>().ToList();
+                    Player.PlayTracks(mostPlayed, Math.Max(0, mostPlayed.IndexOf(track)), Loc.T("Home.MostPlayed"));
+                    break;
+                }
                 var onRepeat = Library.OnRepeatRail.Select(CurrentPayload).OfType<Track>().ToList();
                 var pinned = Library.PinnedRail.Select(CurrentPayload).OfType<Track>().ToList();
                 if (onRepeat.IndexOf(track) is var r and >= 0) Player.PlayTracks(onRepeat, r, Loc.T("Mobile.OnRepeat"));
@@ -1089,6 +1618,28 @@ public sealed partial class ShellViewModel : ObservableObject
     private void OpenArtistSheet(ArtistListItem? item)
     {
         if (item != null) Sheet = ContextSheetViewModel.ForArtist(this, item.Artist, item.ArtworkPath);
+    }
+
+    private readonly Noctis.Helpers.BulkObservableCollection<Playlist> _pickerPlaylists = new();
+    private string[] _pickerNames = Array.Empty<string>();
+
+    /// <summary>
+    /// Add to Playlist's list (the manual playlists), one collection kept from sheet to sheet:
+    /// a new list on every open made the sheet build a row for every playlist each time. It is
+    /// replaced only when the playlists or their names changed (a rename is made in place).
+    /// </summary>
+    internal IReadOnlyList<Playlist> PickerPlaylists()
+    {
+        var next = Library.Playlists.Where(p => !p.IsSmartPlaylist).ToList();
+        var names = next.Select(p => p.Name).ToArray();
+        var same = next.Count == _pickerPlaylists.Count && names.SequenceEqual(_pickerNames)
+            && next.Zip(_pickerPlaylists).All(pair => ReferenceEquals(pair.First, pair.Second));
+        if (!same)
+        {
+            _pickerPlaylists.ReplaceAll(next);
+            _pickerNames = names;
+        }
+        return _pickerPlaylists;
     }
 
     /// <summary>Closes whichever menu or sheet is open.</summary>
@@ -1162,6 +1713,58 @@ public sealed partial class ShellViewModel : ObservableObject
         }
     }
 
+    /// <summary>The desktop's Snooze for a Month (PlayerViewModel.SnoozeDurationDays).</summary>
+    public const int SnoozeDays = 30;
+
+    /// <summary>
+    /// Snooze <paramref name="tracks"/> for a month, or end their snooze: the desktop's
+    /// SetTracksSnoozedAsync (app state only, no tag write), on the library's own songs and the
+    /// queue's copies. Shuffle then holds them out (PlaybackQueue.IsHeldOutOfShuffle) and the
+    /// Last.fm mixes are built again without them; a desktop song's snooze goes to the computer
+    /// on the next sync (NoctisAccountService.RecordTrackStates).
+    /// </summary>
+    public async Task SetSnoozedAsync(IReadOnlyList<Track> tracks, bool snooze)
+    {
+        if (tracks.Count == 0) return;
+        var current = tracks.Select(t => Library.Service.GetTrackById(t.Id) ?? t).DistinctBy(t => t.Id).ToList();
+        DateTime? until = snooze ? DateTime.UtcNow.AddDays(SnoozeDays) : null;
+        try
+        {
+            await Library.Service.SetTracksSnoozedAsync(current, until);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Library", $"Snooze save failed: {ex.Message}");
+        }
+        // After the save: a copy that is the library's own song must still differ when it runs.
+        foreach (var t in tracks) t.SnoozedUntil = until;
+        _lastFm?.SuggestionsChanged();
+        Player.Notice = Loc.T(snooze ? "Mobile.SnoozedNotice" : "Mobile.UnsnoozedNotice");
+    }
+
+    /// <summary>
+    /// Hide Song (Discord #mobile-beta: voice notes and other audio that is not music): the
+    /// desktop's hidden-folder list (AppSettings.HiddenLibraryFolders, LibraryService.SetFolderHiddenAsync)
+    /// with the song's own path in it, which hides that one file (FolderPathMatch.IsInOrSameAsAny).
+    /// The library rebuilds without it, so Songs, Albums, Artists, search, Shuffle and the mixes
+    /// leave it out; Settings › Hidden shows it again. Nothing is deleted or rescanned.
+    /// </summary>
+    public async Task SetHiddenAsync(IReadOnlyList<string> paths, bool hidden)
+    {
+        foreach (var path in paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                await Library.Service.SetFolderHiddenAsync(path, hidden);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write("Library", $"Hide failed: {ex.Message}");
+            }
+        }
+        if (hidden) Player.Notice = Loc.T("Mobile.HiddenNotice");
+    }
+
     [RelayCommand]
     private async Task ToggleCurrentFavouriteAsync()
     {
@@ -1174,6 +1777,16 @@ public sealed partial class ShellViewModel : ObservableObject
     {
         if (Player.CurrentTrack is { } track) Sheet = ContextSheetViewModel.ForTrack(this, track);
     }
+
+    /// <summary>The Sleep Timer's choices on the glass menu: from the playing song's ⋯ menu, or
+    /// out of Now Playing's timer pill while one runs.</summary>
+    [RelayCommand]
+    private void ShowSleepTimerMenu() => ShowOptions(OptionsMenuViewModel.ForSleepTimer(this, Player));
+
+    /// <summary>The Library tab's source button: All Music, On This Phone or From Computer on the
+    /// glass menu, for the Songs, Albums, Artists and Recently Added lists.</summary>
+    [RelayCommand]
+    private void ShowLibrarySourceMenu() => ShowOptions(OptionsMenuViewModel.ForLibrarySource(this, Library));
 
     /// <summary>The Library tab's ⋯: Add Folder…, Rescan Library and Settings on the glass menu.</summary>
     [RelayCommand]
@@ -1193,17 +1806,33 @@ public sealed partial class ShellViewModel : ObservableObject
         if (Player.CurrentTrack is { } track) Sheet = ContextSheetViewModel.ForTrack(this, track);
     }
 
-    /// <summary>Now Playing's artist line (Apple's): a glass bubble out of the artist with Go to
-    /// Album and Go to Artist, each opening its page (Navigate closes the player).</summary>
+    /// <summary>Now Playing's artist line (beta 6, #mobile-beta): straight to the artist page, the
+    /// one the ⋯ menu's Go to Artist opens (Navigate closes the player). A song credited to several
+    /// artists asks which first, on a glass bubble out of the artist (<see cref="TrackLinksMenuViewModel"/>).</summary>
     [RelayCommand]
-    private void OpenCurrentLinks()
+    private void GoToCurrentArtist()
     {
         if (Player.CurrentTrack is not { } track) return;
+        var artists = TrackLinksMenuViewModel.ArtistsOf(track);
+        if (artists.Count < 2)
+        {
+            OpenArtist(track.GroupingArtist);
+            return;
+        }
         Sheet = null;
         LibraryMenu = null;
         OptionsMenu = null;
         QualityCard = null;
-        LinksMenu = new TrackLinksMenuViewModel(this, track);
+        LinksMenu = new TrackLinksMenuViewModel(this, track, artists);
+    }
+
+    /// <summary>Now Playing's title (beta 6, #mobile-beta): straight to the song's album. A song
+    /// with no album of its own (the shared "Unknown Album" bucket) has none to open: nothing happens.</summary>
+    [RelayCommand]
+    private void GoToCurrentAlbum()
+    {
+        if (Player.CurrentTrack is not { } track || !Track.IsRealAlbumName(track.Album)) return;
+        OpenAlbum(Library.Service.GetAlbumById(track.AlbumId));
     }
 
     /// <summary>Now Playing's quality badge: what the playing file is, on a glass card out of the
@@ -1243,10 +1872,72 @@ public sealed partial class ShellViewModel : ObservableObject
         if (Account != null && CurrentPage is not AccountPageViewModel) Navigate(new AccountPageViewModel(this, Account));
     }
 
-    /// <summary>The sheet's Download: fetches <paramref name="tracks"/> for offline play. Failures
-    /// are logged; the Account page shows the running counts.</summary>
-    public Task DownloadTracksAsync(IReadOnlyList<Track> tracks) =>
-        RunAccountAsync("Download", a => a.DownloadAsync(tracks));
+    /// <summary>Account › Remote: the computer's own player, pushed inside the Settings sheet (or
+    /// over Home, from its Remote button: <see cref="ShowsHomeRemote"/>).</summary>
+    [RelayCommand]
+    private void OpenComputerRemote()
+    {
+        if (Account is { IsSignedIn: true } && CurrentPage is not ComputerRemotePageViewModel)
+            Navigate(new ComputerRemotePageViewModel(this, Account));
+    }
+
+    /// <summary>
+    /// A menu's Play on Computer (Discord #mobile-beta 11-29, Halil: "play directly from pc noctis to
+    /// mobile noctis … so only one plays at a time"): the computer's desktop songs among
+    /// <paramref name="tracks"/> replace its queue and play there. From the playing song's own menu
+    /// the phone's whole queue goes, at its place, and the phone pauses: the music moves over. Then
+    /// the Remote shows the computer playing; a computer that refused or could not be reached
+    /// leaves the phone as it was, and the Remote says why.
+    /// </summary>
+    internal async Task PlayOnComputerAsync(IReadOnlyList<Track> tracks, bool movePlayback)
+    {
+        if (Account is not { IsSignedIn: true } account) return;
+        ComputerCommand? command = null;
+        if (movePlayback && CaptureQueueShare() is { } share)
+            command = ComputerCommand.PlayQueue(share.Ids, share.Current, share.PositionMs);
+        else if (tracks.Select(account.DesktopIdOf).OfType<Guid>().ToList() is { Count: > 0 } ids)
+            command = ComputerCommand.PlayQueue(ids, ids[0], 0);
+        if (command == null) return;
+        var computer = account.Account is { } a ? AccountPageViewModel.ServerLabel(a) : string.Empty;
+        try
+        {
+            await account.ControlComputerAsync(command, withQueue: false);
+            if (movePlayback && Player.IsPlaying) Player.TogglePlayPauseCommand.Execute(null);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Remote", $"Play on computer failed: {(ex as NoctisServerException)?.Kind.ToString() ?? ex.GetType().Name}");
+            Player.Notice = Loc.T("Mobile.Remote.PlayOnFailed", computer);
+        }
+        OpenComputerRemote();
+    }
+
+    /// <summary>The sheet's Download: fetches <paramref name="tracks"/> for offline play, as one start
+    /// named <paramref name="title"/> (the album page, the Account page and the notification follow
+    /// it). The banner says it started; a refusal the user can act on (Wi-Fi only, phone full, signed
+    /// out) replaces it, other failures are logged.</summary>
+    public async Task DownloadTracksAsync(IReadOnlyList<Track> tracks, string? title = null)
+    {
+        if (Account is not { } account || Downloads is not { } downloads) return;
+        Player.Notice = Loc.T("Mobile.Account.StartingDownloads");
+        try
+        {
+            await downloads.RunAsync(title, tracks, () => account.DownloadAsync(tracks));
+        }
+        catch (NoctisServerException ex)
+        {
+            DebugLog.Write("Account", $"Download failed: {ex.Kind}");
+            // Before this, a tap on mobile data with Wi-Fi only on did nothing that could be seen. Out
+            // of the computer's reach the songs wait for it (DownloadActivity), not failed.
+            Player.Notice = ex.Kind == NoctisErrorKind.Unreachable
+                ? Loc.T("Mobile.Download.WaitingForComputer")
+                : AccountPageViewModel.Describe(ex.Kind, signedIn: true);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Account", $"Download failed: {ex.Message}");
+        }
+    }
 
     /// <summary>The sheet's Remove download(s).</summary>
     public Task RemoveDownloadsAsync(IReadOnlyList<Track> tracks) =>
@@ -1265,15 +1956,31 @@ public sealed partial class ShellViewModel : ObservableObject
         }
     }
 
-    public async Task InitializeAsync()
+    /// <param name="settings">The settings the host read and applied at start (AndroidApp.StartAsync):
+    /// every part below takes its values from them instead of reading settings.json once more each
+    /// (it was read eight times per cold launch). Null = read here, once. A value changed since that
+    /// read is kept all the same: each part keeps what the user set before its load.</param>
+    public Task InitializeAsync() => InitializeAsync(null);
+
+    public async Task InitializeAsync(AppSettings? settings)
     {
-        await Library.InitializeAsync();
-        await LoadPlayerBarSettingsAsync();
-        await Background.LoadAsync();
-        await LoadHistoryPrefsAsync();
+        if (settings == null)
+        {
+            try { settings = await Library.Persistence.LoadSettingsAsync(); }
+            catch (Exception ex) { DebugLog.Write("Settings", $"Start settings load failed: {ex.Message}"); }   // each part reads its own
+        }
+        await Library.InitializeAsync(settings);
+        await LoadPlayerBarSettingsAsync(settings);
+        await LoadListSortsAsync(settings);
+        await Search.LoadRecentSearchesAsync(settings);
+        await Background.LoadAsync(settings);
+        await LoadHistoryPrefsAsync(settings);
         // Lyrics settings before the queue restore: restoring sets CurrentTrack, which loads
         // that track's lyrics with the saved split-word and layer preferences.
-        await Lyrics.InitializeAsync();
+        await Lyrics.InitializeAsync(settings);
+        // ReplayGain before the queue restore too: the restored song's level is set as it loads.
+        await Player.LoadReplayGainAsync(settings);
+        if (settings != null) Player.ApplySleepTimerSettings(settings);
         try
         {
             await Player.RestoreStateAsync();
@@ -1285,24 +1992,88 @@ public sealed partial class ShellViewModel : ObservableObject
         // Signed in: pull the desktop's changes and push ours. Fire-and-forget over a loaded
         // library; a failure (the computer is off, another network) is logged and never
         // reaches the UI — Settings → Account shows the next manual sync's error instead.
-        if (Account is { IsSignedIn: true } account) StartupSync = SyncOnStartAsync(account);
+        if (Account is { IsSignedIn: true } account)
+        {
+            var sync = SyncOnStartAsync(account);
+            StartupSync = sync;
+            _startupResume.TrySetResult(ResumeUnfinishedDownloadsAsync(sync, atStart: true));
+        }
+        else
+        {
+            _startupResume.TrySetResult(Task.CompletedTask);
+            // Signed out: a run left scheduled has nothing to resume.
+            DownloadWakeup?.Cancel();
+        }
         // Home's Last.fm sections (cached for 12 h: normally no request).
         _ = LastFm.RefreshAsync(force: false);
+        // What notifications are for, once, before Android's own dialog (GitHub #316).
+        Notifications.Start(settings);
     }
 
-    private static async Task SyncOnStartAsync(INoctisAccountService account)
+    /// <returns>Whether the computer answered (a sync already running counts as yes).</returns>
+    private static async Task<bool> SyncOnStartAsync(INoctisAccountService account)
     {
         try
         {
-            if (account.IsSyncing) return;
+            if (account.IsSyncing) return true;
             var result = await account.SyncNowAsync();
             DebugLog.Write("Account", $"Startup sync: {result.Songs} songs, {result.Playlists} playlists, " +
                 $"{result.StateChangesPulled} changes in, {result.StateChangesPushed} out, {result.PlaysSent} plays sent");
+            return true;
         }
         catch (Exception ex)
         {
             DebugLog.Write("Account", $"Startup sync failed: {(ex as NoctisServerException)?.Kind.ToString() ?? ex.GetType().Name}: {ex.Message}");
+            return false;
         }
+    }
+
+    /// <summary>
+    /// Downloads the app ended in the middle of go on by themselves (DownloadActivity.ResumeUnfinishedAsync),
+    /// after the startup sync: long after the first frame, and with the catalog saying which songs the
+    /// computer still has. A computer that did not answer would fail every song: they wait for it
+    /// instead (DownloadActivity.WaitForComputerAsync). <paramref name="atStart"/>: the app's start,
+    /// whose banner then says so, as a tap's does; not every wakeup run's.
+    /// </summary>
+    private async Task ResumeUnfinishedDownloadsAsync(Task<bool> sync, bool atStart = false)
+    {
+        try
+        {
+            if (Downloads is not { } downloads) return;
+            // Not answering: the songs wait for it (a run on Wi-Fi, or every 15 minutes there).
+            if (!await sync) await downloads.WaitForComputerAsync();
+            else await downloads.ResumeUnfinishedAsync();
+            // Waiting for the computer, or for Wi-Fi (Wi-Fi only on mobile data).
+            if (atStart && !IsSuspended && downloads.WaitingText is { } waiting) Player.Notice = waiting;
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Account", $"Resuming downloads failed: {ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// The wakeup ran with nothing downloading (DownloadActivity): in a process the job itself started,
+    /// the start's own sync and resume (the app is not on screen, so the downloads it resumes run under
+    /// the job); later, a sync now, so the catalog says which songs the computer still has, then the
+    /// songs still asked for. A computer that does not answer resumes nothing: they wait for it, as at start.
+    /// </summary>
+    private async Task ResumeForWakeupAsync()
+    {
+        var startup = await _startupResume.Task;
+        if (!startup.IsCompleted)
+        {
+            await startup;
+            return;
+        }
+        if (Account is { IsSignedIn: true } account) await ResumeUnfinishedDownloadsAsync(SyncOnStartAsync(account));
+    }
+
+    /// <summary>Back in front: downloads waiting for the app (or for Wi-Fi) are looked at again.</summary>
+    partial void OnIsSuspendedChanged(bool value)
+    {
+        if (!value) _notifications?.OnForegrounded();
+        if (!value && _downloads is { } downloads) _ = downloads.ResumeWaitingAsync();
     }
 
     // Set once the saved queue has been read back (InitializeAsync).

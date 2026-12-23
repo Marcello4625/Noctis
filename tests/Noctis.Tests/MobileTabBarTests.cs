@@ -71,14 +71,14 @@ public class MobileTabBarTests : IDisposable
         window.UpdateLayout();
         Assert.True(shell.IsFavoritesRootVisible);
         Assert.False(shell.IsHomeRootVisible);
-        Assert.True(shell.FavoritesRoot.IsEmbedded);
-        Assert.Equal(new[] { "Loved" }, shell.FavoritesRoot.Songs.Select(t => t.Title));
+        Assert.True(shell.FavoritesRoot!.IsEmbedded);
+        Assert.Equal(new[] { "Loved" }, shell.FavoritesRoot!.Songs.Select(t => t.Title));
         Assert.True(view.FindControl<Grid>("FavoritesRoot")!.IsVisible);
 
         shell.SelectTabCommand.Execute(MobileTab.Playlists);
         window.UpdateLayout();
         Assert.True(shell.IsPlaylistsRootVisible);
-        Assert.True(shell.PlaylistsRoot.IsEmbedded);
+        Assert.True(shell.PlaylistsRoot!.IsEmbedded);
         Assert.DoesNotContain(view.GetVisualDescendants().OfType<Button>(), b => b.Name == "FavouriteSongsRow");
         window.Close();
     }
@@ -239,7 +239,8 @@ public class MobileTabBarTests : IDisposable
 
         // Apple Music's order: Home first, Search last.
         var names = new[] { "HomeTab", "FavoritesTab", "PlaylistsTab", "LibraryTab", "SearchTab" };
-        Assert.Equal(names.Length, view.FindControl<Grid>("TabBar")!.Children.Count);
+        // The default bar (Settings › Tab Bar can change it): Songs, Albums and Artists stand hidden.
+        Assert.Equal(names, view.FindControl<Grid>("TabBar")!.Children.Where(c => c.IsVisible).Select(c => c.Name));
         var xs = names.Select(n => view.FindControl<Button>(n)!).Select(b => b.TranslatePoint(default, view)!.Value.X).ToArray();
         Assert.Equal(xs.OrderBy(x => x), xs);
         window.Close();

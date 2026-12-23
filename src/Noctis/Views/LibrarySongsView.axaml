@@ -6,6 +6,7 @@
              xmlns:controls="using:Noctis.Controls"
              xmlns:conv="using:Noctis.Converters"
              xmlns:helpers="using:Noctis.Helpers"
+             xmlns:views="using:Noctis.Views"
              x:Class="Noctis.Views.LibrarySongsView"
              x:DataType="vm:LibrarySongsViewModel"
              Focusable="True"
@@ -27,7 +28,7 @@
              header to sort (again to flip), drag a divider to resize (double-click: automatic
              width), drag a header sideways to move the column, right-click for the column list.
              Title / Artist / Album flex with the window until resized; the rest keep their
-             widths. Composer and Format have no sort field, so their headers are labels.
+             widths. Composer has no sort field, so its header is a label.
              Margin 1,_,9,_ mirrors the track-list row insets (1px ListBoxItem border
              each side + 8px right padding) so header cells sit exactly over row cells. -->
         <controls:ColumnHeaderPanel x:Name="ColumnHeader" DockPanel.Dock="Top" Margin="1,0,9,8"
@@ -60,8 +61,8 @@
                     Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Left" HorizontalAlignment="Left" />
             <TextBlock controls:ColumnsPanel.Column="Composer" Text="{loc:T LibrarySongs.Composer}"
                        FontSize="12" FontWeight="SemiBold" Opacity="0.7" HorizontalAlignment="Left" VerticalAlignment="Center" />
-            <TextBlock controls:ColumnsPanel.Column="Format" Text="{loc:T LibrarySongs.Format}"
-                       FontSize="12" FontWeight="SemiBold" Opacity="0.7" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <Button controls:ColumnsPanel.Column="Format" Content="{loc:T LibrarySongs.Format}" Command="{Binding SortCommand}" CommandParameter="Format"
+                    Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Center" HorizontalAlignment="Center" />
             <Button controls:ColumnsPanel.Column="DateAdded" Content="{loc:T Main.DateAdded}" Command="{Binding SortCommand}" CommandParameter="Date Added"
                     Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Center" HorizontalAlignment="Center" />
             <Button controls:ColumnsPanel.Column="ReplayGain" Content="{loc:T LibrarySongs.ReplayGain}" Command="{Binding SortCommand}" CommandParameter="ReplayGain"
@@ -86,6 +87,13 @@
                      Margin="-8,0,0,0"
                      Padding="0,0,0,115"
                      x:Name="TrackList">
+            <!-- Rows scrolled off stay in the tree and take the next song (11-14: each row
+                 scrolled in was rebuilt and restyled, ~1.4 MB and the frame's whole budget). -->
+            <ListBox.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <controls:RetainingVirtualizingStackPanel />
+                </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
             <ListBox.Styles>
                 <Style Selector="ListBoxItem">
                     <Setter Property="Focusable" Value="False" />
@@ -241,19 +249,30 @@
                 <Style Selector="Border.row-body:pointerover controls|RatingStars.row-rating.rated">
                     <Setter Property="Opacity" Value="1" />
                 </Style>
-                <Style Selector="ListBoxItem.ctrl-selected Border.row-body">
-                    <Setter Property="Background" Value="#3FFFFFFF" />
-                </Style>
+                <!-- Ctrl-selected rows: the row container's select-ring overlay (Styles.axaml, GitHub #209). -->
                 <!-- MUST stay last: equal-origin Avalonia styles resolve by declaration order,
                      so this is what makes the box win on striped, hovered and ctrl-selected
                      rows alike. -->
                 <!-- Snap onto/off the fill; see AlbumDetailView (white flicker on dark accents).
                      Transitions must stay the first setter. -->
-                <Style Selector="Border.row-body.now-playing">
+                <Style Selector=":is(Window):not(.playing-title-only) Border.row-body.now-playing">
                     <Setter Property="Transitions">
                         <Transitions />
                     </Setter>
                     <Setter Property="Background" Value="{DynamicResource NowPlayingRowBrush}" />
+                </Style>
+                <!-- Lyric search (Discord, Cosmo 11-08): the matched line under the title. The
+                     title moves up beside the 36px artwork to make room for it. -->
+                <Style Selector="Grid.with-snippet">
+                    <!-- 13px title (~20) over the 11px line (~15): at 34 they touched. -->
+                    <Setter Property="MinHeight" Value="38" />
+                </Style>
+                <Style Selector="Grid.with-snippet > controls|HighlightTextBlock.one-line-explicit-title">
+                    <Setter Property="VerticalAlignment" Value="Top" />
+                </Style>
+                <Style Selector="Grid.with-snippet > Border.explicit-badge">
+                    <Setter Property="VerticalAlignment" Value="Top" />
+                    <Setter Property="Margin" Value="6,3,4,0" />
                 </Style>
             </ListBox.Styles>
             <ListBox.ItemTemplate>
@@ -266,7 +285,8 @@
 
                         <!-- Artwork + Title + Explicit badge -->
                         <Grid controls:ColumnsPanel.Column="Title"
-                              ColumnDefinitions="Auto,Auto,Auto"
+                              ColumnDefinitions="Auto,Auto,Auto,*"
+                              Classes.with-snippet="{Binding LyricsSearchSnippet, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                               ClipToBounds="True"
                               VerticalAlignment="Center"
                               LayoutUpdated="OnTitleCellLayoutUpdated">
@@ -279,7 +299,7 @@
                                     ClipToBounds="True"
                                     Margin="0,0,10,0"
                                     VerticalAlignment="Center"
-                                    Background="#18FFFFFF"
+                                    Background="{DynamicResource ChipBackground}"
                                     IsVisible="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Settings.ShowArtworkColumn, FallbackValue=True}">
                                 <Panel>
                                     <PathIcon Data="{StaticResource SongsIcon}"
@@ -339,6 +359,20 @@
                                            FontSize="8"
                                            Opacity="0.9" />
                             </Border>
+                            <!-- Spans into the star column so a long line never widens the title's
+                                 column (which would push the E badge). Width capped in
+                                 OnTitleCellLayoutUpdated. -->
+                            <TextBlock Grid.Column="1"
+                                       Grid.ColumnSpan="3"
+                                       Classes="lyric-snippet"
+                                       Text="{Binding LyricsSearchSnippet, StringFormat='“{0}”'}"
+                                       IsVisible="{Binding LyricsSearchSnippet, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                       FontSize="11"
+                                       Opacity="0.6"
+                                       TextWrapping="NoWrap"
+                                       MaxLines="1"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Bottom" />
                         </Grid>
 
                         <Border controls:ColumnsPanel.Column="Time">
@@ -378,16 +412,23 @@
                                                          TextTrimming="CharacterEllipsis"
                                                          VerticalAlignment="Center" />
                         </Button>
-                        <Border controls:ColumnsPanel.Column="Genre">
+                        <!-- Each genre opens its page, like the album page's genre links; the
+                             per-name hit test and hover box are the Artist cell's (Separator). -->
+                        <Button controls:ColumnsPanel.Column="Genre"
+                                Background="Transparent" BorderThickness="0" Padding="0" MinHeight="0"
+                                Cursor="Hand" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                helpers:ArtistCreditLink.IsEnabled="True"
+                                helpers:ArtistCreditLink.Separator=" · "
+                                Command="{Binding $parent[UserControl].((vm:LibrarySongsViewModel)DataContext).OpenGenreCommand}"
+                                CommandParameter="{Binding GenreDisplay}">
                             <controls:HighlightTextBlock Classes="accent-link"
                                                          DisplayText="{Binding GenreDisplay}"
                                                          HighlightText="{Binding $parent[UserControl].((vm:LibrarySongsViewModel)DataContext).SearchText}"
                                                          FontSize="12"
                                                          FontWeight="SemiBold"
                                                          TextTrimming="CharacterEllipsis"
-                                                         HorizontalAlignment="Left"
                                                          VerticalAlignment="Center" />
-                        </Border>
+                        </Button>
                         <Border controls:ColumnsPanel.Column="Favorite">
                             <!-- One-click favorite (Discord, Reuben Strides 2026-08-25): red when
                                  favorited, faint on row hover otherwise, invisible at rest so the
@@ -397,6 +438,7 @@
                                     Classes.is-favorite="{Binding IsFavorite}"
                                     Command="{Binding $parent[UserControl].((vm:LibrarySongsViewModel)DataContext).ToggleFavoriteCommand}"
                                     CommandParameter="{Binding}"
+                                    Click="OnRowHeartClick"
                                     ToolTip.Tip="{loc:T LibrarySongs.FavoriteTip}"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center">
@@ -428,59 +470,101 @@
                                        VerticalAlignment="Center" />
                         </Border>
 
-                        <!-- Optional columns: BPM / Bitrate / Sample rate -->
-                        <Border controls:ColumnsPanel.Column="Bpm">
-                            <TextBlock Text="{Binding Bpm}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"
-                                       IsVisible="{Binding !!Bpm}" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="Bitrate">
-                            <TextBlock Text="{Binding BitrateFormatted}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="SampleRate">
-                            <TextBlock Text="{Binding SampleRateFormatted}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
+                        <!-- Optional columns (hidden by default): a LazyCell builds its content only
+                             once its column is shown (11-15: 18 of a row's 51 controls). -->
+                        <!-- BPM / Bitrate / Sample rate -->
+                        <controls:LazyCell controls:ColumnsPanel.Column="Bpm">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding Bpm}"
+                                               FontSize="12" Opacity="0.5"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               IsVisible="{Binding !!Bpm}" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="Bitrate">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding BitrateFormatted}"
+                                               FontSize="12" Opacity="0.5"
+                                               TextTrimming="CharacterEllipsis"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="SampleRate">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <!-- Trimmed, not clipped mid-letter: a DSD label ("DSD64 2.8 MHz")
+                                         is wider than the column. -->
+                                    <TextBlock Text="{Binding SampleRateFormatted}"
+                                               FontSize="12" Opacity="0.5"
+                                               TextTrimming="CharacterEllipsis"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
 
                         <!-- GitHub #151: Year / Album Artist / Composer / Format / Date Added. -->
-                        <Border controls:ColumnsPanel.Column="Year">
-                            <TextBlock Text="{Binding Year}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"
-                                       IsVisible="{Binding !!Year}" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="AlbumArtist">
-                            <TextBlock Text="{Binding AlbumArtist}"
-                                       FontSize="12" Opacity="0.5"
-                                       TextTrimming="CharacterEllipsis"
-                                       HorizontalAlignment="Left" VerticalAlignment="Center" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="Composer">
-                            <TextBlock Text="{Binding Composer}"
-                                       FontSize="12" Opacity="0.5"
-                                       TextTrimming="CharacterEllipsis"
-                                       HorizontalAlignment="Left" VerticalAlignment="Center" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="Format">
-                            <TextBlock Text="{Binding CodecShortName}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="DateAdded">
-                            <TextBlock Text="{Binding DateAddedFormatted}"
-                                       FontSize="12" Opacity="0.5"
-                                       TextTrimming="CharacterEllipsis"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <Border controls:ColumnsPanel.Column="ReplayGain">
-                            <TextBlock Text="{Binding ReplayGainFormatted}"
-                                       FontSize="12" Opacity="0.5"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
+                        <controls:LazyCell controls:ColumnsPanel.Column="Year">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding Year}"
+                                               FontSize="12" Opacity="0.5"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               IsVisible="{Binding !!Year}" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="AlbumArtist">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding AlbumArtist}"
+                                               FontSize="12" Opacity="0.5"
+                                               TextTrimming="CharacterEllipsis"
+                                               HorizontalAlignment="Left" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="Composer">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding Composer}"
+                                               FontSize="12" Opacity="0.5"
+                                               TextTrimming="CharacterEllipsis"
+                                               HorizontalAlignment="Left" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="Format">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding CodecShortName}"
+                                               FontSize="12" Opacity="0.5"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="DateAdded">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding DateAddedFormatted}"
+                                               FontSize="12" Opacity="0.5"
+                                               TextTrimming="CharacterEllipsis"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
+                        <controls:LazyCell controls:ColumnsPanel.Column="ReplayGain">
+                            <controls:LazyCell.CellTemplate>
+                                <DataTemplate x:DataType="m:Track">
+                                    <TextBlock Text="{Binding ReplayGainFormatted}"
+                                               FontSize="12" Opacity="0.5"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </controls:LazyCell.CellTemplate>
+                        </controls:LazyCell>
 
                         <!-- 3-dots menu button -->
                         <Button controls:ColumnsPanel.Column="More"
@@ -522,6 +606,11 @@
                            HorizontalAlignment="Center"
                            TextAlignment="Center" />
             </StackPanel>
+
+            <!-- Floating selection bar (shared with the album and playlist pages): checkbox
+                 mode, or two or more rows selected. -->
+            <views:TrackSelectionBar x:Name="SelectionBar"
+                                     DataContext="{Binding Selection}" />
         </Grid>
 
         </DockPanel>

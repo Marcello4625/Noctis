@@ -91,7 +91,53 @@ public class CtrlSelectionScopeTests
         Assert.False(c.IsFavorite);
     }
 
+    /// <summary>"Add to Favorites" adds the whole selection: a song of it already there stays.
+    /// The menu stays open, so the next click on it still has the selection.</summary>
+    [AvaloniaFact]
+    public async Task Songs_FavoriteOnAMixedSelection_GoesOneWay_AndKeepsTheSelection()
+    {
+        var lib = new FakeLibraryService();
+        var (player, sidebar, persistence) = Shell(lib);
+        var vm = new LibrarySongsViewModel(lib, player, sidebar, persistence);
+        var (a, b) = (Trk("A"), Trk("B"));
+        b.IsFavorite = true;
+        vm.CtrlSelectedTracks = new List<Track> { a, b };
+
+        await vm.ToggleFavoriteCommand.ExecuteAsync(a);
+        Assert.True(a.IsFavorite);
+        Assert.True(b.IsFavorite);
+
+        await vm.ToggleFavoriteCommand.ExecuteAsync(a);
+        Assert.False(a.IsFavorite);
+        Assert.False(b.IsFavorite);
+    }
+
     // ── Playlist ──
+
+    /// <summary>12-06 lead review: the selected places are found in one pass over the playlist
+    /// (PlacesOf). Asking IndexOf for each selected place walked the list once per place, so a
+    /// Select All in a long playlist paid rows x rows on every selection change.</summary>
+    [AvaloniaFact]
+    public async Task Playlist_PlacesOfABigSelection_AreFoundInOnePass()
+    {
+        var (vm, _, _) = await PlaylistOf(Enumerable.Range(0, 8000).Select(i => "S" + i).ToArray());
+        var rows = vm.Rows();
+        var selected = new HashSet<PlaylistRow>(rows);
+        vm.PlacesOf(selected); // warm
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var perPlace = selected.Select(vm.IndexOf).ToList();
+        var perPlaceMs = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
+        var places = vm.PlacesOf(selected);
+        var onePassMs = sw.Elapsed.TotalMilliseconds;
+
+        Assert.Equal(rows, places.Select(p => p.Row));
+        Assert.Equal(Enumerable.Range(0, rows.Count), places.Select(p => p.Index));
+        Assert.Equal(perPlace.Order(), places.Select(p => p.Index));
+        TestContext.Current.TestOutputHelper?.WriteLine($"8,000 rows all selected: one pass {onePassMs:F2} ms, per place {perPlaceMs:F1} ms");
+        Assert.True(onePassMs * 5 < perPlaceMs, $"one pass {onePassMs:F2} ms, per place {perPlaceMs:F1} ms");
+    }
 
     private static async Task<(PlaylistViewModel vm, Playlist playlist, List<Track> tracks)> PlaylistOf(params string[] titles)
     {

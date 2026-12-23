@@ -80,6 +80,7 @@ public class LocalizationTests
     [InlineData("zh-CN", "zh-Hans")]
     [InlineData("ru-RU", "ru")]
     [InlineData("de-AT", "de")]
+    [InlineData("nl-BE", "nl")]
     [InlineData("pt-BR", "en")] // no Portuguese → English
     public void Resolve_MapsASettingToAShippedTranslation(string setting, string expected)
         => Assert.Equal(expected, Loc.Resolve(setting));
@@ -105,10 +106,37 @@ public class LocalizationTests
     }
 
     /// <summary>
+    /// {loc:T …, MacKeys=True} on macOS: Ctrl shortcuts read as ⌘ in every language, German's
+    /// "Strg" included (it stayed "Suchen (Strg+F)").
+    /// </summary>
+    [Theory]
+    [InlineData("Search (Ctrl+F)", "Search (⌘F)")]
+    [InlineData("Save (Ctrl+Enter)", "Save (⌘↩)")]
+    [InlineData("Suchen (Strg+F)", "Suchen (⌘F)")]
+    [InlineData("Speichern (Strg+Enter)", "Speichern (⌘↩)")]
+    [InlineData("Поиск (Ctrl+F)", "Поиск (⌘F)")]
+    public void MacKeys_WriteCtrlAndStrgAsCommand(string text, string expected)
+        => Assert.Equal(expected, TExtension.ToMacKeys(text));
+
+    /// <summary>
     /// GenerateResource dedupes names case-insensitively ("Duplicate resource name … ignored"),
     /// so a key that differs from another only by case is silently dropped from the compiled
     /// resources and renders as its raw key (Settings.Username next to Settings.USERNAME did).
     /// </summary>
+    /// <summary>Unison's lyrics are ODbL: showing them asks for this credit, and it stands nowhere
+    /// else in the app. Shortening the settings texts dropped it once (8d15476cf, in 1.8.0).</summary>
+    [Fact]
+    public void UnisonHint_KeepsItsLicenceCredit_InEveryLanguage()
+    {
+        var files = Directory.GetFiles(Path.Combine(FindRepoRoot(), "src", "Noctis.UI", "Localization"), "Strings*.resx");
+        Assert.NotEmpty(files);
+        foreach (var file in files)
+        {
+            var hint = XDocument.Load(file).Descendants("data").Single(d => (string?)d.Attribute("name") == "Settings.UnisonHint").Element("value")!.Value;
+            Assert.True(hint.Contains("Unison (unison.boidu.dev)"), Path.GetFileName(file));
+        }
+    }
+
     [Fact]
     public void EnglishKeys_AreUniqueIgnoringCase()
     {
@@ -148,6 +176,32 @@ public class LocalizationTests
         Assert.Equal(shipped, Loc.KnownCultures.OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
+    /// <summary>
+    /// Settings said "tray" and "Recycle Bin" on macOS. Loc.Platform reads the key's Mac wording
+    /// there; a language without that wording keeps its own text rather than switching to English.
+    /// </summary>
+    [AvaloniaFact]
+    public void Platform_UsesTheMacWording_OnlyOnMacAndOnlyWhereTheLanguageHasIt()
+    {
+        try
+        {
+            Loc.Instance.SetCulture("en");
+            Assert.Equal("Minimize to tray", Loc.Platform("Settings.MinimizeTray", isMac: false));
+            Assert.Equal("Minimize to the menu bar", Loc.Platform("Settings.MinimizeTray", isMac: true));
+            // No Mac wording for this key: the key itself.
+            Assert.Equal(Loc.T("Nav.Home"), Loc.Platform("Nav.Home", isMac: true));
+
+            Loc.Instance.SetCulture("ru");
+            Assert.Equal("Сворачивать в строку меню", Loc.Platform("Settings.MinimizeTray", isMac: true));
+
+            // Every language now has its own Mac wording (11-23): Spanish shows it, never the English one.
+            Loc.Instance.SetCulture("es");
+            Assert.Equal("Minimizar a la barra de menús", Loc.Platform("Settings.MinimizeTray", isMac: true));
+            Assert.Equal("Minimizar a la bandeja", Loc.Platform("Settings.MinimizeTray", isMac: false));
+        }
+        finally { Loc.Instance.SetCulture("en"); }
+    }
+
     [AvaloniaFact]
     public void Russian_LoadsFromItsSatelliteAssembly()
     {
@@ -156,6 +210,87 @@ public class LocalizationTests
             Loc.Instance.SetCulture("ru");
             Assert.Equal("Главная", Loc.T("Nav.Home"));
             Assert.Equal("Песен: 12", Loc.T("QueueToast.SongCount", 12));
+        }
+        finally { Loc.Instance.SetCulture("en"); }
+    }
+
+    /// <summary>
+    /// Settings › Reset's confirm text was built from English literals in SettingsViewModel, so it
+    /// stayed English in every language. It comes from the strings now: the playlists it deletes,
+    /// what it clears and what it keeps.
+    /// </summary>
+    [AvaloniaFact]
+    public void ResetConfirmDetail_ComesFromTheStrings()
+    {
+        try
+        {
+            Loc.Instance.SetCulture("en");
+            var none = Noctis.ViewModels.SettingsViewModel.BuildResetConfirmDetail(0);
+            Assert.Equal(Loc.T("Settings.ResetConfirmClears") + " " + Loc.T("Settings.ResetConfirmKeeps"), none);
+            Assert.DoesNotContain("playlist", none, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("music folder list", none);
+            Assert.Contains("connected phones", none);
+            Assert.Contains("sign-ins", none);
+            Assert.StartsWith(Loc.T("Settings.ResetConfirmOnePlaylist") + " ", Noctis.ViewModels.SettingsViewModel.BuildResetConfirmDetail(1));
+            Assert.StartsWith("All 7 playlists are deleted for good. ", Noctis.ViewModels.SettingsViewModel.BuildResetConfirmDetail(7));
+
+            Loc.Instance.SetCulture("ru");
+            var ru = Noctis.ViewModels.SettingsViewModel.BuildResetConfirmDetail(7);
+            Assert.StartsWith("Все плейлисты будут удалены навсегда: 7. ", ru);
+            Assert.DoesNotMatch("[A-Za-z]{4,}", ru);
+        }
+        finally { Loc.Instance.SetCulture("en"); }
+    }
+
+    /// <summary>
+    /// Settings status lines that were English literals in SettingsViewModel (artist credits on one
+    /// track, an unreachable music folder) come from the strings, one track and many apart.
+    /// </summary>
+    [AvaloniaFact]
+    public void SettingsStatusLines_ComeFromTheStrings()
+    {
+        try
+        {
+            Loc.Instance.SetCulture("en");
+            Assert.Equal("Artist credits updated on 1 track.", Noctis.ViewModels.SettingsViewModel.ArtistCreditsUpdatedText(1));
+            Assert.Equal("Artist credits updated on 1,234 tracks.", Noctis.ViewModels.SettingsViewModel.ArtistCreditsUpdatedText(1234));
+
+            Loc.Instance.SetCulture("ru");
+            Assert.Equal("Исполнители обновлены у 1 трека.", Noctis.ViewModels.SettingsViewModel.ArtistCreditsUpdatedText(1));
+            Assert.Equal(@"Нет доступа к A:\Music — медиатека не изменена. Проверьте диск и обновите.",
+                Noctis.ViewModels.SettingsViewModel.ScanAbortedStatus(new[] { @"A:\Music" }));
+            Assert.Equal("Неверный токен или ошибка сети.", Loc.T("Settings.ListenBrainzTokenOrNetwork"));
+        }
+        finally { Loc.Instance.SetCulture("en"); }
+    }
+
+    /// <summary>
+    /// Settings › Integrations › Music Server: the status line's texts came from English literals in
+    /// the Jellyfin/Subsonic clients. They come from the strings now; a server's own error text
+    /// stays as the server sent it.
+    /// </summary>
+    [AvaloniaFact]
+    public void MusicServerStatusLines_ComeFromTheStrings()
+    {
+        try
+        {
+            Loc.Instance.SetCulture("en");
+            Assert.Equal("Connected", Noctis.Services.MediaServer.MediaServerConnectResult.Ok().Message);
+            Assert.Equal("Wrong username or password.", Noctis.Services.MediaServer.SubsonicClient.ClassifyError(40, "x").Message);
+
+            Loc.Instance.SetCulture("ru");
+            Assert.Equal("Подключено", Noctis.Services.MediaServer.MediaServerConnectResult.Ok().Message);
+            Assert.Equal("Неверное имя пользователя или пароль.", Noctis.Services.MediaServer.SubsonicClient.ClassifyError(40, "x").Message);
+            Assert.Equal("Не найдено на сервере: Album not found", Noctis.Services.MediaServer.SubsonicClient.ClassifyError(70, "Album not found").Message);
+            Assert.Equal("Ошибка сервера (код 99).", Noctis.Services.MediaServer.SubsonicClient.ClassifyError(99, "").Message);
+            Assert.Equal(Loc.T("Settings.Server.NoResponse"),
+                Noctis.Services.MediaServer.MediaServerConnectResult.FromTransportException(new OperationCanceledException()).Message);
+            Assert.Null(Noctis.Services.MediaServer.MediaServerUrl.TryNormalizeBase("http://music.example.com", out _, out var insecure));
+            Assert.Equal(Loc.T("Settings.Server.PlainHttp"), insecure);
+            Assert.DoesNotMatch("[A-Za-z]{4,}", insecure.Replace("http", ""));
+
+            Loc.Instance.SetCulture("de");
+            Assert.Equal("Verbunden", Noctis.Services.MediaServer.MediaServerConnectResult.Ok().Message);
         }
         finally { Loc.Instance.SetCulture("en"); }
     }
@@ -205,6 +340,34 @@ public class LocalizationTests
                 Assert.False(value.TrimEnd().EndsWith('…') || value.TrimEnd().EndsWith("..."),
                     $"{Path.GetFileName(file)} {key} = \"{value}\" ends in an ellipsis");
     }
+
+    /// <summary>
+    /// The phone's Hidden row sits in Settings' Library group (SettingsPage.axaml, caption
+    /// Tab.Library), so the banner after Hide Song names Settings › Library › Hidden in every
+    /// language, with the same words as the group caption and the row.
+    /// </summary>
+    [Fact]
+    public void MobileHiddenNotice_NamesTheLibraryGroupAndTheHiddenRow()
+    {
+        var dir = Path.Combine(FindRepoRoot(), "src", "Noctis.UI", "Localization");
+        foreach (var file in Directory.GetFiles(dir, "Strings*.resx"))
+        {
+            var values = ReadValues(file);
+            var notice = values["Mobile.HiddenNotice"];
+            var library = values.TryGetValue("Tab.Library", out var l) ? l : ReadValues(Path.Combine(dir, "Strings.resx"))["Tab.Library"];
+            var hidden = values["Mobile.Settings.Hidden"];
+            var path = library.Trim() + " › " + hidden.Trim();
+            Assert.True(notice.Contains(path, StringComparison.Ordinal),
+                $"{Path.GetFileName(file)} Mobile.HiddenNotice = \"{notice}\" doesn't name \"{path}\"");
+        }
+    }
+
+    [Theory]
+    [InlineData("LyricShare.LyricsPage")]
+    [InlineData("ShareLyrics.PageRangeSummary")]
+    [InlineData("LyricShare.SafeZones")]
+    public void LyricsPageKeys_ExistInEnglish(string key)
+        => Assert.True(ReadValues(Path.Combine(FindRepoRoot(), "src", "Noctis.UI", "Localization", "Strings.resx")).ContainsKey(key));
 
     private static Dictionary<string, string> ReadValues(string resxPath)
         => XDocument.Load(resxPath).Root!

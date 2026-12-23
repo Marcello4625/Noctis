@@ -101,6 +101,41 @@ public class SettingsSearchIndexTests
         Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, anim.Classes);
     }
 
+    /// <summary>12-13: a search that found the Discord card left "Scrobbling" standing alone
+    /// under it. A title goes when the search hid every card up to the next title.</summary>
+    [AvaloniaFact]
+    public void Apply_HidesASectionTitle_WhoseCardsAreAllHidden_AndRestores()
+    {
+        TextBlock Title(string text)
+        {
+            var t = new TextBlock { Text = text };
+            t.Classes.Add(SettingsSearchIndex.SectionTitleClass);
+            return t;
+        }
+        var panel = new StackPanel();
+        var discordTitle = Title("Discord");
+        var discord = Card("Discord Rich Presence");
+        var scrobblingTitle = Title("Scrobbling");
+        var lastFm = Card("Last.fm Scrobbling");
+        var listenBrainz = Card("ListenBrainz");
+        foreach (var c in new Control[] { discordTitle, discord, scrobblingTitle, lastFm, listenBrainz })
+            panel.Children.Add(c);
+        var index = SettingsSearchIndex.Build(new[] { ("Integrations", (Control)panel) });
+
+        index.Apply("rich presence");
+        Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, discordTitle.Classes);
+        Assert.Contains(SettingsSearchIndex.HiddenClass, scrobblingTitle.Classes);
+
+        // One of its cards matches: the title stays.
+        index.Apply("listenbrainz");
+        Assert.Contains(SettingsSearchIndex.HiddenClass, discordTitle.Classes);
+        Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, scrobblingTitle.Classes);
+
+        index.Apply("");
+        Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, discordTitle.Classes);
+        Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, scrobblingTitle.Classes);
+    }
+
     /// <summary>End to end through the real SettingsView: typing in the rail's search box
     /// filters cards, badges the rail, and jumps to the first section with hits.</summary>
     [AvaloniaFact]
@@ -118,11 +153,14 @@ public class SettingsSearchIndexTests
             var box = view.FindControl<TextBox>("SettingsSearchBox");
             Assert.NotNull(box);
 
-            box!.Text = "minimize to tray";
+            // macOS says "menu bar" for the tray (Loc.Platform).
+            var minimizeLabel = Noctis.Localization.Loc.Platform("Settings.MinimizeTray");
+            box!.Text = minimizeLabel.ToLowerInvariant();
             var cards = view.GetLogicalDescendants().OfType<Border>()
                 .Where(b => b.Classes.Contains(SettingsSearchIndex.CardClass)).ToList();
-            var trayCard = cards.Single(c => c.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text == "Minimize to tray"));
-            var animCard = cards.Single(c => c.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text == "Text Animation"));
+            var trayCard = cards.Single(c => c.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text == minimizeLabel));
+            // Layout B (owner 12-19): Appearance › Scrolling text, whose note line is the old Text Animation row's description.
+            var animCard = cards.Single(c => c.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text == "Scrolls titles and names that are too long to fit."));
             Assert.DoesNotContain(SettingsSearchIndex.HiddenClass, trayCard.Classes);
             Assert.Contains(SettingsSearchIndex.HiddenClass, animCard.Classes);
             Assert.True(vm.Sections.Single(s => s.Key == SettingsViewModel.TabGeneral).MatchCount >= 1);
@@ -178,6 +216,35 @@ public class SettingsSearchIndexTests
             Assert.False(Has(view.FindControl<Control>("AboutTabPanel")!, "Developer Mode"));
             Assert.True(Has(view.FindControl<Control>("LibraryTabPanel")!, "Group Artists By"));
             Assert.True(Has(view.FindControl<Control>("PlayerTabPanel")!, "Mini Player Design"));
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Rows that come from a template (the Shortcuts tab's action rows, General's sidebar
+    /// page rows) are searchable from a cold open, before their page was ever shown.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task SettingsView_TemplatedRows_AreSearchable_BeforeTheirPageWasShown()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "NoctisTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var vm = new SettingsViewModel(new PersistenceService(root), new FakeLibraryService(), new NoOpPlayHistory());
+            await vm.LoadAsync();
+            var view = new SettingsView { DataContext = vm };
+            var window = new Window { Width = 920, Height = 720, Content = view };
+            window.Show();
+
+            var box = view.FindControl<TextBox>("SettingsSearchBox")!;
+            box.Text = "Play / Pause";
+            Assert.True(vm.Sections.Single(s => s.Key == SettingsViewModel.TabShortcuts).MatchCount >= 1);
+
+            box.Text = "Start page";
+            Assert.True(vm.Sections.Single(s => s.Key == SettingsViewModel.TabGeneral).MatchCount >= 1);
         }
         finally
         {

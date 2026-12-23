@@ -68,6 +68,34 @@ public partial class LyricsSearchViewModel : ViewModelBase
 
     public string NoLyricsLabel => Loc.T(IsMarkedNoLyrics ? "LyricsSearch.UnmarkNoLyrics" : "LyricsSearch.MarkNoLyrics");
 
+    /// <summary>GitHub #212: nothing online fits — type or paste the lyrics instead (the lyrics
+    /// page's Add Lyrics). Set by the lyrics page; null: the footer doesn't offer it.</summary>
+    internal Action? AddOwnLyrics { get; init; }
+
+    public bool CanAddOwnLyrics => AddOwnLyrics != null;
+
+    /// <summary>Closes the search, then opens the lyrics editor.</summary>
+    [RelayCommand]
+    private void AddLyrics()
+    {
+        Close();
+        AddOwnLyrics?.Invoke();
+    }
+
+    /// <summary>GitHub #317: opens Lyrics Studio on this song, to time or fix its lyrics. Set by
+    /// the lyrics page; null: not offered.</summary>
+    internal Action? OpenStudio { get; init; }
+
+    public bool CanOpenStudio => OpenStudio != null;
+
+    /// <summary>Closes the search, then opens Lyrics Studio on the song.</summary>
+    [RelayCommand]
+    private void OpenInStudio()
+    {
+        Close();
+        OpenStudio?.Invoke();
+    }
+
     /// <summary>"No Lyrics" / "Has Lyrics": marks or unmarks the song, then closes.</summary>
     [RelayCommand]
     private void ToggleNoLyrics()
@@ -88,7 +116,14 @@ public partial class LyricsSearchViewModel : ViewModelBase
     [ObservableProperty] private string _artist;
     [ObservableProperty] private string _title;
     [ObservableProperty] private bool _isSearching;
-    [ObservableProperty] private string _statusText = string.Empty;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PreviewPlaceholder))]
+    private string _statusText = string.Empty;
+
+    /// <summary>The preview pane's line while it has nothing to show (owner 12-12: the footer's
+    /// status moved here): what the search says ("Searching…", nothing found, a failure), else
+    /// the pick-a-source hint.</summary>
+    public string PreviewPlaceholder => string.IsNullOrEmpty(StatusText) ? Loc.T("LyricsSearch.SelectToPreview") : StatusText;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PreviewText), nameof(HasPreview), nameof(PreviewDetail))]
@@ -160,8 +195,9 @@ public partial class LyricsSearchViewModel : ViewModelBase
             // A source that said it was busy answered: the connection works, so "check your
             // internet connection" would be wrong (lrc.red's 503, live 10-19).
             var busy = string.Join(", ", hits.Where(h => h.Busy).Select(h => h.Source));
+            // Owner 12-12: no "Best match: X" line, the row's Best badge says it.
             StatusText = best != null
-                ? (auto ? Loc.T("LyricsSearch.BestMatch", bestSource) : string.Empty)
+                ? string.Empty
                 : hits.Count > 0 && hits.All(h => h.Errored)
                     ? busy.Length > 0 ? Loc.T("LyricsSearch.BusyStatus", busy) : Loc.T("LyricsSearch.Failed")
                     : Loc.T("LyricsSearch.NotFound");

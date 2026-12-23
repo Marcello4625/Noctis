@@ -222,13 +222,16 @@ public static class SendToFolderPlanner
     private static List<string> FindLyrics(string source, Func<string, FileProbe?> probe)
     {
         var found = new List<string>();
-        var stem = Stem(source);
+        // Every place the song's lyrics can be (Settings > Lyrics > Lyrics location), in read order.
+        var name = Path.GetFileNameWithoutExtension(source);
+        var stems = LyricsSidecarLocator.SearchDirectories(source).Select(dir => Path.Combine(dir, name)).ToList();
+        if (stems.Count == 0) stems.Add(Stem(source));
         foreach (var spellings in LyricsExtensions)
         {
             foreach (var ext in spellings)
             {
-                var candidate = stem + ext;
-                if (probe(candidate) is null) continue;
+                var candidate = stems.Select(s => s + ext).FirstOrDefault(c => probe(c) is not null);
+                if (candidate is null) continue;
                 found.Add(candidate);
                 break;
             }
@@ -564,7 +567,7 @@ public sealed class SendToFolderService : ISendToFolderService
             var b = Path.GetFullPath(target);
             if (OperatingSystem.IsWindows())
                 return string.Equals(Path.GetPathRoot(a), Path.GetPathRoot(b), StringComparison.OrdinalIgnoreCase);
-            var mounts = DriveInfo.GetDrives().Select(d => d.RootDirectory.FullName).ToList();
+            var mounts = Noctis.Helpers.MountTable.Drives().Select(d => d.RootDirectory.FullName).ToList();
             return string.Equals(MountOf(a, mounts), MountOf(b, mounts), StringComparison.Ordinal);
         }
         catch { return false; }

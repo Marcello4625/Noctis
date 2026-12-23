@@ -13,6 +13,20 @@ public sealed record NoctisAccount
 {
     /// <summary>"https://host:port", no trailing slash, no path.</summary>
     public required string ServerUrl { get; init; }
+    /// <summary>The computer's other addresses from its QR code (it lists up to four), tried in
+    /// turn when <see cref="ServerUrl"/> stops answering; empty for a password sign-in.</summary>
+    public IReadOnlyList<string> OtherServerUrls { get; init; } = Array.Empty<string>();
+    /// <summary>
+    /// The computer's public address ("https://music.example.com"; 12-12), from its QR code or
+    /// typed at sign-in; null for a computer that has none. It is <see cref="ServerUrl"/> or one
+    /// of <see cref="OtherServerUrls"/>, and the one address trusted by its web certificate (a
+    /// reverse proxy's, renewed every few weeks) as well as by the pin: <see cref="IsPublic"/>.
+    /// </summary>
+    public string? PublicUrl { get; init; }
+
+    /// <summary>Whether <paramref name="url"/> is this account's public address.</summary>
+    public bool IsPublic(string? url) =>
+        !string.IsNullOrEmpty(PublicUrl) && string.Equals(url, PublicUrl, StringComparison.OrdinalIgnoreCase);
     public required string UserName { get; init; }
     /// <summary>The per-device API key ("nk_…") from noctisSignIn.</summary>
     public required string DeviceKey { get; init; }
@@ -36,76 +50,6 @@ public sealed record NoctisAccount
     public override string ToString() => $"NoctisAccount {{ UserName = {UserName}, ServerUrl = {ServerUrl}, DeviceName = {DeviceName} }}";
 }
 
-/// <summary>Whether the computer's Last.fm and ListenBrainz are signed in and on.</summary>
-public sealed record ComputerScrobbling(bool LastFm, bool ListenBrainz);
-
-/// <summary>
-/// A play's scrobble verdict, sent with it to the computer (noctisScrobble=). The phone records a
-/// play when it starts, before it knows whether it will count, so the verdict follows later.
-/// </summary>
-public enum PlayScrobble
-{
-    /// <summary>Passed the rule in Through Computer mode: the computer sends it on.</summary>
-    Computer,
-    /// <summary>Passed the rule in From This Phone mode: the phone sent it (or chose not to); never again.</summary>
-    Phone,
-    /// <summary>Did not pass the rule (skipped, too short): counted only.</summary>
-    No,
-}
-
-/// <summary>The words noctisScrobble= carries.</summary>
-public static class PlayScrobbleWire
-{
-    /// <summary>Held: the verdict is not in yet (never sent).</summary>
-    public const string Pending = "pending";
-
-    public static string Of(PlayScrobble verdict) => verdict switch
-    {
-        PlayScrobble.Computer => "computer",
-        PlayScrobble.Phone => "phone",
-        _ => "no",
-    };
-}
-
-/// <summary>Why a server call failed, for the UI to word.</summary>
-public enum NoctisErrorKind
-{
-    Unreachable,
-    /// <summary>The certificate no longer matches the pinned fingerprint.</summary>
-    CertificateChanged,
-    BadCredentials,
-    /// <summary>Too many failed sign-ins; retry later.</summary>
-    LockedOut,
-    /// <summary>Sync is turned off on the desktop (Subsonic error 50).</summary>
-    SyncDisabled,
-    /// <summary>The device key was revoked or is unknown.</summary>
-    SignedOut,
-    InvalidAddress,
-    Server,
-    /// <summary>The phone is too full to download more (a reserve is always left free).</summary>
-    StorageFull,
-    /// <summary>The desktop lists the song but its file is gone from the computer (download error 70).</summary>
-    FileMissing,
-    /// <summary>First contact: something answered at the address, but not a Noctis server over
-    /// https (another web page, a plain-http port, a router login).</summary>
-    NotNoctis,
-    /// <summary>First contact: the address's name does not resolve ("studio-pc.lan" typed wrong).</summary>
-    UnknownHost,
-    /// <summary>The desktop answers but is too old to sign phones in (no noctisSignIn).</summary>
-    Outdated,
-    /// <summary>Downloads are set to Wi-Fi only and the phone is on mobile data.</summary>
-    WifiRequired,
-    /// <summary>QR sign-in: the code is not (or no longer) valid — expired, already used, or
-    /// replaced by a newer one. The server does not say which.</summary>
-    PairingExpired,
-}
-
-public sealed class NoctisServerException(NoctisErrorKind kind, string message, Exception? inner = null)
-    : Exception(message, inner)
-{
-    public NoctisErrorKind Kind { get; } = kind;
-}
-
 public enum NoctisSyncStage { Idle, Catalog, Covers, State, Playlists, Plays, Done, Failed }
 
 public sealed record NoctisSyncProgress(NoctisSyncStage Stage, int Done, int Total);
@@ -113,7 +57,21 @@ public sealed record NoctisSyncProgress(NoctisSyncStage Stage, int Done, int Tot
 public sealed record NoctisSyncResult(int Songs, int Playlists, int StateChangesPulled, int StateChangesPushed, int PlaysSent);
 
 /// <param name="Missing">Of <paramref name="Failed"/>, the songs whose file is missing on the computer.</param>
-public sealed record NoctisDownloadProgress(int Pending, int Completed, int Failed, long BytesUsed, int Missing = 0);
+/// <param name="CalledOff">Sign-out or Remove All Downloads stopped every download (running or paused):
+/// nothing is left to download, so the notification goes and the background keeping ends now.</param>
+/// <param name="Waiting">In a batch's last report: its songs left waiting, not failed, because the
+/// computer could not be reached or Wi-Fi went with Wi-Fi only on (<paramref name="WaitsForWifi"/>).
+/// They stay asked for and go on by themselves.</param>
+public sealed record NoctisDownloadProgress(int Pending, int Completed, int Failed, long BytesUsed, int Missing = 0, bool CalledOff = false,
+    int Waiting = 0, bool WaitsForWifi = false)
+{
+    /// <summary>The songs asked for: a failed one stays counted ("Downloading 1 of 3 · 1 failed"),
+    /// where Completed + Pending shrank the total with every failure.</summary>
+    public int Total => Pending + Completed + Failed;
+
+    /// <summary>The songs handled so far, landed or failed: how far the bar has come.</summary>
+    public int Handled => Completed + Failed;
+}
 
 /// <summary>Sending the phone's own songs to the computer: <paramref name="Done"/> of <paramref name="Total"/> handled.</summary>
 public sealed record NoctisUploadProgress(int Done, int Total);
@@ -123,13 +81,6 @@ public sealed record NoctisUploadProgress(int Done, int Total);
 /// <param name="Failed">Songs that could not be read or sent; the next press tries them again.</param>
 /// <param name="Previously">Songs sent by an earlier press, not asked about again.</param>
 public sealed record NoctisUploadResult(int Sent, int AlreadyThere, int Failed, int Previously);
-
-/// <summary>
-/// Builds the HTTP handler the account service talks through. The service passes a
-/// certificate check (true = accept); the platform wires it into its TLS stack. Windows and
-/// tests use a SocketsHttpHandler; Android an HttpClientHandler (AndroidMessageHandler).
-/// </summary>
-public delegate HttpMessageHandler NoctisHandlerFactory(Func<X509Certificate2, bool> acceptCertificate);
 
 public interface INoctisAccountService
 {
@@ -162,19 +113,37 @@ public interface INoctisAccountService
     /// </summary>
     Task<string> ProbeFingerprintAsync(string serverUrl, CancellationToken ct = default);
 
+    /// <summary><see cref="ProbeFingerprintAsync"/>, and whether the platform trusts the certificate
+    /// for the address's name (a reverse proxy at a public domain; never the computer's own).</summary>
+    async Task<NoctisProbe> ProbeAsync(string serverUrl, CancellationToken ct = default)
+        => new(await ProbeFingerprintAsync(serverUrl, ct).ConfigureAwait(false), false);
+
     /// <summary>Signs in with the fingerprint the user confirmed; stores the device key.</summary>
     Task SignInAsync(string serverUrl, string userName, string password, string confirmedFingerprint,
         CancellationToken ct = default);
 
     /// <summary>
+    /// Signs in at a public address whose certificate the platform trusts (<see cref="NoctisProbe.WebTrusted"/>):
+    /// nothing to compare by eye, and the address is kept as the account's public one, so a
+    /// renewed certificate does not sign the phone out. <paramref name="seenFingerprint"/> is
+    /// the certificate the probe saw.
+    /// </summary>
+    Task SignInAtPublicAddressAsync(string serverUrl, string userName, string password, string seenFingerprint,
+        CancellationToken ct = default)
+        => SignInAsync(serverUrl, userName, password, seenFingerprint, ct);
+
+    /// <summary>
     /// Signs in with the desktop's QR code: tries its addresses in order, each through a client
     /// pinned to the code's fingerprint, so the one-time secret is only ever sent over a TLS
     /// connection to that certificate. Stores the device key and pin as a password sign-in does.
+    /// A code that names the computer's public address is tried there last (the phone is not at
+    /// home), over a connection the platform trusts for that name or that shows the pin.
     /// </summary>
     Task SignInWithPairingAsync(Noctis.Services.Server.PairingPayload pairing, CancellationToken ct = default);
 
     /// <summary>Revokes this device's key on the server (best effort), forgets the account,
-    /// removes the desktop's songs from the phone library and, if asked, the downloads.</summary>
+    /// removes the desktop's songs from the phone library and, if asked, the downloads (kept, their
+    /// songs stay and play, <see cref="IsNotOnComputer"/>).</summary>
     Task SignOutAsync(bool removeDownloads, CancellationToken ct = default);
 
     /// <summary>Full sync: catalog, covers, favorites/ratings, playlists, queued plays.</summary>
@@ -186,6 +155,9 @@ public interface INoctisAccountService
     /// <summary>Queue a play that has just started, held until <see cref="DecidePlay"/> says whether
     /// it passed the scrobble rule (the computer sends on only those, in Through Computer mode).</summary>
     void RecordStartedPlay(Track track, DateTime playedUtc) => RecordPlay(track, playedUtc);
+
+    /// <summary>A desktop song's play kept on the phone (Share with Computer off): never sent.</summary>
+    void RecordKeptPlay(Track track, DateTime playedUtc) { }
 
     /// <summary>The scrobble verdict for the latest play of <paramref name="track"/> still held by
     /// <see cref="RecordStartedPlay"/>; it is sent with that verdict on the next sync.</summary>
@@ -203,12 +175,39 @@ public interface INoctisAccountService
     /// does nothing signed out.</summary>
     Task SavePlayQueueAsync(PlayQueueShare share, CancellationToken ct = default) => Task.CompletedTask;
 
-    /// <summary>One of the computer's playlists (synced, not made on the phone).</summary>
+    // ── The computer's own player (Account › Remote) ──
+
+    /// <summary>What the computer's player is doing; with <paramref name="withQueue"/>, its Up Next
+    /// too. Throws <see cref="NoctisServerException"/> (Unreachable, Outdated, RemoteNotAllowed…).</summary>
+    Task<ComputerPlayback> GetComputerPlaybackAsync(bool withQueue, CancellationToken ct = default) =>
+        Task.FromException<ComputerPlayback>(new NoctisServerException(NoctisErrorKind.Outdated, "No remote."));
+
+    /// <summary>Runs one press of the remote on the computer and returns its player after it.</summary>
+    Task<ComputerPlayback> ControlComputerAsync(ComputerCommand command, bool withQueue, CancellationToken ct = default) =>
+        Task.FromException<ComputerPlayback>(new NoctisServerException(NoctisErrorKind.Outdated, "No remote."));
+
+    /// <summary>A local file of the computer's cover of <paramref name="albumId"/>: the one a sync
+    /// fetched, else fetched now into the same place. Null when the computer has none.</summary>
+    Task<string?> GetComputerCoverAsync(Guid albumId, CancellationToken ct = default) => Task.FromResult<string?>(null);
+
+    /// <summary>getNoctisAnimatedCover: the computer's animated cover of <paramref name="albumId"/> into
+    /// <paramref name="destination"/>, or NotModified when <paramref name="etag"/> is still its version.
+    /// None when signed out, or the computer has none (or is older than the call). Throws
+    /// NoctisServerException when the computer cannot be reached.</summary>
+    Task<AnimatedCoverDownload> FetchAnimatedCoverAsync(Guid albumId, string destination, string? etag, CancellationToken ct) =>
+        Task.FromResult(new AnimatedCoverDownload(AnimatedCoverFetch.None, null));
+
+    /// <summary>A playlist kept in step with the computer: one of the computer's, or one the phone made
+    /// and a sync has sent there. One made on the phone since the last sync is not, yet.</summary>
     bool IsSyncedPlaylist(Guid playlistId) => false;
 
-    /// <summary>The phone deleted a playlist: one of the computer's is deleted there too on the
-    /// next sync (instead of being restored as a stale save's loss); a phone-only one is ignored.</summary>
+    /// <summary>The phone deleted a playlist: one kept in step with the computer is deleted there too
+    /// on the next sync (instead of being restored as a stale save's loss); one not sent yet is ignored.</summary>
     void RecordPlaylistDeleted(Guid playlistId) { }
+
+    /// <summary>The phone removed a playlist's custom cover: one of the computer's loses it there too
+    /// on the next sync; a phone-only one is ignored.</summary>
+    void RecordPlaylistCoverRemoved(Guid playlistId) { }
 
     // ── Downloads ──
     bool IsRemote(Track track);
@@ -218,12 +217,59 @@ public interface INoctisAccountService
     /// desktop's id). Null for a song only the phone has.</summary>
     Guid? DesktopIdOf(Track track) => IsRemote(track) ? track.Id : null;
     bool IsDownloaded(Track track);
+
+    /// <summary>When the phone saved <paramref name="track"/>'s offline copy (the file's time), null
+    /// when it has none or the host cannot tell: Home's Downloaded rail puts the newest first.</summary>
+    DateTime? DownloadedAt(Track track) => null;
     long DownloadedBytes { get; }
     int DownloadedCount { get; }
     Task DownloadAsync(IEnumerable<Track> tracks, CancellationToken ct = default);
     Task DownloadAllAsync(CancellationToken ct = default);
     Task RemoveDownloadsAsync(IEnumerable<Track> tracks);
     Task RemoveAllDownloadsAsync();
+
+    /// <summary>The system stopped the background job the downloads ran under (IDownloadKeeper.Paused):
+    /// the running downloads stop, their partial files go, nothing is removed or counted as failed.</summary>
+    Task PauseDownloadsAsync() => Task.CompletedTask;
+
+    /// <summary>The download notification's Cancel: the running downloads stop (the song in flight
+    /// too, its .part deleted), songs downloaded already stay, and nothing is left asked for (no
+    /// resume at the next start, no wait for Wi-Fi or the computer). Ends with a called-off report.</summary>
+    Task CancelDownloadsAsync() => Task.CompletedTask;
+
+    /// <summary>Goes on with paused downloads: as <see cref="DownloadAsync"/>, except that a song
+    /// removed (Remove Download) while they were paused stays removed.</summary>
+    Task ResumeDownloadsAsync(IEnumerable<Track> tracks, CancellationToken ct = default) => DownloadAsync(tracks, ct);
+
+    /// <summary>The songs a download run left unfinished (the app ended mid-way, or the system paused
+    /// it) and still asked for: on the computer signed in to now, still listed by it, neither
+    /// downloaded nor removed since. Empty when signed out. The next start resumes them
+    /// (DownloadActivity.ResumeUnfinishedAsync).</summary>
+    Task<IReadOnlyList<Track>> UnfinishedDownloadsAsync() => Task.FromResult<IReadOnlyList<Track>>(Array.Empty<Track>());
+
+    /// <summary>Settings › Downloads › Wi-Fi only is on and the phone is on mobile data: a download
+    /// now would be refused, so resumed downloads wait for Wi-Fi.</summary>
+    Task<bool> DownloadsWaitForWifiAsync() => Task.FromResult(false);
+
+    /// <summary>Settings › Downloads › Wi-Fi only is on, on any network: the background run for the
+    /// songs left waits for an unmetered one (DownloadActivity, IDownloadWakeup).</summary>
+    Task<bool> DownloadsWifiOnlyAsync() => Task.FromResult(false);
+
+    /// <summary>The phone is on Wi-Fi (or Ethernet) now; true when the host cannot tell.</summary>
+    bool IsOnWifiNow => true;
+
+    /// <summary>A downloaded desktop song the computer no longer has (a settled catalog without it,
+    /// or signed out keeping the downloads): its file stays and plays until the user removes it
+    /// (<see cref="RemoveDownloadsAsync"/>, which then takes its row too). Never deleted on its own:
+    /// a drive unplugged on the computer, or another computer signed in to, would take music saved
+    /// for offline. The song coming back on the computer makes it an ordinary download again.</summary>
+    bool IsNotOnComputer(Track track) => false;
+
+    /// <summary>The songs <see cref="IsNotOnComputer"/> holds for (Account › Downloads lists them).</summary>
+    IReadOnlyList<Track> NotOnComputerTracks => Array.Empty<Track>();
+
+    /// <summary>The space their files take.</summary>
+    long NotOnComputerBytes => 0;
 
     // ── The phone's own songs → the computer ──
 

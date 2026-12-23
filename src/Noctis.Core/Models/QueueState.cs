@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Noctis.Models;
 
 /// <summary>
@@ -5,6 +7,11 @@ namespace Noctis.Models;
 /// </summary>
 public class QueueState
 {
+    /// <summary>Members a newer Noctis saved that this build does not know, written back
+    /// unchanged so an older build sharing the data folder does not erase them (GitHub #230).</summary>
+    [JsonExtensionData]
+    public Dictionary<string, System.Text.Json.JsonElement>? ExtensionData { get; set; }
+
     /// <summary>ID of the track that was playing (or paused) when the app closed.</summary>
     public Guid? CurrentTrackId { get; set; }
 
@@ -61,6 +68,33 @@ public class QueueState
     /// the phone's "Track N of M". Null when unknown, in older files and on the desktop.
     /// </summary>
     public int? PlayedInQueue { get; set; }
+
+    /// <summary>
+    /// Desktop, GitHub #175 / #188: Clear Queue took the current track out of the queue (it
+    /// played on outside it), so the next launch keeps it off the queue too. False in older
+    /// files and on the phone.
+    /// </summary>
+    public bool CurrentClearedFromQueue { get; set; }
+
+    /// <summary>
+    /// Desktop, Discord 11-24 (sina): the page the queue was started from, for "Playing from …"
+    /// and the island title's click. Null when unknown, in older files and on the phone.
+    /// </summary>
+    public PlaySource? PlaySource { get; set; }
+
+    /// <summary>
+    /// Desktop: the current song's listen was already scrobbled when the app closed (quit past
+    /// half a song, or 4 minutes of a long one). Resuming it at the next start continues that
+    /// listen, so it is not scrobbled a second time. False in older files and on the phone.
+    /// </summary>
+    public bool CurrentScrobbled { get; set; }
+
+    /// <summary>
+    /// Desktop: the current song's listen was already counted as a play (play count and play
+    /// log) when the app closed. Resuming it at the next start continues that listen, so it is
+    /// not counted a second time. False in older files and on the phone.
+    /// </summary>
+    public bool CurrentPlayCounted { get; set; }
 }
 
 /// <summary>

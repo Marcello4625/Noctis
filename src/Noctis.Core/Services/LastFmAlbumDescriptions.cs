@@ -15,7 +15,8 @@ internal static class LastFmApi
 }
 
 /// <summary>
-/// Album descriptions from Last.fm's album.getinfo: the wiki summary and full text, cleaned of
+/// Album descriptions: Apple Music's editorial text first (when an <see cref="AppleMusicDescriptions"/>
+/// is given), Last.fm's album.getinfo wiki as the backup: summary and full text, cleaned of
 /// HTML and Last.fm's "Read more" link and licence line, cached in a JSON file keyed
 /// "artist::album" (trimmed, lower-case) beside the user's own override. Moved out of the
 /// desktop's LastFmService (which keeps its public API and forwards here) so the phone looks
@@ -26,12 +27,31 @@ public sealed class LastFmAlbumDescriptions
     private readonly HttpClient _http;
     private readonly string _cachePath;
     private readonly bool _rememberFailedLookups;
+    private readonly AppleMusicDescriptions? _apple;
+    private readonly Dictionary<string, Task<(Payload? Payload, bool Answered)>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _lastFmRefusedUntil;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _cooldownUntil = new(StringComparer.OrdinalIgnoreCase);
     private bool _cacheLoaded;
 
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(20);
+    /// <summary>How long "no description anywhere" is believed before the album is asked about again.</summary>
+    private static readonly TimeSpan NoneLifetime = TimeSpan.FromDays(30);
+    /// <summary>How long Last.fm is left alone after it refused the app's key.</summary>
+    private static readonly TimeSpan LastFmRefusalPause = TimeSpan.FromHours(1);
+    private const string SourceApple = "apple";
+    private const string SourceLastFm = "lastfm";
+    private const string SourceNone = "none";
+    /// <summary>
+    /// The way Apple's record is found, counted up when it changes so every stored answer is
+    /// asked about once more. 2 (12-20): the artist's own album list is read, an edition's own
+    /// page comes first and an edited copy last. Before it, several editions of one album held
+    /// the text of the one record the search listed (the owner's four "Goodbye &amp; Good
+    /// Riddance" entries all read a clean copy's wrong text), and an album whose own record the
+    /// search left out was stored as having none.
+    /// </summary>
+    internal const int LookupRev = 2;
     private static readonly Regex HtmlTagRegex = new("<[^>]+>", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Singleline);
     private static readonly Regex HtmlLineBreakRegex = new("<\\s*(br|/p|/div|/li|/h[1-6])\\s*/?>", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex MultiWhitespaceRegex = new("\\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -41,6 +61,10 @@ public sealed class LastFmAlbumDescriptions
     // "…Apple Music. ." — Last.fm puts the sentence period OUTSIDE the "Read more" anchor, so
     // once the anchor text is removed a lone period trails the real one. Collapse it.
     private static readonly Regex OrphanPeriodRegex = new("(?<=[.!?…])\\s+\\.(?=\\s|$)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    // "<i>House of Balloons</i>, the Toronto native" read "House of Balloons , the …" (lead 12-16):
+    // the summary replaced every tag by a space. A comma or full stop never takes a space before it
+    // in any language; stored text is mended with this.
+    private static readonly Regex SpaceBeforeCommaRegex = new("(?<=[\\p{L}”’\"')\\]])[ \\t]+(?=[,.](?:\\s|$))", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <param name="http">Client for the album.getinfo GETs; the caller owns its timeout policy.</param>
     /// <param name="cachePath">The JSON cache file (the desktop's is cache/lastfm_album_descriptions.json under the data root).</param>
@@ -49,16 +73,24 @@ public sealed class LastFmAlbumDescriptions
     /// cached as "no description" like one Last.fm answered without a wiki. The desktop always
     /// has (true); the phone, often offline, passes false so it asks again on a later visit.
     /// </param>
-    public LastFmAlbumDescriptions(HttpClient http, string cachePath, bool rememberFailedLookups = true)
+    /// <param name="apple">
+    /// Apple Music's editorial text, asked BEFORE Last.fm when given; Last.fm is then the backup.
+    /// An entry cached before Apple was a source (it has no <c>Source</c>) is asked about once
+    /// more, so an album Last.fm had nothing for, or refused to answer, gets Apple's text.
+    /// </param>
+    public LastFmAlbumDescriptions(HttpClient http, string cachePath, bool rememberFailedLookups = true,
+        AppleMusicDescriptions? apple = null)
     {
         _http = http;
         _cachePath = cachePath;
         _rememberFailedLookups = rememberFailedLookups;
+        _apple = apple;
     }
 
     /// <summary>
-    /// The album's description: the user's override when set, else the cached Last.fm text,
-    /// else a fresh lookup (at most one per album every 20 s). <paramref name="preferFullText"/>
+    /// The album's description: the user's override when set, else the cached text, else a
+    /// fresh lookup (Apple Music when configured, then Last.fm; at most one per album every 20 s,
+    /// and callers asking while one runs share it). <paramref name="preferFullText"/>
     /// picks the full wiki text over the summary, falling back to the other one. Null when
     /// there is none. Cancelling throws <see cref="OperationCanceledException"/> and caches nothing.
     /// </summary>
@@ -70,6 +102,7 @@ public sealed class LastFmAlbumDescriptions
         var cacheKey = BuildCacheKey(artistName, albumName);
         await EnsureCacheLoadedAsync(ct);
 
+        Task<(Payload? Payload, bool Answered)>? fetch;
         await _lock.WaitAsync(ct);
         try
         {
@@ -79,55 +112,134 @@ public sealed class LastFmAlbumDescriptions
                     return cached.UserOverride;
 
                 // Re-clean cached text in case earlier versions stored trailing "Read more..." fragments.
-                cached.Summary = CleanAlbumSummary(cached.Summary) ?? string.Empty;
                 cached.FullContent = CleanAlbumContent(cached.FullContent) ?? string.Empty;
+                // Apple's short text is its full one cut down: made again from the full text, an
+                // older entry gets its paragraph breaks back (lead 12-16). Last.fm's is its own.
+                cached.Summary = (cached.Source == SourceApple && cached.FullContent.Length > 0
+                    ? CleanAlbumSummary(cached.FullContent)
+                    : CleanAlbumSummary(cached.Summary)) ?? string.Empty;
 
                 var cachedValue = SelectDescription(cached, preferFullText);
                 var shouldUpgradeToFull = preferFullText &&
                                           string.IsNullOrWhiteSpace(cached.FullContent) &&
                                           !string.IsNullOrWhiteSpace(cached.Summary);
 
-                if (!shouldUpgradeToFull)
+                if (!shouldUpgradeToFull && !IsDueForAnotherLookup(cached))
                     return cachedValue;
             }
 
             var now = DateTime.UtcNow;
-            if (_cooldownUntil.TryGetValue(cacheKey, out var cooldownUntil) && now < cooldownUntil)
-                return null;
+            if (!_inFlight.TryGetValue(cacheKey, out fetch))
+            {
+                if (_cooldownUntil.TryGetValue(cacheKey, out var cooldownUntil) && now < cooldownUntil)
+                    return cached == null ? null : SelectDescription(cached, preferFullText);
 
-            _cooldownUntil[cacheKey] = now.Add(Cooldown);
+                _cooldownUntil[cacheKey] = now.Add(Cooldown);
+                // One lookup per album at a time: the album page asks for the summary and the
+                // full text together, and the second caller used to get nothing.
+                fetch = FetchAndStoreAsync(cacheKey, artistName, albumName, ct);
+                _inFlight[cacheKey] = fetch;
+            }
         }
         finally
         {
             _lock.Release();
         }
 
+        Payload? fetched;
+        try
+        {
+            (fetched, _) = await fetch.WaitAsync(ct);
+        }
+        finally
+        {
+            if (fetch.IsCompleted)
+            {
+                await _lock.WaitAsync(CancellationToken.None);
+                try
+                {
+                    if (_inFlight.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, fetch))
+                        _inFlight.Remove(cacheKey);
+                }
+                finally
+                {
+                    _lock.Release();
+                }
+            }
+        }
+
+        await _lock.WaitAsync(ct);
+        try
+        {
+            if (_cache.TryGetValue(cacheKey, out var stored))
+            {
+                if (stored.UserOverride != null)
+                    return stored.UserOverride;
+                return SelectDescription(stored, preferFullText);
+            }
+
+            return fetched == null
+                ? null
+                : (preferFullText ? fetched.FullContent : fetched.Summary);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>An entry from before Apple Music was a source or found the way it is now
+    /// (<see cref="LookupRev"/>; asked once more), or a "none" that has grown old. Text the user
+    /// wrote is never looked up over.</summary>
+    private bool IsDueForAnotherLookup(CacheEntry entry)
+    {
+        if (entry.UserOverride != null) return false;
+        if (_apple != null && (entry.Source == null || entry.Rev < LookupRev)) return true;
+        var empty = string.IsNullOrWhiteSpace(entry.Summary) && string.IsNullOrWhiteSpace(entry.FullContent);
+        return empty && DateTime.UtcNow - entry.UpdatedUtc > NoneLifetime;
+    }
+
+    private async Task<(Payload? Payload, bool Answered)> FetchAndStoreAsync(
+        string cacheKey, string artistName, string albumName, CancellationToken ct)
+    {
         var (fetched, answered) = await FetchFromApiAsync(artistName, albumName, ct);
 
         await _lock.WaitAsync(ct);
         try
         {
-            var userOverride = _cache.TryGetValue(cacheKey, out var existingEntry)
-                ? existingEntry.UserOverride
-                : null;
+            _cache.TryGetValue(cacheKey, out var existing);
+            var hadText = existing != null &&
+                          (!string.IsNullOrWhiteSpace(existing.Summary) || !string.IsNullOrWhiteSpace(existing.FullContent));
+
+            if (fetched == null && hadText)
+            {
+                // Nothing better was found: the text already held stays. Once every source has
+                // answered it is marked, so it is not asked about at every visit.
+                if (answered && (existing!.Source == null || existing.Rev < LookupRev))
+                {
+                    existing.Source ??= SourceLastFm;
+                    existing.Rev = LookupRev;
+                    await SaveCacheUnsafeAsync(ct);
+                }
+                return (new Payload { Summary = existing!.Summary, FullContent = existing.FullContent }, answered);
+            }
 
             if (!answered && !_rememberFailedLookups)
-                return userOverride;
+                return (fetched, answered);
 
             _cache[cacheKey] = new CacheEntry
             {
                 Summary = fetched?.Summary ?? string.Empty,
                 FullContent = fetched?.FullContent ?? string.Empty,
-                UserOverride = userOverride,
+                UserOverride = existing?.UserOverride,
+                Source = fetched?.Source ?? SourceNone,
+                // An unanswered lookup stored as "none" (the desktop does) keeps an older
+                // entry's count, so that album is asked about again at its next visit.
+                Rev = answered ? LookupRev : existing?.Rev ?? LookupRev,
                 UpdatedUtc = DateTime.UtcNow
             };
             await SaveCacheUnsafeAsync(ct);
-            if (userOverride != null)
-                return userOverride;
-
-            return fetched == null
-                ? null
-                : (preferFullText ? fetched.FullContent : fetched.Summary);
+            return (fetched, answered);
         }
         finally
         {
@@ -255,6 +367,21 @@ public sealed class LastFmAlbumDescriptions
     /// candidate went unanswered (see the constructor's rememberFailedLookups).</summary>
     private async Task<(Payload? Payload, bool Answered)> FetchFromApiAsync(string artistName, string albumName, CancellationToken ct)
     {
+        var appleAnswered = true;
+        if (_apple != null)
+        {
+            var (raw, asked) = await _apple.FindAsync(artistName, albumName, ct);
+            var full = CleanAlbumContent(raw);
+            if (full != null)
+                return (new Payload { Summary = CleanAlbumSummary(raw) ?? full, FullContent = full, Source = SourceApple }, true);
+            appleAnswered = asked;
+        }
+
+        // Last.fm refused the app's key a moment ago: it is not asked again for a while, and
+        // with Apple's answer in hand that counts as "no description" rather than a failure.
+        if (DateTime.UtcNow < _lastFmRefusedUntil)
+            return (null, _apple != null && appleAnswered);
+
         // Try the exact name, then progressively stripped variants
         // (Deluxe / Video Deluxe / Anniversary Edition / etc.) so release-variant
         // albums inherit the base release's description instead of being blank.
@@ -263,10 +390,12 @@ public sealed class LastFmAlbumDescriptions
         {
             var (payload, candidateAnswered) = await FetchForExactNameAsync(artistName, candidate, ct);
             if (payload != null) return (payload, true);
+            if (DateTime.UtcNow < _lastFmRefusedUntil)
+                return (null, _apple != null && appleAnswered);
             answered &= candidateAnswered;
             if (ct.IsCancellationRequested) return (null, false);
         }
-        return (null, answered);
+        return (null, answered && appleAnswered);
     }
 
     private async Task<(Payload? Payload, bool Answered)> FetchForExactNameAsync(string artistName, string albumName, CancellationToken ct)
@@ -282,8 +411,20 @@ public sealed class LastFmAlbumDescriptions
             var payload = await HttpSafety.ReadStringBoundedAsync(response.Content, ct: ct);
             using var doc = JsonDocument.Parse(payload);
 
-            if (doc.RootElement.TryGetProperty("error", out _))
+            if (doc.RootElement.TryGetProperty("error", out var error))
+            {
+                // The key itself was turned away (10 invalid, 26 suspended, 29 rate limit,
+                // 33 "Pro Required", seen for every read method since 12-2026): that says
+                // nothing about the album, so it must not be cached as "no description".
+                var code = error.ValueKind == JsonValueKind.Number && error.TryGetInt32(out var c) ? c : 0;
+                if (code is 10 or 26 or 29 or 33)
+                {
+                    _lastFmRefusedUntil = DateTime.UtcNow.Add(LastFmRefusalPause);
+                    DebugLog.Write("Album", $"Last.fm refused the description lookup (error {code}).");
+                    return (null, false);
+                }
                 return (null, true);
+            }
 
             if (!doc.RootElement.TryGetProperty("album", out var album))
                 return (null, true);
@@ -394,7 +535,11 @@ public sealed class LastFmAlbumDescriptions
             || t.Equals("Extended", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>The wiki summary as one paragraph, without tags or Last.fm's footer.</summary>
+    /// <summary>
+    /// The short text for the album page: without tags or Last.fm's footer, its paragraphs on
+    /// lines of their own with no blank line between them (lead 12-16: Apple's "…of the night.”
+    /// — The Weeknd" and "Ever since…" ran together as one sentence when the breaks were spaces).
+    /// </summary>
     public static string? CleanAlbumSummary(string? rawSummary)
     {
         return CleanAlbumText(rawSummary, preserveParagraphs: false);
@@ -416,60 +561,51 @@ public sealed class LastFmAlbumDescriptions
             return null;
 
         // Tags come off first: the "Read more" phrase sits inside an <a>, and stripping the
-        // phrase while the anchor is still there strands the sentence period after it.
+        // phrase while the anchor is still there strands the sentence period after it. A line
+        // break or block end is a break; any other tag (<i>, <a>) goes without a trace, so the
+        // text around it stays as written ("Balloons</i>," is "Balloons,").
         var decoded = WebUtility.HtmlDecode(rawText);
-        string cleaned;
+        var lineBreakNormalized = decoded.Replace("\r\n", "\n").Replace('\r', '\n');
+        lineBreakNormalized = HtmlLineBreakRegex.Replace(lineBreakNormalized, "\n");
+        lineBreakNormalized = HtmlTagRegex.Replace(lineBreakNormalized, string.Empty);
 
-        if (!preserveParagraphs)
+        var inputLines = lineBreakNormalized.Split('\n');
+        var outputLines = new List<string>(inputLines.Length);
+        foreach (var line in inputLines)
         {
-            var withoutTags = HtmlTagRegex.Replace(decoded, " ");
-            cleaned = MultiWhitespaceRegex.Replace(withoutTags, " ").Trim();
-        }
-        else
-        {
-            var lineBreakNormalized = decoded.Replace("\r\n", "\n").Replace('\r', '\n');
-            lineBreakNormalized = HtmlLineBreakRegex.Replace(lineBreakNormalized, "\n");
-            lineBreakNormalized = HtmlTagRegex.Replace(lineBreakNormalized, string.Empty);
-
-            var inputLines = lineBreakNormalized.Split('\n');
-            var outputLines = new List<string>(inputLines.Length);
-            foreach (var line in inputLines)
+            var normalized = MultiWhitespaceRegex.Replace(line, " ").Trim();
+            if (normalized.Length == 0)
             {
-                var normalized = MultiWhitespaceRegex.Replace(line, " ").Trim();
-                if (normalized.Length == 0)
-                {
-                    if (outputLines.Count > 0 && outputLines[^1].Length > 0)
-                        outputLines.Add(string.Empty);
-                    continue;
-                }
-
-                outputLines.Add(normalized);
+                if (outputLines.Count > 0 && outputLines[^1].Length > 0)
+                    outputLines.Add(string.Empty);
+                continue;
             }
 
-            while (outputLines.Count > 0 && outputLines[^1].Length == 0)
-                outputLines.RemoveAt(outputLines.Count - 1);
-
-            cleaned = string.Join("\n", outputLines);
-            cleaned = BlankLineRegex.Replace(cleaned, "\n\n");
+            outputLines.Add(normalized);
         }
+
+        while (outputLines.Count > 0 && outputLines[^1].Length == 0)
+            outputLines.RemoveAt(outputLines.Count - 1);
+
+        var cleaned = string.Join("\n", outputLines);
+        cleaned = BlankLineRegex.Replace(cleaned, "\n\n");
 
         cleaned = LastFmReadMoreRegex.Replace(cleaned, string.Empty);
         cleaned = LastFmLicenseRegex.Replace(cleaned, string.Empty);
         cleaned = OrphanPeriodRegex.Replace(cleaned, string.Empty);
+        cleaned = SpaceBeforeCommaRegex.Replace(cleaned, string.Empty);
 
+        var lines = cleaned
+            .Split('\n')
+            .Select(l => MultiWhitespaceRegex.Replace(l, " ").Trim())
+            .ToList();
         if (!preserveParagraphs)
         {
-            cleaned = MultiWhitespaceRegex.Replace(cleaned, " ").Trim();
+            // One line per paragraph: the page's preview has four lines, a blank one would waste one.
+            cleaned = string.Join("\n", lines.Where(l => l.Length > 0));
         }
         else
         {
-            var lines = cleaned
-                .Replace("\r\n", "\n")
-                .Replace('\r', '\n')
-                .Split('\n')
-                .Select(l => l.TrimEnd())
-                .ToList();
-
             while (lines.Count > 0 && string.IsNullOrWhiteSpace(lines[^1]))
                 lines.RemoveAt(lines.Count - 1);
 
@@ -498,6 +634,11 @@ public sealed class LastFmAlbumDescriptions
         public string Summary { get; set; } = string.Empty;
         public string FullContent { get; set; } = string.Empty;
         public string? UserOverride { get; set; }
+        /// <summary>"apple", "lastfm" or "none"; null in an entry written before Apple Music
+        /// was a source.</summary>
+        public string? Source { get; set; }
+        /// <summary>The <see cref="LookupRev"/> the entry was looked up with; 0 in an older one.</summary>
+        public int Rev { get; set; }
         public DateTime UpdatedUtc { get; set; }
     }
 
@@ -505,5 +646,6 @@ public sealed class LastFmAlbumDescriptions
     {
         public string Summary { get; set; } = string.Empty;
         public string FullContent { get; set; } = string.Empty;
+        public string Source { get; set; } = SourceLastFm;
     }
 }

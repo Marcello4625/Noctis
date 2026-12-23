@@ -79,10 +79,10 @@ public class AppMenusV2Tests
         Assert.Equal(new Thickness(0), Rows(card).Margin);
         Assert.Equal(Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
             card.GetVisualDescendants().OfType<ScrollViewer>().First().HorizontalScrollBarVisibility);
-        // Slides out of the parent card (not the menu's rise).
+        // Pops out of its row like the menu itself (owner 11-14).
         Assert.True(MenuOpenAnimation.GetEnable(card));
-        Assert.Equal(-8, MenuOpenAnimation.GetOffsetX(card));
-        Assert.Contains(card.Transitions!, t => t is Avalonia.Animation.TransformOperationsTransition);
+        Assert.True(MenuOpenAnimation.GetSubmenu(card));
+        Assert.Contains(card.Transitions!, t => t is Avalonia.Animation.TransformOperationsTransition { Easing: CubicBezierEase });
     }
 
     [AvaloniaFact]
@@ -183,7 +183,9 @@ public class AppMenusV2Tests
         try
         {
             Assert.Same(Res(item, "MenuV2IconBrush"), ((LineIcon)item.Icon!).Foreground);
-            Assert.Equal(Color.Parse("#E74856"), ((ISolidColorBrush)((LineIcon)danger.Icon!).Foreground!).Color);
+            // The danger row's glyph is its label's red (DangerTextBrush, 12-13: the theme's red
+            // that clears 4.5:1 on the menu, #E74856 did not).
+            Assert.Same(Res(danger, "DangerTextBrush"), ((LineIcon)danger.Icon!).Foreground);
 
             var check = new LineIcon { Classes = { "mv2-icon", "mv2-check" }, Data = Geometry.Parse("M0 0L1 1") };
             item.Icon = check;
@@ -349,7 +351,16 @@ public class AppMenusV2Tests
             Assert.DoesNotContain(menu.Descendants(), e => e.Name.LocalName == "PathIcon");
             Assert.DoesNotContain(menu.Descendants(), e => ((string?)e.Attribute("ResourceKey"))?.StartsWith("IconMask") == true);
             foreach (var icon in menu.Descendants().Where(e => e.Name.LocalName == "MenuItem.Icon").SelectMany(i => i.Elements()))
-                Assert.Equal("LineIcon", icon.Name.LocalName);
+            {
+                // Save Lyrics to File: the line icon with the check that draws itself over it.
+                var isSaveTick = icon.Parent!.Parent!.Attribute("Classes")?.Value == "save-tick";
+                if (isSaveTick)
+                {
+                    Assert.Equal(new[] { "LineIcon", "Path" }, icon.Elements().Select(e => e.Name.LocalName));
+                    Assert.Equal("tick-check", icon.Elements().Last().Attribute("Classes")?.Value);
+                }
+                else Assert.Equal("LineIcon", icon.Name.LocalName);
+            }
         }
     }
 

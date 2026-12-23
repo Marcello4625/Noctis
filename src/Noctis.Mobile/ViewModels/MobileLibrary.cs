@@ -1,4 +1,5 @@
 using Noctis.Helpers;
+using Noctis.Mobile.Services.Account;
 using Noctis.Models;
 using Noctis.Services;
 
@@ -107,12 +108,43 @@ internal static class MobileLibrary
         target.ReplaceAll(next);
     }
 
-    /// <summary>Albums newest-first by their most recently added track.</summary>
-    internal static List<Album> RecentlyAddedAlbums(ILibraryService library, int max) =>
-        library.Albums
-            .Where(a => a.Tracks.Count > 0)
-            .OrderByDescending(a => a.Tracks.Max(t => t.DateAdded))
+    /// <summary>
+    /// Home's Downloaded rail: the albums with at least one song downloaded from the computer to
+    /// this phone, the newest download first (the offline file's time, <see cref="INoctisAccountService.DownloadedAt"/>),
+    /// then by name. Nothing without an account or a download, so a phone without one never walks the songs.
+    /// </summary>
+    internal static List<Album> DownloadedAlbums(ILibraryService library, INoctisAccountService? account, int max)
+    {
+        if (account == null || account.DownloadedCount == 0) return new List<Album>();
+        var newest = new Dictionary<Guid, DateTime>();
+        foreach (var track in library.Tracks)
+        {
+            if (track.AlbumId == Guid.Empty || !account.IsDownloaded(track)) continue;
+            var at = account.DownloadedAt(track) ?? DateTime.MinValue;
+            if (!newest.TryGetValue(track.AlbumId, out var seen) || at > seen) newest[track.AlbumId] = at;
+        }
+        return newest
+            .Select(kv => (Album: library.GetAlbumById(kv.Key), At: kv.Value))
+            .Where(x => x.Album != null)
+            .OrderByDescending(x => x.At)
+            .ThenBy(x => x.Album!.Name, StringComparer.CurrentCultureIgnoreCase)
             .Take(max)
+            .Select(x => x.Album!)
+            .ToList();
+    }
+
+    /// <summary>Albums newest-first by their most recently added track.</summary>
+    internal static List<Album> RecentlyAddedAlbums(ILibraryService library, int max) => RecentlyAddedAlbums(library, max, _ => true);
+
+    /// <summary>Albums with a track <paramref name="include"/> takes (the Library's source), newest
+    /// first by the most recently added of those tracks.</summary>
+    internal static List<Album> RecentlyAddedAlbums(ILibraryService library, int max, Func<Track, bool> include) =>
+        library.Albums
+            .Select(a => (Album: a, Newest: a.Tracks.Where(include).Select(t => (DateTime?)t.DateAdded).Max()))
+            .Where(x => x.Newest != null)
+            .OrderByDescending(x => x.Newest)
+            .Take(max)
+            .Select(x => x.Album)
             .ToList();
 
     /// <summary>The date a release sorts by (the desktop ArtistDetailViewModel.ReleaseSortDate

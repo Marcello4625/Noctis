@@ -165,9 +165,53 @@ public class GlassPanel : Decorator
     public static readonly StyledProperty<double> BackdropShadeProperty =
         AvaloniaProperty.Register<GlassPanel, double>(nameof(BackdropShade));
 
+    /// <summary>
+    /// Set by a host whose layers beneath the panel only ever change as a whole: any change
+    /// there repaints the panel's entire bounds (the pop-up card over its full-window blurred
+    /// snapshot and dim). A frame that repaints only part of the panel then cannot have changed
+    /// what lies beneath it, so it asks for no full repaint afterwards. Without it, the GPU
+    /// backend asks after every partial frame (a list scrolling inside the card): its surface
+    /// copy is a texture that cannot be read back to rule a change out.
+    /// </summary>
+    public static readonly StyledProperty<bool> BeneathRepaintsWholeProperty =
+        AvaloniaProperty.Register<GlassPanel, bool>(nameof(BeneathRepaintsWhole));
+
+    /// <summary>
+    /// 0..1: how much of the frost is the lite frost instead of the full glass, for a panel in motion
+    /// (the phone menus' pop: PopMenu). At 1 the lens's expensive passes are skipped (no spill blur,
+    /// no lens shader) and the backdrop is one blur through a colour table that follows the lens's
+    /// tone range, saturation and lift (<see cref="GlassLens.LiteFilter"/>); in between the two are
+    /// cross-faded from one snapshot. On an S23 the full glass cost frames over 25 ms through most of
+    /// the 340 ms pop (11-14). 0 (default): the full glass only, exactly as before; the desktop never
+    /// sets it. Only matters with a lens (<see cref="HasLens"/>): the plain frost is already one blur.
+    /// </summary>
+    public static readonly StyledProperty<double> LiteProperty =
+        AvaloniaProperty.Register<GlassPanel, double>(nameof(Lite));
+
     /// <summary>Shadows cast outside the panel, as on a <see cref="Border"/>; none by default.</summary>
     public static readonly StyledProperty<BoxShadows> BoxShadowProperty =
         Border.BoxShadowProperty.AddOwner<GlassPanel>();
+
+    /// <summary>
+    /// The phone's Settings › Appearance › Reduce Glass (beta testers 11-22: "in some menus it just
+    /// feels laggy"), inherited down the tree from where it is set (the phone's ShellView). On, the
+    /// panel is not glass whatever else it is set to: it reads nothing beneath it (no backdrop copy,
+    /// blur, lens, spill, lite frost or reach op; any copy it held is released) and draws no rim
+    /// light, just its <see cref="BoxShadow"/>, a plain fill (<see cref="PlainBackground"/>, else
+    /// <see cref="Background"/>) and its edge (<see cref="EdgeBrush"/>). Off (the default, and all
+    /// the desktop ever has) changes nothing.
+    /// </summary>
+    public static readonly AttachedProperty<bool> ReduceGlassProperty =
+        AvaloniaProperty.RegisterAttached<GlassPanel, Visual, bool>("ReduceGlass", inherits: true);
+
+    /// <summary>The fill under <see cref="ReduceGlass"/>; null: <see cref="Background"/>. Glass
+    /// tints are see-through for the frost beneath them, so a surface whose text needs a solid face
+    /// sets one here.</summary>
+    public static readonly StyledProperty<IBrush?> PlainBackgroundProperty =
+        AvaloniaProperty.Register<GlassPanel, IBrush?>(nameof(PlainBackground));
+
+    public static bool GetReduceGlass(Visual element) => element.GetValue(ReduceGlassProperty);
+    public static void SetReduceGlass(Visual element, bool value) => element.SetValue(ReduceGlassProperty, value);
 
     static GlassPanel()
     {
@@ -176,7 +220,8 @@ public class GlassPanel : Decorator
             EdgeBrushProperty, EdgeThicknessProperty, FadeProperty,
             RefractionProperty, RefractionAmountProperty, DispersionProperty, MagnificationProperty,
             SaturationProperty, SpecularProperty, BoxShadowProperty, BackdropMinLuminanceProperty, BackdropMaxLuminanceProperty,
-            SpecularStyleProperty, BackdropToneCurveProperty, BackdropLiftProperty, BackdropSpillProperty, BackdropShadeProperty);
+            SpecularStyleProperty, BackdropToneCurveProperty, BackdropLiftProperty, BackdropSpillProperty, BackdropShadeProperty,
+            BeneathRepaintsWholeProperty, LiteProperty, ReduceGlassProperty, PlainBackgroundProperty);
         AffectsArrange<GlassPanel>(BlurRadiusProperty);
     }
 
@@ -194,6 +239,10 @@ public class GlassPanel : Decorator
     public double BackdropSpill { get => GetValue(BackdropSpillProperty); set => SetValue(BackdropSpillProperty, value); }
     public double BackdropShade { get => GetValue(BackdropShadeProperty); set => SetValue(BackdropShadeProperty, value); }
     public BoxShadows BoxShadow { get => GetValue(BoxShadowProperty); set => SetValue(BoxShadowProperty, value); }
+    public bool BeneathRepaintsWhole { get => GetValue(BeneathRepaintsWholeProperty); set => SetValue(BeneathRepaintsWholeProperty, value); }
+    public double Lite { get => GetValue(LiteProperty); set => SetValue(LiteProperty, value); }
+    public bool ReduceGlass { get => GetValue(ReduceGlassProperty); set => SetValue(ReduceGlassProperty, value); }
+    public IBrush? PlainBackground { get => GetValue(PlainBackgroundProperty); set => SetValue(PlainBackgroundProperty, value); }
 
     /// <summary>Any lens setting is on: the backdrop is drawn through <see cref="GlassLens"/>.</summary>
     internal bool HasLens =>
@@ -215,8 +264,8 @@ public class GlassPanel : Decorator
     public IBrush? EdgeBrush { get => GetValue(EdgeBrushProperty); set => SetValue(EdgeBrushProperty, value); }
     public double EdgeThickness { get => GetValue(EdgeThicknessProperty); set => SetValue(EdgeThicknessProperty, value); }
 
-    /// <summary>The state this panel renders with right now.</summary>
-    public bool EffectiveGlassActive => UseAppGlass ? AppGlass.IsActive : IsGlassActive;
+    /// <summary>The state this panel renders with right now (never glass under <see cref="ReduceGlass"/>).</summary>
+    public bool EffectiveGlassActive => !ReduceGlass && (UseAppGlass ? AppGlass.IsActive : IsGlassActive);
 
     private EventHandler? _glassChanged, _backdropRetired;
 
@@ -258,7 +307,8 @@ public class GlassPanel : Decorator
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == UseAppGlassProperty || change.Property == IsGlassActiveProperty || change.Property == BlurRadiusProperty
+        if (change.Property == UseAppGlassProperty || change.Property == IsGlassActiveProperty || change.Property == ReduceGlassProperty
+            || change.Property == BlurRadiusProperty
             || change.Property == RefractionProperty || change.Property == RefractionAmountProperty
             || change.Property == MagnificationProperty || change.Property == SaturationProperty
             || change.Property == BackdropMinLuminanceProperty || change.Property == BackdropMaxLuminanceProperty
@@ -274,6 +324,18 @@ public class GlassPanel : Decorator
         _backdrop?.Release();
         _backdrop = null;
     }
+
+    /// <summary>
+    /// Lets the GPU copy of what lies under the panel go now (12-13). A panel faded out for good
+    /// stops drawing but kept its copy until glass was turned off or the window closed: the
+    /// Settings card's, about its device size x 4 bytes (6.5 MB at 150 %, 11.6 MB at 200 %), for
+    /// the rest of the session after Settings was first opened with Liquid Glass on. The next
+    /// frame that shows the panel takes a new copy.
+    /// </summary>
+    public void ReleaseBackdropCopy() => ReleaseBackdrop();
+
+    /// <summary>Tests: whether the panel holds a copy of what lies under it.</summary>
+    internal bool HoldsBackdropCopy => _backdrop != null;
 
     /// <summary>
     /// Laid over the ring the blur reads around the panel. The compositor replays a visual's
@@ -374,6 +436,22 @@ public class GlassPanel : Decorator
         if (fade <= 0) return;
 
         var shadows = BoxShadow;
+        if (ReduceGlass)
+        {
+            // Reduce Glass: shadow, plain fill and edge; nothing read from beneath, no rim light.
+            using (fade < 1 ? context.PushOpacity(fade) : default)
+            {
+                var fill = PlainBackground ?? Background;
+                if (fill != null || shadows.Count > 0)
+                    context.DrawRectangle(fill, null, rrect, shadows);
+                if (EdgeBrush != null && EdgeThickness > 0)
+                {
+                    var half = EdgeThickness / 2;
+                    context.DrawRectangle(null, new ImmutablePen(EdgeBrush.ToImmutable(), EdgeThickness), rrect.Deflate(half, half));
+                }
+            }
+            return;
+        }
         if (!EffectiveGlassActive)
         {
             if (Background == null && shadows.Count == 0) return;
@@ -393,7 +471,7 @@ public class GlassPanel : Decorator
         // The fade is folded into every layer here rather than applied as Opacity: see Fade.
         if (NeedsBackdrop)
             context.Custom(new GlassBackdropOp(rect, CornerRadius, BlurRadius, fade,
-                _backdrop ??= new GlassBackdropCache(RequestFullRepaint), LensSettings(), RepaintFootprint(rect)));
+                _backdrop ??= new GlassBackdropCache(RequestFullRepaint), LensSettings(), RepaintFootprint(rect), BeneathRepaintsWhole, Math.Clamp(Lite, 0, 1)));
 
         var (tint, opacity) = ResolveTint();
         opacity *= fade;
@@ -457,9 +535,25 @@ public static class GlassBlur
     /// <summary>The plain blur, or the lens over it when <paramref name="lens"/> is set and the
     /// shader runs here (the blur alone otherwise).</summary>
     internal static void DrawFrosted(SKCanvas canvas, SKImage source, SKRectI at, SKPath clip, float sigma, float alpha,
-        GlassLensFrame? lens, GRRecordingContext? context)
+        GlassLensFrame? lens, GRRecordingContext? context, float lite = 0)
     {
-        if (lens is { } frame && GlassLens.Draw(canvas, source, at, clip, sigma, alpha, frame, context)) return;
+        if (lens is { } frame && lite > 0)
+        {
+            // The lite frost under the full glass's share (GlassPanel.Lite), both read from this one
+            // snapshot. Each replaces what it covers by its alpha (ClearForFrost), so the lite one at
+            // a*l / (1 - a*(1 - l)) and the full one over it at a*(1 - l) leave
+            // beneath*(1 - a) + lite*a*l + full*a*(1 - l): a straight cross-fade.
+            lite = Math.Min(lite, 1f);
+            var full = alpha * (1 - lite);
+            using (var filter = GlassLens.LiteFilter(frame))
+                DrawBlurred(canvas, source, at, clip, sigma, full < 1 ? alpha * lite / (1 - full) : 0, filter);
+            Interlocked.Increment(ref GlassLens.LitePasses);
+            if (full <= 0) return;
+            if (GlassLens.Draw(canvas, source, at, clip, sigma, full, frame, context)) return;
+            DrawBlurred(canvas, source, at, clip, sigma, full);
+            return;
+        }
+        if (lens is { } f && GlassLens.Draw(canvas, source, at, clip, sigma, alpha, f, context)) return;
         DrawBlurred(canvas, source, at, clip, sigma, alpha);
     }
 
@@ -473,8 +567,26 @@ public static class GlassBlur
     internal static SKRectI SourceRect(SKRect deviceRect, float sigma)
     {
         var bleed = (float)Math.Ceiling(sigma * 3);
-        return RoundOut(SKRect.Inflate(deviceRect, bleed, bleed));
+        return ToGrid(RoundOut(SKRect.Inflate(deviceRect, bleed, bleed)));
     }
+
+    /// <summary>
+    /// The device-pixel grid the backdrop copies are sized to (<see cref="ToGrid"/>, <see cref="GridSize"/>).
+    /// A panel that scales or moves every frame (a menu's pop) asked the GPU for a texture of a new
+    /// exact size on every frame for each copy (the snapshot, the clean copy, the frost and the
+    /// spill), none of which Skia's texture cache could hand back; on the grid the size stays put
+    /// for most frames and the cache reuses the last one.
+    /// </summary>
+    internal const int Grid = 32;
+
+    /// <summary><paramref name="r"/> grown out to the <see cref="Grid"/>.</summary>
+    internal static SKRectI ToGrid(SKRectI r) => new(
+        FloorTo(r.Left), FloorTo(r.Top), -FloorTo(-r.Right), -FloorTo(-r.Bottom));
+
+    /// <summary>A copy's size rounded up to the <see cref="Grid"/>.</summary>
+    internal static SKSizeI GridSize(int width, int height) => new(-FloorTo(-width), -FloorTo(-height));
+
+    private static int FloorTo(int v) => (int)Math.Floor(v / (double)Grid) * Grid;
 
     internal static SKRectI RoundOut(SKRect r) => new(
         (int)Math.Floor(r.Left), (int)Math.Floor(r.Top), (int)Math.Ceiling(r.Right), (int)Math.Ceiling(r.Bottom));
@@ -495,7 +607,8 @@ public static class GlassBlur
 
     /// <summary>Draws <paramref name="source"/>, whose pixels sit at device rect
     /// <paramref name="at"/>, through the blur, clipped to the device path <paramref name="clip"/>.</summary>
-    internal static void DrawBlurred(SKCanvas canvas, SKImage source, SKRectI at, SKPath clip, float sigma, float alpha)
+    internal static void DrawBlurred(SKCanvas canvas, SKImage source, SKRectI at, SKPath clip, float sigma, float alpha,
+        SKColorFilter? colorFilter = null)
     {
         canvas.Save();
         canvas.SetMatrix(SKMatrix.Identity);
@@ -508,6 +621,7 @@ public static class GlassBlur
             FilterQuality = SKFilterQuality.Low,
             Color = new SKColor(255, 255, 255, AlphaByte(alpha)),
             BlendMode = SKBlendMode.Plus,
+            ColorFilter = colorFilter,
         };
         ClearForFrost(canvas, dst, alpha);
         canvas.DrawImage(source, SKRect.Create(source.Width, source.Height), dst, paint);
@@ -576,6 +690,7 @@ internal sealed class GlassBackdropCache
     private SKSurface? _clean;
     private IntPtr _context;
     private SKRectI _rect;
+    private SKSizeI _cleanSize;
     private bool _suspect, _repaintQueued, _released;
 
     /// <param name="requestFullRepaint">Asks for the whole panel to be repainted next frame;
@@ -631,6 +746,29 @@ internal sealed class GlassBackdropCache
         return false;
     }
 
+    /// <summary>
+    /// Device pixels the compositor's dirty rect runs past what actually changed: Avalonia 12
+    /// inflates every dirty rect by 1 px for antialiasing and rounds it out to whole pixels
+    /// (SingleDirtyRectTracker / MultiDirtyRectTracker / RegionDirtyRectTracker: Inflate(1),
+    /// then FromRectUnscaled). A change inside a panel therefore reports up to this far beyond
+    /// it, and those pixels are repainted exactly as they were.
+    /// </summary>
+    internal const int DirtySlack = 2;
+
+    /// <summary>A dirty rect <paramref name="repainted"/> reaches past <paramref name="panel"/> by
+    /// more than <see cref="DirtySlack"/>: something beside the panel changed.</summary>
+    internal static bool SpillsPast(SKRectI repainted, SKRectI panel)
+    {
+        if (repainted.IsEmpty) return false;
+        var allowed = panel;
+        allowed.Inflate(DirtySlack, DirtySlack);
+        return !allowed.Contains(repainted);
+    }
+
+    /// <summary>Tests: behave as on the GPU backend, where the surface copy is a texture that
+    /// <see cref="SKImage.PeekPixels()"/> cannot read, so a change beneath can never be ruled out.</summary>
+    internal static bool UnreadableForTests;
+
     /// <summary>True while pixels under the panel may still hold frost the copy does not cover.</summary>
     internal bool IsSuspect { get { lock (_gate) return _suspect; } }
 
@@ -644,9 +782,10 @@ internal sealed class GlassBackdropCache
     /// the panel's own pixels (inward), all of which the composed copy holds clean, so a
     /// partial frame stays exact; a change beneath moves its output further than the blur's,
     /// which the full repaint this already asks for covers.
+    /// <paramref name="beneathRepaintsWhole"/>: see <see cref="GlassPanel.BeneathRepaintsWhole"/>.
     /// </summary>
     public bool Draw(SKCanvas canvas, SKSurface surface, SKPath clip, float sigma, float alpha, bool wholePanelRepainted,
-        GlassLensFrame? lens = null)
+        GlassLensFrame? lens = null, bool beneathRepaintsWhole = false, float lite = 0)
     {
         DrainRetired();
         sigma = GlassBlur.ClampSigma(sigma);
@@ -673,8 +812,11 @@ internal sealed class GlassBackdropCache
                 // 3σ past that rect, where this frame repaints nothing: repaint the whole panel
                 // next frame. Children draw above the frost and never feed it, so a frame that only
                 // repainted them (the island's title, a hovered button) needs no second pass; nor
-                // does another glass panel repainting itself over or beside this one.
-                var followUp = !whole && !neighbourRepaint && (repainted != fresh || BeneathChanged(source, at, panel, fresh));
+                // does another glass panel repainting itself over or beside this one. Nor does the
+                // pixel or two the compositor adds round every dirty rect (DirtySlack): a list
+                // scrolling edge to edge inside the panel reaches just past it on every step.
+                var followUp = !whole && !neighbourRepaint
+                    && (SpillsPast(repainted, panel) || (!beneathRepaintsWhole && BeneathChanged(source, at, panel, fresh)));
                 Capture(source, at, panel, fresh, surface.Context, whole);
                 if ((followUp || _suspect) && !_repaintQueued && _requestFullRepaint != null)
                     askRepaint = _repaintQueued = true;
@@ -686,7 +828,7 @@ internal sealed class GlassBackdropCache
         try
         {
             if (!fresh.IsEmpty && alpha > 0f)
-                GlassBlur.DrawFrosted(canvas, composed ?? source, at, clip, sigma, alpha, lens, surface.Context);
+                GlassBlur.DrawFrosted(canvas, composed ?? source, at, clip, sigma, alpha, lens, surface.Context, lite);
         }
         finally { composed?.Dispose(); }
         return true;
@@ -694,17 +836,26 @@ internal sealed class GlassBackdropCache
 
     /// <summary>
     /// Whether the clean pixels this frame repainted under the panel differ from the copy:
-    /// content beneath changed, not just a child drawn above the frost. Unknown counts as
-    /// changed — a GPU copy cannot be compared without reading it back. Under the gate,
+    /// content beneath changed, not just a child drawn above the frost. Under the gate,
     /// before <see cref="Capture"/> overwrites the copy.
+    ///
+    /// A GPU copy cannot be peeked. It used to count as changed, so on the GPU backend every
+    /// partial frame of a panel (the island's seek bar, a playing indicator, a clock) was
+    /// followed by a repaint of the whole panel, frost and all (owner 11-29, Liquid Glass on while
+    /// playing: an island-sized repaint after each of ~36 small ones a second, 2.5 Mpx a second
+    /// against 0.02 with glass off). A small repainted area (<see cref="MaxReadbackPixels"/>) is
+    /// now read back from both and compared; a bigger one still counts as changed.
     /// </summary>
     private bool BeneathChanged(SKImage source, SKRectI at, SKRectI panel, SKRectI fresh)
     {
         if (fresh.IsEmpty) return false;
         if (_clean == null || _rect != panel || !_captured.Contains(fresh)) return true;
+        if (UnreadableForTests) return true;
+        if (ReadBackForTests) return ReadBackDiffers(source, at, fresh);
         using var now = source.PeekPixels();
         using var before = _clean.PeekPixels();
-        if (now == null || before == null || now.ColorType != before.ColorType) return true;
+        if (now == null || before == null) return ReadBackDiffers(source, at, fresh);
+        if (now.ColorType != before.ColorType) return true;
         var bpp = now.BytesPerPixel;
         var length = fresh.Width * bpp;
         var a = now.GetPixelSpan();
@@ -718,6 +869,48 @@ internal sealed class GlassBackdropCache
         return false;
     }
 
+    /// <summary>Largest repainted area (device px) compared by reading the GPU copies back. Each
+    /// read waits for the GPU, so only small partial frames are worth it; a bigger change beneath
+    /// is the common case there anyway.</summary>
+    internal const int MaxReadbackPixels = 64 * 64;
+
+    /// <summary>Tests: compare as on the GPU backend (by reading back) on a raster surface.</summary>
+    internal static bool ReadBackForTests;
+
+    /// <summary>Tests: how many partial frames were compared by reading back.</summary>
+    internal static int ReadbackCompares;
+
+    private byte[]? _readNow, _readBefore;
+
+    /// <summary>The GPU half of <see cref="BeneathChanged"/>: reads <paramref name="fresh"/> back from
+    /// the surface snapshot and from the clean copy into two reused buffers and compares them.
+    /// True (changed) when the area is too big or either read fails.</summary>
+    private bool ReadBackDiffers(SKImage source, SKRectI at, SKRectI fresh)
+    {
+        var pixels = fresh.Width * fresh.Height;
+        if (pixels <= 0 || pixels > MaxReadbackPixels || _clean == null) return true;
+        var info = new SKImageInfo(fresh.Width, fresh.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
+        var bytes = info.BytesSize;
+        if (_readNow == null || _readNow.Length < bytes) _readNow = new byte[MaxReadbackPixels * 4];
+        if (_readBefore == null || _readBefore.Length < bytes) _readBefore = new byte[MaxReadbackPixels * 4];
+        var hNow = System.Runtime.InteropServices.GCHandle.Alloc(_readNow, System.Runtime.InteropServices.GCHandleType.Pinned);
+        var hBefore = System.Runtime.InteropServices.GCHandle.Alloc(_readBefore, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            if (!source.ReadPixels(info, hNow.AddrOfPinnedObject(), info.RowBytes, fresh.Left - at.Left, fresh.Top - at.Top))
+                return true;
+            if (!_clean.ReadPixels(info, hBefore.AddrOfPinnedObject(), info.RowBytes, fresh.Left - _rect.Left, fresh.Top - _rect.Top))
+                return true;
+        }
+        finally
+        {
+            hNow.Free();
+            hBefore.Free();
+        }
+        Interlocked.Increment(ref ReadbackCompares);
+        return !_readNow.AsSpan(0, bytes).SequenceEqual(_readBefore.AsSpan(0, bytes));
+    }
+
     /// <summary>Copies what the frame repainted under the panel into the clean copy, remaking
     /// the copy when the panel moved, resized or the GPU context changed. Under the gate.</summary>
     private void Capture(SKImage source, SKRectI at, SKRectI panel, SKRectI fresh, GRRecordingContext? context, bool wholePanelRepainted)
@@ -725,17 +918,24 @@ internal sealed class GlassBackdropCache
         var contextHandle = context?.Handle ?? IntPtr.Zero;
         if (_clean == null || _rect != panel || _context != contextHandle)
         {
-            FreeClean(onRenderThread: true);
             _captured.SetEmpty();
             // Remade outside a whole-panel repaint: frost from before may sit outside the copy.
             _suspect = true;
-            if (!panel.IsEmpty)
+            // Sized to the grid (GlassBlur.Grid), and kept while the panel still fits it: a panel
+            // scaling every frame (a menu's pop) no longer makes a new GPU texture every frame.
+            var size = GlassBlur.GridSize(panel.Width, panel.Height);
+            if (_clean == null || _context != contextHandle || _cleanSize != size)
             {
-                var info = new SKImageInfo(panel.Width, panel.Height, source.ColorType, source.AlphaType, source.ColorSpace);
-                _clean = context != null ? SKSurface.Create(context, false, info) : SKSurface.Create(info);
-                _rect = panel;
-                _context = contextHandle;
+                FreeClean(onRenderThread: true);
+                if (!panel.IsEmpty)
+                {
+                    var info = new SKImageInfo(size.Width, size.Height, source.ColorType, source.AlphaType, source.ColorSpace);
+                    _clean = context != null ? SKSurface.Create(context, false, info) : SKSurface.Create(info);
+                    _cleanSize = size;
+                    _context = contextHandle;
+                }
             }
+            if (!panel.IsEmpty) _rect = panel;
         }
         if (wholePanelRepainted)
         {
@@ -835,11 +1035,14 @@ internal sealed class GlassBackdropOp : ICustomDrawOperation
     private readonly GlassBackdropCache? _cache;
     private readonly GlassLensSettings? _lens;
     private readonly Rect _footprint;
+    private readonly double _lite;
+    private readonly bool _beneathRepaintsWhole;
     private bool _drawn;
 
     public GlassBackdropOp(Rect bounds, CornerRadius corners, double blurRadius, double fade = 1, GlassBackdropCache? cache = null,
-        GlassLensSettings? lens = null, Rect? footprint = null)
+        GlassLensSettings? lens = null, Rect? footprint = null, bool beneathRepaintsWhole = false, double lite = 0)
     {
+        _lite = lite;
         Bounds = bounds;
         _corners = corners;
         _blurRadius = blurRadius;
@@ -847,13 +1050,15 @@ internal sealed class GlassBackdropOp : ICustomDrawOperation
         _cache = cache;
         _lens = lens;
         _footprint = footprint ?? bounds.Inflate(1);
+        _beneathRepaintsWhole = beneathRepaintsWhole;
     }
 
     public Rect Bounds { get; }
     public bool HitTest(Point p) => false;
     public bool Equals(ICustomDrawOperation? other) =>
         other is GlassBackdropOp o && o.Bounds == Bounds && o._corners == _corners && o._blurRadius == _blurRadius && o._fade == _fade
-        && ReferenceEquals(o._cache, _cache) && o._lens == _lens && o._footprint == _footprint;
+        && ReferenceEquals(o._cache, _cache) && o._lens == _lens && o._footprint == _footprint
+        && o._beneathRepaintsWhole == _beneathRepaintsWhole && o._lite == _lite;
     public void Dispose() { }
 
     public void Render(ImmediateDrawingContext context)
@@ -907,7 +1112,7 @@ internal sealed class GlassBackdropOp : ICustomDrawOperation
         // this op's first draw leaves no stale frost of the panel anywhere.
         var first = !_drawn;
         _drawn = true;
-        _cache.Draw(canvas, surface, path, sigma, (float)_fade, wholePanelRepainted: first, lens);
+        _cache.Draw(canvas, surface, path, sigma, (float)_fade, wholePanelRepainted: first, lens, _beneathRepaintsWhole, (float)_lite);
     }
 
     /// <summary>The lens in device px under <paramref name="m"/>; null without one, or when the
@@ -1067,9 +1272,10 @@ internal sealed class GlassReachOp : ICustomDrawOperation
     /// </summary>
     internal static bool ShouldRepaint(SKRectI clip, SKRectI panel, IntPtr surface, GlassBackdropCache? self)
     {
-        // Inside the panel the backdrop op handles the repaint itself; a repaint covering the
-        // whole panel frosted it from what is there now.
-        if (clip.IsEmpty || panel.Contains(clip) || clip.Contains(panel)) return false;
+        // Inside the panel the backdrop op handles the repaint itself (within the compositor's
+        // own slack round a dirty rect); a repaint covering the whole panel frosted it from what
+        // is there now.
+        if (clip.IsEmpty || !GlassBackdropCache.SpillsPast(clip, panel) || clip.Contains(panel)) return false;
         return !GlassBackdropCache.IsAnotherPanelsOwnRepaint(clip, surface, self);
     }
 }

@@ -131,6 +131,13 @@ public class LyricsBackgroundColorDialogTests : IDisposable
 
     private static void Click(Button button) => button.Command!.Execute(button.CommandParameter);
 
+    /// <summary>What a click on a part of the mode switch runs.</summary>
+    private static void Pick(Visual dialog, string segment)
+    {
+        var part = Named<RadioButton>(dialog, segment);
+        part.Command!.Execute(part.CommandParameter);
+    }
+
     /// <summary>The page in a window with its view model, the way MainWindow hosts it.</summary>
     private static (Window Owner, LyricsView View) ShowPage(LyricsViewModel vm, ThemeVariant? theme = null)
     {
@@ -154,6 +161,101 @@ public class LyricsBackgroundColorDialogTests : IDisposable
     }
 
     /// <summary>
+    /// Settings › Reset wrote the default background to settings.json, but the lyrics page read
+    /// its background once at start, so a chosen colour stayed until the next launch.
+    /// </summary>
+    [AvaloniaFact]
+    public void SettingsReset_PutsTheBackgroundBackToTheArtwork_Live()
+    {
+        var (vm, _, _) = MakeViewModel();
+        vm.SelectColorModeSolidCommand.Execute(null);
+        vm.SetBackgroundColorCommand.Execute("#1A1A2E");
+        Assert.True(vm.IsColorModeSolid);
+        Assert.Equal("#1A1A2E", vm.ActiveSwatchKey);
+
+        vm.ResetBackgroundToDefault();
+
+        var (fresh, _, _) = MakeViewModel();
+        Pump(50);
+        Assert.Equal((fresh.IsColorModeArtwork, fresh.IsColorModeSolid, fresh.IsColorModeGradient, fresh.ActiveSwatchKey),
+            (vm.IsColorModeArtwork, vm.IsColorModeSolid, vm.IsColorModeGradient, vm.ActiveSwatchKey));
+        Assert.True(vm.IsColorModeArtwork);
+    }
+
+    /// <summary>
+    /// settings.json on disk (a real PersistenceService and its gate), telling the test when the
+    /// lyrics page has read the file or asked for a gated update.
+    /// </summary>
+    private sealed class WatchedSettings : TestPersistenceService, IPersistenceService
+    {
+        private readonly PersistenceService _real;
+        public WatchedSettings(PersistenceService real) => _real = real;
+        public bool Armed;
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async Task<AppSettings> LoadSettingsAsync()
+        {
+            var settings = await _real.LoadSettingsAsync();
+            if (Armed) Reached.TrySetResult();
+            return settings;
+        }
+        public override Task SaveSettingsAsync(AppSettings settings) => _real.SaveSettingsAsync(settings);
+        public Task UpdateSettingsAsync(Action<AppSettings> change)
+        {
+            if (Armed) Reached.TrySetResult();
+            return _real.UpdateSettingsAsync(change);
+        }
+    }
+
+    /// <summary>
+    /// The lyrics page saved its background as load, change, save, with only the save inside the
+    /// settings.json gate. A save from elsewhere that landed between its load and its save (a
+    /// Settings toggle, Reset's defaults) was then undone by the stale copy written after it:
+    /// here the cleared music folders came back.
+    /// </summary>
+    [AvaloniaTheory]
+    [InlineData("color")]
+    [InlineData("gradient")]
+    public async Task BackgroundSave_DoesNotUndoASaveFromElsewhere(string which)
+    {
+        var real = new PersistenceService(System.IO.Path.Combine(_dir, "data-" + which));
+        await real.SaveSettingsAsync(new AppSettings { MusicFolders = new List<string> { @"D:\Music" } });
+        var settings = new WatchedSettings(real);
+        var player = new PlayerViewModel(
+            new FakeAudioPlayer(), new FakeLibraryService(),
+            new TestPersistenceService(), new FakeAnimatedCoverService());
+        var vm = new LyricsViewModel(
+            player, new StubLrcLib(), new StubNetEase(), new StubMetadata(),
+            settings, new FakeLibraryService());
+        Pump(50); // the constructor's own read of the saved background
+
+        // Another writer holds the file (as a Settings save or Reset's defaults would) ...
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var other = Task.Run(() => real.UpdateSettingsAsync(s =>
+        {
+            holding.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(10));
+            s.MusicFolders = new List<string>();
+        }));
+        await holding.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // ... while the lyrics page saves a background.
+        settings.Armed = true;
+        var lyrics = which == "color"
+            ? vm.SetBackgroundColorCommand.ExecuteAsync("#1A1A2E")
+            : vm.SelectColorModeGradientCommand.ExecuteAsync(null);
+        await settings.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        release.Set();
+        await other.WaitAsync(TimeSpan.FromSeconds(10));
+        await lyrics.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var saved = await real.LoadSettingsAsync();
+        Assert.Empty(saved.MusicFolders);
+        if (which == "color") Assert.Equal("#1A1A2E", saved.LyricsBackgroundColorHex);
+        else Assert.True(saved.LyricsBackgroundGradient && !saved.LyricsShowArtworkBackground);
+    }
+
+    /// <summary>
     /// Every option the old strip had (three modes; Auto plus 32 named colours; 30 named
     /// gradients) is in the pop-up, in a grid with names on hover, Auto first in both grids.
     /// The mode is a segmented pill, and only the chosen mode's grid shows.
@@ -172,24 +274,28 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             var card = Named<Grid>(dialog, "PickerCard");
             Assert.Equal(HorizontalAlignment.Center, host.Card!.HorizontalAlignment);
             Assert.Equal(VerticalAlignment.Center, host.Card.VerticalAlignment);
-            Assert.Contains(dialog.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == Loc.T("PlaybackBar.BackgroundColor"));
-            Assert.Contains("pill-primary", Named<Button>(dialog, "DoneButton").Classes);
+            // Discord 12-17: the Lyrics Background pop-up (it grew out of Background Color).
+            Assert.Contains(dialog.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == Loc.T("LyricsBg.Title"));
+            // Owner 12-13: the round X top right, as in Edit Info; no footer, no Done.
+            Assert.Contains("pill-round", Named<Button>(dialog, "CloseButton").Classes);
+            Assert.DoesNotContain(dialog.GetVisualDescendants().OfType<Button>(), b => b.Name == "DoneButton" || Equals(b.Content, Loc.T("Common.Done")));
 
-            var segments = new[] { "ArtworkSegment", "SolidSegment", "GradientSegment" }.Select(n => Named<RadioButton>(dialog, n)).ToList();
-            Assert.Equal(new[] { Loc.T("Lyrics.Artwork"), Loc.T("Lyrics.Solid"), Loc.T("Lyrics.Gradient") }, segments.Select(s => s.Content));
-            Assert.Same(vm.SelectColorModeArtworkCommand, segments[0].Command);
+            var model = Assert.IsType<LyricsBackgroundViewModel>(dialog.DataContext);
+            Assert.Same(vm, model.Lyrics);
+            var segments = new[] { "ArtworkSegment", "SolidSegment", "GradientSegment", "VideoSegment" }.Select(n => Named<RadioButton>(dialog, n)).ToList();
+            Assert.Equal(new[] { Loc.T("Lyrics.Artwork"), Loc.T("Lyrics.Solid"), Loc.T("Lyrics.Gradient"), Loc.T("LyricsBg.Video") }, segments.Select(s => s.Content));
+            Assert.All(segments, s => Assert.Same(model.SelectModeCommand, s.Command));
+            Assert.Equal(new[] { "Artwork", "Solid", "Gradient", "Video" }, segments.Select(s => s.CommandParameter));
             Assert.Equal(Loc.T("Lyrics.ShowBlurredAlbumArtworkTip"), ToolTip.GetTip(segments[0]));
-            Assert.Same(vm.SelectColorModeSolidCommand, segments[1].Command);
-            Assert.Same(vm.SelectColorModeGradientCommand, segments[2].Command);
             Assert.True(segments[0].IsChecked);
-            Assert.True(Named<Border>(dialog, "ArtworkPanel").IsEffectivelyVisible);
+            Assert.True(Named<StackPanel>(dialog, "ArtworkPanel").IsEffectivelyVisible);
             Assert.False(Named<StackPanel>(dialog, "SolidPanel").IsEffectivelyVisible);
 
             vm.SelectColorModeSolidCommand.Execute(null);
             Assert.True(PumpUntil(() => Named<StackPanel>(dialog, "SolidPanel").IsEffectivelyVisible));
             Assert.True(segments[1].IsChecked);
             Assert.False(segments[0].IsChecked);
-            Assert.False(Named<Border>(dialog, "ArtworkPanel").IsEffectivelyVisible);
+            Assert.False(Named<StackPanel>(dialog, "ArtworkPanel").IsEffectivelyVisible);
             var solid = Swatches(dialog, "SolidGrid");
             Assert.Equal(33, solid.Count);
             Assert.Equal(11, Assert.IsType<Avalonia.Controls.Primitives.UniformGrid>(Named<ItemsControl>(dialog, "SolidGrid").ItemsPanelRoot).Columns);
@@ -209,14 +315,15 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             Assert.Equal("Purple Night", ToolTip.GetTip(gradient[1]));
             Assert.Equal(30, gradient.Count(b => ((string)b.CommandParameter!).StartsWith("grad:")));
 
-            // Switching modes keeps one card height (no jump).
-            var height = card.Bounds.Height;
-            vm.SelectColorModeSolidCommand.Execute(null);
-            Pump(50);
-            Assert.Equal(height, card.Bounds.Height);
+            // Owner 12-18: each mode's card is as tall as its choices, Artwork's keeping no room
+            // for the colour grids under it (it glides there: LyricsBackgroundPopupTests).
+            var gridHeight = card.Bounds.Height;
             vm.SelectColorModeArtworkCommand.Execute(null);
-            Pump(50);
-            Assert.Equal(height, card.Bounds.Height);
+            Assert.True(PumpUntil(() => card.Bounds.Height < gridHeight - 40, 1500), $"Artwork's card is {card.Bounds.Height} tall, the grids' {gridHeight}");
+            vm.SelectColorModeSolidCommand.Execute(null);
+            Assert.True(PumpUntil(() => Math.Abs(card.Bounds.Height - gridHeight) < 0.5, 1500), $"Solid's card is {card.Bounds.Height} tall, Gradient's {gridHeight}");
+            vm.SelectColorModeArtworkCommand.Execute(null);
+            Assert.True(PumpUntil(() => card.Bounds.Height < gridHeight - 40, 1500));
 
             // A second request while it is up doesn't stack another one.
             vm.OpenBackgroundColorPickerCommand.Execute(null);
@@ -244,7 +351,7 @@ public class LyricsBackgroundColorDialogTests : IDisposable
         try
         {
             var dialog = OpenFromMenu(vm, owner);
-            Named<RadioButton>(dialog, "SolidSegment").Command!.Execute(null);
+            Pick(dialog, "SolidSegment");
             Assert.True(PumpUntil(() => Named<StackPanel>(dialog, "SolidPanel").IsEffectivelyVisible));
             Assert.False(settings.Current.LyricsShowArtworkBackground);
 
@@ -263,7 +370,7 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             Assert.Equal(Color.Parse("#5C8A6E"), ((ISolidColorBrush)page.Background!).Color);
             Assert.Equal("#5C8A6E", settings.Current.LyricsBackgroundColorHex);
 
-            Named<RadioButton>(dialog, "GradientSegment").Command!.Execute(null);
+            Pick(dialog, "GradientSegment");
             Assert.True(PumpUntil(() => Named<StackPanel>(dialog, "GradientPanel").IsEffectivelyVisible));
             var gradient = Swatches(dialog, "GradientGrid");
             var dusk = gradient.Single(b => (string)b.CommandParameter! == "grad:#134E5E,#71B280");
@@ -279,8 +386,8 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             Assert.Equal("", settings.Current.LyricsBackgroundColorHex);
             Assert.True(vm.IsColorModeGradient);
 
-            Named<RadioButton>(dialog, "ArtworkSegment").Command!.Execute(null);
-            Assert.True(PumpUntil(() => Named<Border>(dialog, "ArtworkPanel").IsEffectivelyVisible));
+            Pick(dialog, "ArtworkSegment");
+            Assert.True(PumpUntil(() => Named<StackPanel>(dialog, "ArtworkPanel").IsEffectivelyVisible));
             Assert.True(settings.Current.LyricsShowArtworkBackground);
             Assert.True(Named<Grid>(view, "LyricsBlurBackdrop").IsVisible);
             dialog.Close();
@@ -290,10 +397,10 @@ public class LyricsBackgroundColorDialogTests : IDisposable
     }
 
     /// <summary>Escape closes it (animated, once) without reaching the page's window, whose
-    /// keys work again right after; so do Done and a click outside the card. A click inside
+    /// keys work again right after; so do the X and a click outside the card. A click inside
     /// the card does not close it.</summary>
     [AvaloniaFact]
-    public void EscapeDoneAndOutsideClick_Close_AndThePageKeepsItsKeys()
+    public void EscapeTheXAndOutsideClick_Close_AndThePageKeepsItsKeys()
     {
         EnsureAppStyles();
         var (vm, _, _) = MakeViewModel();
@@ -317,10 +424,10 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             owner.KeyPressQwerty(PhysicalKey.Space, RawInputModifiers.None);
             Assert.Contains(Key.Space, ownerKeys);
 
-            // Done.
+            // The X.
             dialog = OpenFromMenu(vm, owner);
-            Named<Button>(dialog, "DoneButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.True(PumpUntil(() => !dialog.IsVisible), "Done never closed it");
+            Named<Button>(dialog, "CloseButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(PumpUntil(() => !dialog.IsVisible), "the X never closed it");
 
             // Inside the card: stays. Outside: closes.
             dialog = OpenFromMenu(vm, owner);
@@ -337,25 +444,6 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             Assert.True(PumpUntil(() => !dialog.IsVisible), "a click outside the card never closed it");
         }
         finally { owner.Close(); }
-    }
-
-    /// <summary>The note about a background video, which plays over every mode, shows only
-    /// while one is on.</summary>
-    [AvaloniaFact]
-    public void VideoNote_ShowsOnlyWhileAVideoPlays()
-    {
-        EnsureAppStyles();
-        var (vm, player, _) = MakeViewModel();
-        var dialog = new LyricsBackgroundColorDialog { DataContext = vm, Width = 1000, Height = 760 };
-        dialog.Show();
-        try
-        {
-            var note = Named<TextBlock>(dialog, "VideoNote");
-            Assert.False(note.IsVisible);
-            player.LyricsBackgroundMediaPath = System.IO.Path.Combine(_dir, "clip.mp4");
-            Assert.True(PumpUntil(() => note.IsVisible));
-        }
-        finally { dialog.Close(); PumpUntil(() => !dialog.IsVisible); }
     }
 
     // ── Shots ──
@@ -377,6 +465,11 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             var host = Assert.IsType<PillDialogHost>(dialog.Content);
             Assert.True(host.BlurBackdrop);
             Pump(400);
+            // The debounce's wait ends when the test says so, not by the wall clock: the old
+            // 60 ms "nothing yet" pump ran past the 150 ms wait whenever a frame was slow
+            // (busy machine, a heavy earlier test), and the re-take landed inside the check.
+            var waits = new List<TaskCompletionSource>();
+            dialog.RetakeDelay = _ => { var w = new TaskCompletionSource(); waits.Add(w); return w.Task; };
             var before = host.BackdropRefreshes;
 
             vm.SelectColorModeSolidCommand.Execute(null);
@@ -384,19 +477,55 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             vm.SetBackgroundColorCommand.Execute("#5C8A6E");
             Pump(60);
             Assert.Equal(before, host.BackdropRefreshes);             // not while picking
+            Assert.True(waits.Count >= 3, $"{waits.Count} pick waits");
+            // The earlier picks' waits end: superseded by the last pick, so nothing.
+            foreach (var w in waits.Take(waits.Count - 1)) w.SetResult();
+            Pump(60);
+            Assert.Equal(before, host.BackdropRefreshes);
+            // The last one ends: one re-take for the run.
+            waits[^1].SetResult();
             Assert.True(PumpUntil(() => host.BackdropRefreshes == before + 1, 1500), "no re-take after the picks");
-            Pump(400);
-            Assert.Equal(before + 1, host.BackdropRefreshes);         // one for the run
+            Pump(200);
+            Assert.Equal(before + 1, host.BackdropRefreshes);
 
+            waits.Clear();
             vm.SelectColorModeGradientCommand.Execute(null);
+            Assert.NotEmpty(waits);
+            foreach (var w in waits) w.SetResult();
             Assert.True(PumpUntil(() => host.BackdropRefreshes == before + 2, 1500), "no re-take after the mode switch");
 
             dialog.Close();
             Assert.True(PumpUntil(() => !dialog.IsVisible));
             var closed = host.BackdropRefreshes;
+            waits.Clear();
             vm.SetBackgroundColorCommand.Execute("#1A1A2E");
-            Pump(500);
+            foreach (var w in waits) w.SetResult();
+            Pump(200);
             Assert.Equal(closed, host.BackdropRefreshes);             // nothing after it closed
+        }
+        finally { owner.Close(); }
+    }
+
+    /// <summary>Why the check above used to fail now and then in a busy run: the re-take wait is
+    /// wall-clock, so a frame that stalls the UI thread past it (200 ms here) lets the re-take
+    /// land inside any fixed "nothing yet" window. The product behaviour is right (one re-take,
+    /// 150 ms after the last pick); only a wall-clock assertion on it was not.</summary>
+    [AvaloniaFact]
+    public void ReTakeWait_IsWallClock_SoAStalledFrameRunsPastIt()
+    {
+        EnsureAppStyles();
+        var (vm, _, _) = MakeViewModel();
+        var (owner, _) = ShowPage(vm);
+        try
+        {
+            var dialog = OpenFromMenu(vm, owner);
+            var host = Assert.IsType<PillDialogHost>(dialog.Content);
+            Pump(400);
+            var before = host.BackdropRefreshes;
+            vm.SetBackgroundColorCommand.Execute("#5C8A6E");
+            Thread.Sleep(200); // a slow frame / GC pause on the UI thread
+            Pump(60);
+            Assert.Equal(before + 1, host.BackdropRefreshes); // what the old 60 ms check saw
         }
         finally { owner.Close(); }
     }
@@ -509,7 +638,7 @@ public class LyricsBackgroundColorDialogTests : IDisposable
             double XOf(string segment) => Named<RadioButton>(dialog, segment).Bounds.X;
             Assert.Equal(Named<RadioButton>(dialog, "ArtworkSegment").Bounds.Width, pill.Bounds.Width);
             Assert.Equal(XOf("ArtworkSegment"), PillX());                      // on Artwork, in place
-            Assert.Equal(1, Named<Border>(dialog, "ArtworkPanel").Opacity);   // no fade on open
+            Assert.Equal(1, Named<StackPanel>(dialog, "ArtworkPanel").Opacity);   // no fade on open
 
             // The slide and the fade run on the real-time frame clock, so every frame is looked
             // at: a slide passes through positions between the two labels, a snap goes straight

@@ -36,6 +36,20 @@ public sealed class LiquidReorder
     private const double LiftScale = 1.035;
     private const double MaxStretch = 0.05;
     private const double LiftSeconds = 0.16;
+    /// <summary>
+    /// The lift and the speed squeeze are scales, so their size in DIPs grows with the card's
+    /// width. On a card up to this wide (the queue drawer's) they are as designed; a wider card
+    /// (the playlist page's table-wide row, ~1400) gets the same widening in DIPs, not 3.5% of
+    /// its width: scaled, its ends and its outer columns swung by ±8-10 DIPs frame to frame
+    /// with the pointer's speed, the shake the owner saw (12-18).
+    /// </summary>
+    internal const double FullScaleWidth = 420;
+    /// <summary>
+    /// The same for height: a card up to this tall (any one row's) lifts and stretches as designed;
+    /// a taller one (the queue's card carrying a selection, GitHub #325) by the same DIPs, so its
+    /// far rows stay over their slots instead of swinging with the pointer's speed.
+    /// </summary>
+    internal const double FullScaleHeight = 96;
     /// <summary>Covers the list rows' 0.15s opacity fade when the landed row reappears.</summary>
     private const int CardHoldMs = 160;
 
@@ -44,6 +58,12 @@ public sealed class LiquidReorder
     private readonly Border _card;
     private readonly Action? _cardHidden;
     private readonly Dictionary<Control, double> _rowOffsets = new();
+    /// <summary>Containers this drag hid (the lifted rows' empty slots). Kept until each is shown
+    /// again: a list that parks scrolled-off containers (RetainingVirtualizingStackPanel) reuses
+    /// them as they are, so one parked while hidden came back as an invisible row (11-23).</summary>
+    private readonly HashSet<Control> _hiddenRows = new();
+    private readonly HashSet<Control> _liveRows = new();
+    private readonly List<Control> _staleRows = new();
 
     private bool _frameQueued;
     private TimeSpan? _lastFrame;
@@ -62,6 +82,24 @@ public sealed class LiquidReorder
         _list = list;
         _card = card;
         _cardHidden = cardHidden;
+        _list.ContainerPrepared += OnContainerPrepared;
+    }
+
+    /// <summary>
+    /// A row realized mid-drag (scrolled in: a new container, or a recycled one handed another
+    /// row) takes its place for the drag at once: shifted or lifted out as its index says, with
+    /// no easing for that first placement. Eased from where its container last was, a row that
+    /// came in between the pointer and the dragged row showed unshifted and slid a whole row
+    /// over (12-18). Rows already on show glide as before (<see cref="OnFrame"/>).
+    /// </summary>
+    private void OnContainerPrepared(object? sender, ContainerPreparedEventArgs e)
+    {
+        if (!IsBusy) return;
+        var item = e.Container;
+        SetRowHidden(item, e.Index >= 0 && IsLifted(e.Index));
+        var goal = GoalOffset(e.Index);
+        SetRowOffset(item, goal);
+        if (goal == 0) _rowOffsets.Remove(item); else _rowOffsets[item] = goal;
     }
 
     /// <summary>Queue index of the dragged row (its slot stays empty), or -1.</summary>
@@ -70,6 +108,15 @@ public sealed class LiquidReorder
     /// <summary>Rows lifted together from <see cref="SourceIndex"/> (a sidebar folder carries
     /// its open playlists); all their slots stay empty. Back to 1 when the drag ends.</summary>
     public int SourceCount { get; set; } = 1;
+
+    /// <summary>
+    /// GitHub #246: the rows of a multi-selection dragged together, ascending, any spacing
+    /// (null otherwise). While set they are all lifted out (hidden), <see cref="TargetIndex"/>
+    /// is where the first of them lands once they are, and the other rows close the holes and
+    /// open one gap the block's size there, so no slot inside the block is offered as a drop.
+    /// Back to null when the drag ends.
+    /// </summary>
+    public IReadOnlyList<int>? SourceRows { get; set; }
 
     /// <summary>Queue index the dragged row (the first of a block) would take if dropped now, or -1.</summary>
     public int TargetIndex { get; set; } = -1;
@@ -105,6 +152,17 @@ public sealed class LiquidReorder
     {
         _cardTargetY = cardY;
         RequestFrame();
+    }
+
+    /// <summary>The card's panel scrolled by <paramref name="dy"/> under a held card (the playlist
+    /// page's card is laid out in the page it scrolls): the card and where it heads move with it,
+    /// at once, so on screen it stays under the pointer instead of chasing the scroll.</summary>
+    public void ShiftCard(double dy)
+    {
+        if (!IsDragging) return;
+        _cardY += dy;
+        _cardTargetY += dy;
+        ApplyCard();
     }
 
     /// <summary>Release: glide into <paramref name="landingY"/>, then run <paramref name="onLanded"/>
@@ -156,6 +214,60 @@ public sealed class LiquidReorder
     }
 
     /// <summary>
+    /// Gap offset for the row at <paramref name="index"/> while the rows <paramref name="rows"/>
+    /// (ascending, any spacing) are lifted out and would land as one block starting at
+    /// <paramref name="landAt"/> (an index in the list without them): the row slides to the
+    /// slot the move gives it. The lifted rows themselves stay put (they are hidden).
+    /// </summary>
+    public static double BlockGapOffset(int index, IReadOnlyList<int> rows, int landAt, double pitch)
+    {
+        if (landAt < 0 || rows.Count == 0) return 0;
+        var below = CountBelow(rows, index);
+        if (below < rows.Count && rows[below] == index) return 0;
+        var left = index - below;               // its index once the block is lifted out
+        var final = left >= landAt ? left + rows.Count : left;
+        return (final - index) * pitch;
+    }
+
+    /// <summary>
+    /// The insertion index in the CURRENT rows (the MoveQueueRows / MoveBlockInQueue contract)
+    /// that lands the block <paramref name="rows"/> (ascending) at <paramref name="landAt"/>:
+    /// the current index of the row that is <paramref name="landAt"/>-th once the block is out.
+    /// </summary>
+    public static int InsertIndexFor(IReadOnlyList<int> rows, int landAt)
+    {
+        var insert = Math.Max(0, landAt);
+        foreach (var row in rows)
+        {
+            if (row <= insert) insert++;
+            else break;
+        }
+        return insert;
+    }
+
+    /// <summary>How many of <paramref name="rows"/> (ascending) are below <paramref name="index"/>.</summary>
+    private static int CountBelow(IReadOnlyList<int> rows, int index)
+    {
+        int lo = 0, hi = rows.Count;
+        while (lo < hi)
+        {
+            var mid = (lo + hi) >> 1;
+            if (rows[mid] < index) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    }
+
+    private bool IsLifted(int index)
+    {
+        if (SourceRows is { } rows)
+        {
+            var below = CountBelow(rows, index);
+            return below < rows.Count && rows[below] == index;
+        }
+        return index >= SourceIndex && index < SourceIndex + SourceCount;
+    }
+
+    /// <summary>
     /// The row index whose ORIGINAL slot (layout Bounds, before any gap offset) is
     /// nearest <paramref name="probeY"/>, a point in <paramref name="probeSpace"/>
     /// coordinates. <paramref name="slotOf"/> maps a row container to the part that
@@ -192,6 +304,12 @@ public sealed class LiquidReorder
         return panel.TranslatePoint(new Point(0, container.Bounds.Y + slotY), space)?.Y;
     }
 
+    /// <summary>Where the row at <paramref name="index"/> is headed: its gap offset while a drag
+    /// or its landing runs, else home.</summary>
+    private double GoalOffset(int index) => !IsBusy ? 0
+        : SourceRows is { } block ? BlockGapOffset(index, block, TargetIndex, Pitch)
+        : GapOffset(index, SourceIndex, TargetIndex, Pitch, SourceCount);
+
     private void RequestFrame()
     {
         if (_frameQueued) return;
@@ -204,6 +322,7 @@ public sealed class LiquidReorder
     {
         _frameQueued = false;
         if (!IsBusy && _rowOffsets.Count == 0) return;
+        now = Noctis.Controls.AnimationFrameClock.Now(now);
 
         var dt = _lastFrame is { } last ? Math.Clamp((now - last).TotalSeconds, 0, 0.05) : 1 / 60.0;
         _lastFrame = now;
@@ -231,25 +350,37 @@ public sealed class LiquidReorder
         ApplyCard();
 
         var rowStep = 1 - Math.Exp(-RowSlideRate * dt);
-        var live = new HashSet<Control>();
+        var live = _liveRows;
+        live.Clear();
         foreach (var item in _list.GetRealizedContainers())
         {
             live.Add(item);
             var index = _list.IndexFromContainer(item);
             // Recycled containers are re-evaluated every frame, so the hole follows the row.
-            item.Opacity = IsBusy && index >= SourceIndex && index < SourceIndex + SourceCount ? 0 : 1;
-            var goal = IsBusy ? GapOffset(index, SourceIndex, TargetIndex, Pitch, SourceCount) : 0;
+            SetRowHidden(item, IsBusy && index >= 0 && IsLifted(index));
+            var goal = GoalOffset(index);
             _rowOffsets.TryGetValue(item, out var current);
             var next = current + (goal - current) * rowStep;
             if (Math.Abs(goal - next) < 0.3) next = goal; else moving = true;
             SetRowOffset(item, next);
             if (next == 0) _rowOffsets.Remove(item); else _rowOffsets[item] = next;
         }
-        foreach (var stale in _rowOffsets.Keys.Where(k => !live.Contains(k)).ToList())
+        _staleRows.Clear();
+        foreach (var key in _rowOffsets.Keys)
+            if (!live.Contains(key)) _staleRows.Add(key);
+        foreach (var stale in _staleRows)
         {
             SetRowOffset(stale, 0);
             _rowOffsets.Remove(stale);
         }
+        // A hidden row scrolled out of the realized set (parked or dropped) is shown again
+        // now; if its row is still lifted when it comes back, the next frame hides it again.
+        _staleRows.Clear();
+        foreach (var row in _hiddenRows)
+            if (!live.Contains(row)) _staleRows.Add(row);
+        foreach (var stale in _staleRows) SetRowHidden(stale, false);
+        _staleRows.Clear();
+        live.Clear();
 
         if (IsSettling && !moving)
         {
@@ -281,16 +412,26 @@ public sealed class LiquidReorder
             item.Opacity = 1;
             SetRowOffset(item, 0);
         }
+        // Parked containers too: they are not realized but are reused as they are.
+        foreach (var item in _hiddenRows) item.Opacity = 1;
+        _hiddenRows.Clear();
         foreach (var item in _rowOffsets.Keys) SetRowOffset(item, 0);
         _rowOffsets.Clear();
         SourceIndex = TargetIndex = -1;
         SourceCount = 1;
+        SourceRows = null;
     }
 
     private void HideCard()
     {
         _card.IsVisible = false;
         _cardHidden?.Invoke();
+    }
+
+    private void SetRowHidden(Control item, bool hidden)
+    {
+        item.Opacity = hidden ? 0 : 1;
+        if (hidden) _hiddenRows.Add(item); else _hiddenRows.Remove(item);
     }
 
     private static void SetRowOffset(Control item, double y)
@@ -325,10 +466,19 @@ public sealed class LiquidReorder
 
         var lift = 1 + (LiftScale - 1) * EaseOutBack(_lift);
         var stretch = Math.Min(MaxStretch, Math.Abs(_cardVelocity) / 6000);
-        scale.ScaleX = lift * (1 - stretch * 0.5);
-        scale.ScaleY = lift * (1 + stretch);
+        scale.ScaleX = WidthScale(lift * (1 - stretch * 0.5), _card.Bounds.Width);
+        scale.ScaleY = HeightScale(lift * (1 + stretch), _card.Bounds.Height);
         move.Y = _cardY;
     }
+
+    /// <summary>The horizontal scale for a card <paramref name="width"/> wide: <paramref name="scale"/>
+    /// itself up to <see cref="FullScaleWidth"/>, past it the same change in DIPs as a card that wide.</summary>
+    internal static double WidthScale(double scale, double width)
+        => width > FullScaleWidth ? 1 + (scale - 1) * FullScaleWidth / width : scale;
+
+    /// <summary>The vertical scale for a card <paramref name="height"/> tall (see <see cref="FullScaleHeight"/>).</summary>
+    internal static double HeightScale(double scale, double height)
+        => height > FullScaleHeight ? 1 + (scale - 1) * FullScaleHeight / height : scale;
 
     private static double EaseOutBack(double t)
     {

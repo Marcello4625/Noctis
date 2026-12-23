@@ -1,6 +1,7 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="using:Noctis.Controls"
+        xmlns:helpers="using:Noctis.Helpers"
         xmlns:views="using:Noctis.Mobile.Views">
     <!-- Phone-wide styles, included once by ShellView so every page, overlay and test mount
          gets them. Colours are DynamicResources from Noctis.UI's theme dictionaries: they
@@ -17,6 +18,44 @@
         <Setter Property="RenderTransform" Value="scale(1)" />
     </Style>
 
+    <!-- Right to left (Arabic, ShellViewModel.FlowDirection): the shell mirrors at its root, and
+         with it every row, chevron, tab, swipe and list arrow. Media playback does not: Material's
+         bidirectionality guidance keeps playback controls and the playback timeline left to right
+         (they show the direction of the tape, not of reading), as Android's media apps do. So the
+         transport glyphs never mirror, and the timelines (seek bar and times) and transport rows
+         keep their left-to-right order on every player screen. The times read "3:42" and
+         "-1:05" in any language (np-time). Volume is an ordinary slider and mirrors. -->
+    <Style Selector="controls|TransportGlyph">
+        <Setter Property="FlowDirection" Value="LeftToRight" />
+    </Style>
+    <!-- Icons and artwork do not mirror either: a music note, a record box, a speaker, a quote
+         bubble or a cover is an object, not a direction (Material: only icons that point or
+         read a way mirror). Images already draw unmirrored (Avalonia's Image); these draw
+         themselves. The icons that do point a way (back, row and section chevrons, list and
+         queue arrows) carry .dir or a chevron class and follow the shell's direction again. -->
+    <Style Selector="PathIcon, Path, views|GridIcon, controls|MaskIcon, views|DiscArtwork, views|BlurredCoverBackdrop">
+        <Setter Property="FlowDirection" Value="LeftToRight" />
+    </Style>
+    <Style Selector="PathIcon.dir, PathIcon.chevron, PathIcon.list-chevron, PathIcon.row-chevron, views|GridIcon.dir, views|GridIcon.row-chevron">
+        <Setter Property="FlowDirection" Value="{Binding FlowDirection, RelativeSource={RelativeSource AncestorType=views:ShellView}}" />
+    </Style>
+    <!-- A text that reads the other way from its row (a Latin title on an Arabic phone, an Arabic
+         one on an English phone) takes its own direction and keeps to the row's edge (BidiText):
+         "¿Cuál Es Tu Plan?" kept its "¿" in front. A ticker scrolls its own text's way. -->
+    <Style Selector="TextBlock">
+        <Setter Property="views:BidiText.IsAuto" Value="True" />
+    </Style>
+    <Style Selector="controls|MarqueeTextBlock">
+        <Setter Property="FollowsTextDirection" Value="True" />
+    </Style>
+    <Style Selector="TextBlock.np-time">
+        <Setter Property="FlowDirection" Value="LeftToRight" />
+    </Style>
+    <!-- Now Playing's timeline and transport, the Lyrics screen's controls, the Queue's pill. -->
+    <Style Selector="Grid#TimelineRow, Grid#TransportRow, StackPanel#Controls, controls|GlassPanel#ControlPill">
+        <Setter Property="FlowDirection" Value="LeftToRight" />
+    </Style>
+
     <!-- Overlay scroll bars. Noctis.UI's Styles.axaml pins every ScrollViewer and ScrollBar to
          AllowAutoHide=False for the desktop's persistent bars, and a bar that never hides
          reserves its width: every phone page stopped ~16 dp short of the right edge, heroes
@@ -26,6 +65,19 @@
     </Style>
     <Style Selector="ScrollBar">
         <Setter Property="AllowAutoHide" Value="True" />
+    </Style>
+    <!-- Android's indicator: unseen at rest, shown while the list moves, faded out a second
+         after it stops (ScrollBarFade sets "scrolling"). -->
+    <Style Selector="ScrollViewer /template/ ScrollBar">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.3" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="ScrollViewer.scrolling /template/ ScrollBar">
+        <Setter Property="Opacity" Value="1" />
     </Style>
 
     <!-- Text. Noctis.UI's Styles.axaml sets every TextBlock to the Inter SemiBold face (the
@@ -63,6 +115,14 @@
         <Setter Property="HeartBrush" Value="{DynamicResource AccentTextExactBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
+    <!-- A song row's mark for a song no longer on the computer: the stars' size and grey. -->
+    <Style Selector="views|GridIcon.row-not-on-computer">
+        <Setter Property="Width" Value="12" />
+        <Setter Property="Height" Value="12" />
+        <Setter Property="Margin" Value="6,0,0,0" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Foreground" Value="{DynamicResource PhoneSecondaryTextBrush}" />
+    </Style>
 
     <!-- A list row's hairline, from the text to the edge (Apple's inset separator), and its
          small grey chevron. -->
@@ -90,21 +150,10 @@
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="ClipToBounds" Value="True" />
     </Style>
-    <Style Selector="Border.explicit">
-        <Setter Property="Background" Value="#59808080" />
-        <Setter Property="CornerRadius" Value="3" />
-        <Setter Property="Padding" Value="4,0" />
-        <Setter Property="Margin" Value="6,0,0,0" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
     <!-- The explicit badge (Noctis.UI's explicit-badge, its white "E"): the palette's fill, Apple's
          secondary grey on Light, where the desktop's half-grey over white left the "E" unreadable. -->
     <Style Selector="Border.explicit-badge">
         <Setter Property="Background" Value="{DynamicResource PhoneExplicitBadgeBrush}" />
-    </Style>
-    <Style Selector="Border.explicit TextBlock">
-        <Setter Property="FontSize" Value="10" />
-        <Setter Property="FontWeight" Value="Bold" />
     </Style>
 
     <!-- Buttons. Fluent repaints the template's ContentPresenter on :pointerover/:pressed with
@@ -159,6 +208,12 @@
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
+    <!-- On a card the fill is the card's own colour in Ink, Smoke and Dark (#1C1C1E on #1C1C1E),
+         so the pill had no shape at all ("Choose folder", dark mode). The raised card colour
+         shows it in every theme. -->
+    <Style Selector="Border.card Button.pill">
+        <Setter Property="Background" Value="{DynamicResource PhoneCardBrush}" />
+    </Style>
     <Style Selector="Button.pill-accent">
         <Setter Property="Background" Value="{DynamicResource AccentColorBrush}" />
         <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
@@ -179,21 +234,20 @@
     <Style Selector="Button.pill-accent PathIcon">
         <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
     </Style>
-    <!-- Library chips: an icon pill; the selected one turns accent and its name slides out. -->
-    <Style Selector="Button.chip">
+    <!-- Text chips (Search's scopes): a pill of the fill, the chosen one in the accent. -->
+    <Style Selector="Button.text-chip">
         <Setter Property="Background" Value="{DynamicResource PhoneFillBrush}" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="18" />
-        <Setter Property="Padding" Value="13,0" />
+        <Setter Property="Padding" Value="16,0" />
         <Setter Property="Height" Value="36" />
-        <Setter Property="MinWidth" Value="48" />
         <Setter Property="FontSize" Value="14" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="RenderTransform" Value="scale(1)" />
         <Setter Property="RenderTransformOrigin" Value="50%,50%" />
-        <!-- The colour change on selection, plus the press feedback (see the end of this file). -->
+        <!-- The colour change on selection, plus the press feedback (the eased press below). -->
         <Setter Property="Transitions">
             <Transitions>
                 <BrushTransition Property="Background" Duration="0:0:0.22" />
@@ -206,58 +260,6 @@
             </Transitions>
         </Setter>
     </Style>
-    <Style Selector="Button.chip.selected">
-        <Setter Property="Background" Value="{DynamicResource AccentColorBrush}" />
-        <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
-    </Style>
-    <!-- Icon boxes are the 24-grid (the glyphs carry its corners, see PhoneIcons.axaml); a
-         negative margin keeps the layout footprint of the old, tightly cropped box. -->
-    <Style Selector="Button.chip PathIcon">
-        <Setter Property="Width" Value="21" />
-        <Setter Property="Height" Value="21" />
-        <Setter Property="Margin" Value="-2" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
-    <Style Selector="Button.chip TextBlock.chip-label">
-        <Setter Property="MaxWidth" Value="0" />
-        <Setter Property="Opacity" Value="0" />
-        <Setter Property="Margin" Value="0" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="TextTrimming" Value="None" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <DoubleTransition Property="MaxWidth" Duration="0:0:0.28">
-                    <DoubleTransition.Easing><CubicEaseOut /></DoubleTransition.Easing>
-                </DoubleTransition>
-                <DoubleTransition Property="Opacity" Duration="0:0:0.22" />
-                <ThicknessTransition Property="Margin" Duration="0:0:0.28">
-                    <ThicknessTransition.Easing><CubicEaseOut /></ThicknessTransition.Easing>
-                </ThicknessTransition>
-            </Transitions>
-        </Setter>
-    </Style>
-    <Style Selector="Button.chip.selected TextBlock.chip-label">
-        <Setter Property="MaxWidth" Value="160" />
-        <Setter Property="Opacity" Value="1" />
-        <Setter Property="Margin" Value="7,0,0,0" />
-    </Style>
-    <!-- Text chips (Search's scopes): the library chip's shape with a label that always shows. -->
-    <Style Selector="Button.text-chip">
-        <Setter Property="Background" Value="{DynamicResource PhoneFillBrush}" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="CornerRadius" Value="18" />
-        <Setter Property="Padding" Value="16,0" />
-        <Setter Property="Height" Value="36" />
-        <Setter Property="FontSize" Value="14" />
-        <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="HorizontalContentAlignment" Value="Center" />
-        <Setter Property="VerticalContentAlignment" Value="Center" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <BrushTransition Property="Background" Duration="0:0:0.22" />
-            </Transitions>
-        </Setter>
-    </Style>
     <Style Selector="Button.text-chip.selected">
         <Setter Property="Background" Value="{DynamicResource AccentColorBrush}" />
         <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
@@ -266,37 +268,6 @@
     <Style Selector="Button.icon.on PathIcon, Button.glass-round.on PathIcon">
         <Setter Property="Foreground" Value="{DynamicResource AccentTextExactBrush}" />
     </Style>
-    <!-- The long-press sheet's quick actions: an icon over a short label, four across. -->
-    <Style Selector="Button.sheet-tile">
-        <Setter Property="Background" Value="{DynamicResource HomeCardBackground}" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="CornerRadius" Value="14" />
-        <Setter Property="Padding" Value="4,10" />
-        <Setter Property="Margin" Value="4,0" />
-        <Setter Property="MinHeight" Value="68" />
-        <!-- Fill the grid cell both ways: a two-line label ("Add to Playlist") makes its cell
-             taller, and every tile in the row takes that same height. -->
-        <Setter Property="HorizontalAlignment" Value="Stretch" />
-        <Setter Property="VerticalAlignment" Value="Stretch" />
-        <Setter Property="HorizontalContentAlignment" Value="Center" />
-        <Setter Property="VerticalContentAlignment" Value="Center" />
-    </Style>
-    <Style Selector="Button.sheet-tile PathIcon">
-        <Setter Property="Width" Value="24" />
-        <Setter Property="Height" Value="24" />
-        <Setter Property="HorizontalAlignment" Value="Center" />
-    </Style>
-    <Style Selector="Button.sheet-tile TextBlock">
-        <Setter Property="FontSize" Value="12" />
-        <Setter Property="TextAlignment" Value="Center" />
-        <Setter Property="TextWrapping" Value="Wrap" />
-        <Setter Property="MaxLines" Value="2" />
-        <Setter Property="Margin" Value="0,6,0,0" />
-    </Style>
-    <Style Selector="Button.sheet-tile.on PathIcon">
-        <Setter Property="Foreground" Value="{DynamicResource AccentTextExactBrush}" />
-    </Style>
-
     <!-- A Library section title: accent icon, title, a small chevron; the whole row opens the list. -->
     <Style Selector="Button.section-header">
         <Setter Property="Margin" Value="20,0" />
@@ -329,7 +300,9 @@
          tint and outline are the palette's (MobileTheme.BuildPalette), the luminance range
          ShellView's theme resources. Dark content under the light glass is lifted under a white
          veil (BackdropLift), as the menus' glass is: scaling its colour up to the floor turned a
-         dark brown cover peach and orange under the tab bar and the mini player. -->
+         dark brown cover peach and orange under the tab bar and the mini player. Settings ›
+         Appearance › Reduce Glass (GlassPanel.ReduceGlass, set on ShellView) draws these, the
+         header glass and the menus' card as a plain fill instead: PlainBackground, opaque. -->
     <Style Selector="controls|GlassPanel.liquid">
         <Setter Property="UseAppGlass" Value="False" />
         <Setter Property="IsGlassActive" Value="True" />
@@ -343,6 +316,7 @@
         <Setter Property="BackdropLift" Value="1" />
         <Setter Property="BoxShadow" Value="0 6 20 0 #1F000000" />
         <Setter Property="Background" Value="{DynamicResource PhoneChromeBrush}" />
+        <Setter Property="PlainBackground" Value="{DynamicResource PhoneChromePlainBrush}" />
         <Setter Property="EdgeBrush" Value="{DynamicResource PhoneChromeOutlineBrush}" />
         <Setter Property="EdgeThickness" Value="1" />
     </Style>
@@ -369,6 +343,7 @@
         <Setter Property="Height" Value="44" />
         <Setter Property="CornerRadius" Value="22" />
         <Setter Property="Background" Value="{DynamicResource PhoneChromeBrush}" />
+        <Setter Property="PlainBackground" Value="{DynamicResource PhoneChromePlainBrush}" />
         <Setter Property="EdgeBrush" Value="{DynamicResource PhoneChromeOutlineBrush}" />
         <Setter Property="EdgeThickness" Value="1" />
         <Setter Property="VerticalAlignment" Value="Center" />
@@ -420,40 +395,6 @@
     </Style>
     <Style Selector="Border.art.artist">
         <Setter Property="CornerRadius" Value="999" />
-    </Style>
-    <Style Selector="Button.tile">
-        <Setter Property="Background" Value="{DynamicResource HomeCardBackground}" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="CornerRadius" Value="14" />
-        <Setter Property="Padding" Value="12" />
-        <Setter Property="Height" Value="84" />
-        <Setter Property="HorizontalAlignment" Value="Stretch" />
-        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-        <Setter Property="VerticalContentAlignment" Value="Stretch" />
-    </Style>
-    <Style Selector="Border.tile-icon">
-        <Setter Property="Width" Value="30" />
-        <Setter Property="Height" Value="30" />
-        <Setter Property="CornerRadius" Value="15" />
-        <Setter Property="Background" Value="{DynamicResource AccentColorBrush}" />
-        <Setter Property="HorizontalAlignment" Value="Left" />
-        <Setter Property="VerticalAlignment" Value="Top" />
-    </Style>
-    <Style Selector="Border.tile-icon PathIcon">
-        <Setter Property="Width" Value="15" />
-        <Setter Property="Height" Value="15" />
-        <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
-    </Style>
-    <Style Selector="TextBlock.tile-count">
-        <Setter Property="FontSize" Value="24" />
-        <Setter Property="FontWeight" Value="Bold" />
-        <Setter Property="HorizontalAlignment" Value="Right" />
-        <Setter Property="VerticalAlignment" Value="Top" />
-    </Style>
-    <Style Selector="TextBlock.tile-label">
-        <Setter Property="FontSize" Value="15" />
-        <Setter Property="Foreground" Value="{DynamicResource SecondaryTextBrush}" />
-        <Setter Property="VerticalAlignment" Value="Bottom" />
     </Style>
     <Style Selector="Button.tab">
         <Setter Property="Background" Value="Transparent" />
@@ -563,12 +504,15 @@
     </Style>
 
     <!-- A tab page's main list: content scrolls under the floating glass bar, so the list
-         ends ShellBottomInset (kept current by ShellView) below its last row. -->
+         ends ShellBottomInset (kept current by ShellView) below its last row. A tap's focus does
+         not scroll it (a row half under the header jumped into view as its page opened, and the
+         list came back lower on Back); keyboard focus still does. -->
     <Style Selector="ScrollViewer.page-scroll">
         <Setter Property="Padding" Value="{DynamicResource ShellBottomInset}" />
+        <Setter Property="helpers:KeyboardFocusScroll.IsEnabled" Value="True" />
     </Style>
 
-    <Style Selector="Button.row:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.row:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.icon:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.icon:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.round:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.round:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.pill:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.pill:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.pill-accent:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.pill-accent:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.chip:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.chip:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.tile:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.tile:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.tab:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.tab:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.sheet-tile:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.sheet-tile:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Style Selector="Button.row:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.row:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.icon:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.icon:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.round:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.round:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.glass-round:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.glass-round:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.glass-text:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.glass-text:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.pill:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.pill:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.pill-accent:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.pill-accent:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.tab:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.tab:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:pressed /template/ ContentPresenter#PART_ContentPresenter">
         <Setter Property="Background" Value="{Binding $parent[Button].Background}" />
         <Setter Property="BorderBrush" Value="{Binding $parent[Button].BorderBrush}" />
         <Setter Property="Foreground" Value="{Binding $parent[Button].Foreground}" />
@@ -576,7 +520,7 @@
     <!-- Greyed (disabled) too: Fluent fills a disabled button's presenter with its grey, which put a
          grey disc behind the mini player's Next with nothing to skip to. The glyph dims instead
          (Button.icon.mini.unavailable); the foreground stays Fluent's disabled grey. -->
-    <Style Selector="Button.row:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.icon:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.round:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.glass-round:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.pill:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.chip:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.tile:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.tab:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.sheet-tile:disabled /template/ ContentPresenter#PART_ContentPresenter">
+    <Style Selector="Button.row:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.icon:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.round:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.glass-round:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.glass-text:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.pill:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.tab:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.text-chip:disabled /template/ ContentPresenter#PART_ContentPresenter">
         <Setter Property="Background" Value="{Binding $parent[Button].Background}" />
         <Setter Property="BorderBrush" Value="{Binding $parent[Button].BorderBrush}" />
     </Style>
@@ -585,7 +529,7 @@
          the button itself (TransformOperationsTransition: an Animation cannot drive RenderTransform
          here). Nothing in code sets these buttons' RenderTransform, so the transition only ever
          carries the press. Full-width rows only dim: a row shrinking reads as a glitch. -->
-    <Style Selector="Button.icon, Button.round, Button.glass-round, Button.pill, Button.pill-accent, Button.tile, Button.tab">
+    <Style Selector="Button.icon, Button.round, Button.glass-round, Button.glass-text, Button.pill, Button.pill-accent, Button.tab">
         <Setter Property="RenderTransform" Value="scale(1)" />
         <Setter Property="RenderTransformOrigin" Value="50%,50%" />
         <Setter Property="Transitions">
@@ -608,7 +552,7 @@
             </Transitions>
         </Setter>
     </Style>
-    <Style Selector="Button.icon:pressed, Button.round:pressed, Button.glass-round:pressed, Button.pill:pressed, Button.pill-accent:pressed, Button.chip:pressed, Button.tile:pressed, Button.tab:pressed, Button.text-chip:pressed, Button.sheet-tile:pressed">
+    <Style Selector="Button.icon:pressed, Button.round:pressed, Button.glass-round:pressed, Button.glass-text:pressed, Button.pill:pressed, Button.pill-accent:pressed, Button.tab:pressed, Button.text-chip:pressed">
         <Setter Property="Opacity" Value="0.6" />
         <Setter Property="RenderTransform" Value="scale(0.96)" />
     </Style>

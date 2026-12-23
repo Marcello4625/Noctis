@@ -275,6 +275,9 @@ public class StatisticsReportTests
 
         Assert.Equal(2, r.CurrentStreakDays);
         Assert.Equal(18, r.LongestStreakDays);
+        // The period's own longest run (Settings › Statistics): today and yesterday.
+        Assert.Equal(2, r.PeriodLongestStreakDays);
+        Assert.Equal(18, Build(new[] { t }, events, ListeningPeriod.AllTime).PeriodLongestStreakDays);
     }
 
     [Fact]
@@ -336,12 +339,16 @@ public class StatisticsReportTests
         Assert.Equal(("▲ <1%", true, false), StatisticsViewModel.FormatDelta(1001, 1000));
     }
 
+    // 11-30 (lead review): every duration on the page and the Settings tab is one format, days
+    // from a day up like the library's length. This pinned the old hours-only listening time
+    // ("348h 10m", "95h 37m") and is updated on purpose.
     [Fact]
-    public void ListeningTime_ReadsInHours()
+    public void ListeningTime_ReadsLikeEveryOtherDuration()
     {
-        Assert.Equal("348h 10m", StatisticsViewModel.FormatListening(TimeSpan.FromDays(14) + TimeSpan.FromHours(12) + TimeSpan.FromMinutes(10)));
-        Assert.Equal("42 min", StatisticsViewModel.FormatListening(TimeSpan.FromMinutes(42)));
-        Assert.Equal("0 min", StatisticsViewModel.FormatListening(TimeSpan.Zero));
-        Assert.Equal("95h 37m", StatisticsViewModel.FormatListening(TimeSpan.FromMinutes(5736.6))); // the Wrap's 5,737 min
+        Assert.Equal("14d 12h 10m", StatisticsViewModel.FormatDuration(TimeSpan.FromDays(14) + TimeSpan.FromHours(12) + TimeSpan.FromMinutes(10)));
+        Assert.Equal("3h 5m", StatisticsViewModel.FormatDuration(TimeSpan.FromMinutes(185)));
+        Assert.Equal("42 min", StatisticsViewModel.FormatDuration(TimeSpan.FromMinutes(42)));
+        Assert.Equal("0 min", StatisticsViewModel.FormatDuration(TimeSpan.Zero));
+        Assert.Equal("3d 23h 37m", StatisticsViewModel.FormatDuration(TimeSpan.FromMinutes(5736.6))); // the Wrap's 5,737 min
     }
 }

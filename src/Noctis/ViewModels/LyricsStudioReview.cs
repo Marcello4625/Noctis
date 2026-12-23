@@ -77,6 +77,8 @@ public sealed partial class ReviewLine : ObservableObject
         Companions = line.Companions;
         Background = line.Background;
         Voice = line.Voice;
+        BlankBefore = line.BlankBefore;
+        BlankAfter = line.BlankAfter;
         // An interpolated line's words are the aligner's even spread, not heard times.
         HasWordTimings = line.Words.Count > 0 && !line.Interpolated;
         var start = line.Start;
@@ -117,6 +119,11 @@ public sealed partial class ReviewLine : ObservableObject
 
     /// <summary>The source line's duet voice ("v2:"/"v3:"), written back with it.</summary>
     public Noctis.Models.LyricVoice Voice { get; }
+
+    /// <summary>The source's empty timed lines around the line (<see cref="AlignedLine.BlankBefore"/>,
+    /// <see cref="AlignedLine.BlankAfter"/>): not shown or timed here, written back on save.</summary>
+    public TimeSpan? BlankBefore { get; }
+    public TimeSpan? BlankAfter { get; }
 
     public bool IsLow => Interpolated || Confidence < 0.5;
 
@@ -355,12 +362,17 @@ public sealed partial class ReviewLine : ObservableObject
     /// line word-timed, as the other word edits do; a line nudge leaves that as it was. False
     /// when nothing could move.
     /// </summary>
-    public bool Nudge(ReviewWord? word, NudgeEdge edge, TimeSpan delta, TimeSpan? previousStart, TimeSpan? nextStart, TimeSpan duration)
+    public bool Nudge(ReviewWord? word, NudgeEdge edge, TimeSpan delta, TimeSpan? previousStart, TimeSpan? nextStart, TimeSpan duration) =>
+        Nudge(word, edge, delta, previousStart, nextStart, duration, out _);
+
+    /// <summary>The same nudge, also telling which limit stopped it short of the step (GitHub #237).</summary>
+    public bool Nudge(ReviewWord? word, NudgeEdge edge, TimeSpan delta, TimeSpan? previousStart, TimeSpan? nextStart, TimeSpan duration, out NudgeClamp clamp)
     {
+        clamp = NudgeClamp.None;
         var index = word is null ? -1 : Words.IndexOf(word);
         if (word is not null && index < 0) return false;
         var before = new NudgeLine(Words.Select(w => w.Start).ToList(), End);
-        var after = TimingNudge.Apply(before, index, edge, delta, previousStart, nextStart, duration, spread: index < 0 && !HasWordTimings);
+        var after = TimingNudge.Apply(before, index, edge, delta, previousStart, nextStart, duration, out clamp, spread: index < 0 && !HasWordTimings);
         if (ReferenceEquals(after, before)) return false;
         for (var i = 0; i < Words.Count; i++) Words[i].Start = after.WordStarts[i];
         End = after.End;
@@ -460,7 +472,7 @@ public sealed partial class ReviewLine : ObservableObject
             ? Words.Select(w => new AlignedWord(w.Text, w.Start, w.End) { JoinsNext = w.JoinsNext }).ToList()
             : Array.Empty<AlignedWord>();
         // A line the user timed by hand is no longer a guess: keep its words on the next rebuild.
-        return new AlignedLine(text, Start, end, words, Confidence, Interpolated && !HasWordTimings) { Companions = Companions, Background = Background, Voice = Voice };
+        return new AlignedLine(text, Start, end, words, Confidence, Interpolated && !HasWordTimings) { Companions = Companions, Background = Background, Voice = Voice, BlankBefore = BlankBefore, BlankAfter = BlankAfter };
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

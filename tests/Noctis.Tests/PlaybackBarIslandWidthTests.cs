@@ -57,9 +57,7 @@ public class PlaybackBarIslandWidthTests
     public void MountingOnTheMainWindow_StaysAtTheBaseWidth()
     {
         var player = MakePlayer();
-        player.IsLyricsPageActive = true;
 
-        // The persistent bottom bar opts out of the compact state entirely.
         var bar = new PlaybackBarView { DataContext = player, CompactWhenLyricsPageActive = false };
         var win = new Window { Width = 900, Height = 200, Content = bar };
         try
@@ -68,6 +66,42 @@ public class PlaybackBarIslandWidthTests
             Dispatcher.UIThread.RunJobs();
 
             Assert.Equal(IslandBaseWidth + ExtraButtonWidth, Island(bar).Width);
+        }
+        finally
+        {
+            win.Close();
+        }
+    }
+
+    /// <summary>Owner 12-09: the bottom bar shows on the lyrics page while the music video plays
+    /// full size. Its track box is hidden there, so at the user's width it was a wide pill with
+    /// the buttons bunched to one side: there it takes the lyrics page's pill width, has no
+    /// resize grips, and goes back to the user's width when the page closes.</summary>
+    [AvaloniaFact]
+    public void MainWindowBar_OnTheLyricsPage_TakesTheLyricsPagePillWidth()
+    {
+        var player = MakePlayer();
+        player.PlaybackBarIslandWidth = 720;
+
+        var bar = new PlaybackBarView { DataContext = player, CompactWhenLyricsPageActive = false };
+        var win = new Window { Width = 1200, Height = 200, Content = bar };
+        try
+        {
+            win.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(720, Island(bar).Width);
+
+            player.IsLyricsPageActive = true;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(IslandLyricsPageWidth + ExtraButtonWidth, Island(bar).Width);
+            Assert.False(bar.FindControl<Border>("LeftResizeGrip")!.IsVisible);
+            Assert.False(bar.FindControl<Border>("RightResizeGrip")!.IsVisible);
+            Assert.Equal(720, player.PlaybackBarIslandWidth); // the user's width is kept
+
+            player.IsLyricsPageActive = false;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(720, Island(bar).Width);
+            Assert.True(bar.FindControl<Border>("LeftResizeGrip")!.IsVisible);
         }
         finally
         {
@@ -239,6 +273,9 @@ public class PlaybackBarIslandWidthTests
         var player = MakePlayer();
         player.IsLyricsPageActive = lyricsPage;
 
+        // The ring's width is an app resource (IslandOutlineThickness, Settings › Appearance ›
+        // Borders): without the app's styles the ring had no width and the row more room.
+        AddToPlaylistDialogTests.EnsureAppStyles();
         var bar = new PlaybackBarView { DataContext = player, CompactWhenLyricsPageActive = lyricsPage };
         var win = new Window { Width = 900, Height = 200, Content = bar };
         try
@@ -253,7 +290,8 @@ public class PlaybackBarIslandWidthTests
 
             // The content row (transport … volume) fits inside the island's chrome (12px
             // padding each side + the 1.5px ring); wider would overflow the rounded ends.
-            var row = Assert.IsType<Grid>(button.Parent!.Parent);
+            // (The button sits in the right-hand buttons group, inside the right cluster.)
+            var row = Assert.IsType<Grid>(button.Parent!.Parent!.Parent);
             var inner = Island(bar).Width - 24 - 3;
             Assert.True(row.DesiredSize.Width <= inner + 0.5,
                 $"row needs {row.DesiredSize.Width:F1}px, the island has {inner:F1}");
@@ -267,6 +305,84 @@ public class PlaybackBarIslandWidthTests
         finally
         {
             win.Close();
+        }
+    }
+
+    private sealed class NoOpPlayHistoryService : Noctis.Services.IPlayHistoryService
+    {
+        public IReadOnlyList<Noctis.Models.PlayHistoryEvent> Events => Array.Empty<Noctis.Models.PlayHistoryEvent>();
+        public Task PreloadAsync() => Task.CompletedTask;
+        public void RecordPlay(Noctis.Models.Track track) { }
+        public void RecordSkip(Noctis.Models.Track track) { }
+        public Task FlushAsync() => Task.CompletedTask;
+    }
+
+    /// <summary>Settings › Player › island width: the slider used to stop at 1400 while the
+    /// grip drag goes as wide as the window, so a wider bar read "1400 px" and touching the
+    /// slider shrank it. The slider now reaches as far as the drag can (the bar's host width)
+    /// and is never below the stored width, which it shows as it is.</summary>
+    [AvaloniaFact]
+    public async Task SettingsSlider_ShowsAWidthPastTheOld1400Cap_AndTouchingItDoesNotShrinkTheBar()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "NoctisTests", Guid.NewGuid().ToString("N"));
+        var bar1 = (Window?)null;
+        var settingsWindow = (Window?)null;
+        try
+        {
+            var persistence = new Noctis.Services.PersistenceService(root);
+            await persistence.SaveSettingsAsync(new Noctis.Models.AppSettings { PlaybackBarWidth = 1800 });
+            var vm = new SettingsViewModel(persistence, new FakeLibraryService(), new NoOpPlayHistoryService());
+            var player = MakePlayer();
+            vm.SetPlayer(player); // wired both ways, as MainWindowViewModel does
+            player.SetSettingsViewModel(vm);
+            await vm.LoadAsync();
+            Assert.Equal(1800, vm.PlaybackBarIslandWidth);
+            Assert.Equal(1800, player.PlaybackBarIslandWidth);
+
+            // The bar in a 2000px window: the drag limit it reports sizes the slider.
+            // The main window's bar (MainWindow.axaml: CompactWhenLyricsPageActive="False").
+            var bar = new PlaybackBarView { DataContext = player, CompactWhenLyricsPageActive = false };
+            bar1 = new Window { Width = 2000, Height = 200, Content = bar };
+            bar1.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(Island(bar).MaxWidth, player.IslandAvailableWidth);
+            Assert.True(player.IslandAvailableWidth > 1900);
+            Assert.Equal(player.IslandAvailableWidth, vm.PlaybackBarIslandSliderMaximum);
+
+            // A grip drag wider than the old cap reaches the Settings value unclamped.
+            player.CommitPlaybackBarWidth(1900);
+            Assert.Equal(1900, vm.PlaybackBarIslandWidth);
+
+            vm.SelectedSettingsTab = SettingsViewModel.TabPlayer;
+            var view = new SettingsView { DataContext = vm };
+            settingsWindow = new Window { Width = 920, Height = 720, Content = view };
+            settingsWindow.Show();
+            Dispatcher.UIThread.RunJobs();
+            var slider = view.FindControl<Slider>("IslandWidthSlider")!;
+            Assert.Equal(1900, slider.Value);
+            Assert.Equal(vm.PlaybackBarIslandSliderMaximum, slider.Maximum);
+            Assert.Equal(1900, vm.PlaybackBarIslandWidth); // showing it did not clamp it
+
+            // Touching the slider moves the width from where it is, not from 1400.
+            slider.Value = 1880;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(1880, vm.PlaybackBarIslandWidth);
+            Assert.Equal(1880, player.PlaybackBarIslandWidth);
+
+            // A stored width wider than the window (set on a bigger screen) still reads as
+            // itself: the slider's end grows to it instead of cutting it down.
+            player.CommitPlaybackBarWidth(3000);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(3000, vm.PlaybackBarIslandWidth);
+            Assert.Equal(3000, vm.PlaybackBarIslandSliderMaximum);
+            Assert.Equal(3000, slider.Value);
+            Assert.Equal(3000, slider.Maximum);
+        }
+        finally
+        {
+            bar1?.Close();
+            settingsWindow?.Close();
+            try { Directory.Delete(root, true); } catch { }
         }
     }
 }

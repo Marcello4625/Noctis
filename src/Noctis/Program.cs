@@ -18,7 +18,17 @@ internal class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        // The Windows publish builds libvlc's plugins cache with the published app (Noctis.csproj,
+        // BuildVlcPluginCache), before anything here touches a profile, a window or a log.
+        if (args.Length > 0 && args[0] == Services.VlcPluginCache.PublishSwitch)
+        {
+            Environment.Exit(Services.VlcPluginCache.BuildForPublish(Console.Out, reset: !args.Contains("--no-reset")));
+            return;
+        }
         Services.StartupTrace.Begin();
+        // A Persian, Thai or Saudi regional format counts years on its own calendar: stamps and
+        // dates formatted without a culture must read 2026, not 1405 (GitHub #271).
+        Helpers.GregorianCulture.ApplyToProcess();
         // Before anything can spawn a host tool: children must not inherit the AppImage's libraries.
         Helpers.PlatformHelper.ScrubAppImageLoaderPathsForChildren();
         // The core's log header must name this app, not the core assembly.
@@ -49,7 +59,13 @@ internal class Program
             // starting a second player.
             var ownsInstance = SingleInstanceGuard.TryAcquire();
             if (!ownsInstance && SingleInstanceGuard.SignalFirstInstance(filesToOpen))
+            {
+                // This exit is silent by design, and from a launcher it looks like the app
+                // opening and closing (GitHub #192). Say what happened for terminal runs.
+                if (!OperatingSystem.IsWindows())
+                    Console.Error.WriteLine(HandedToRunningInstanceText(AppPaths.HomeRoot));
                 return;
+            }
 
             // Where the data lives (GitHub #165), settled before anything reads the data root:
             // finish a data folder move the last session copied, and make sure a folder the
@@ -62,6 +78,14 @@ internal class Program
                     return;
                 DataLocation.SessionFallbackFrom = dataStart.ConfiguredRoot;
                 AppPaths.OverrideDataRoot(AppPaths.HomeRoot);
+            }
+
+            // GitHub #323: a backup Settings staged for restore goes in now, before anything
+            // reads the data (the last session held its own copy in memory until it exited).
+            if (ownsInstance)
+            {
+                try { Services.DataBackup.LastApply = Services.DataBackup.ApplyPendingRestore(AppPaths.DataRoot); }
+                catch (Exception ex) { LogCrash("Backup", ex); }
             }
 
             if (!ownsInstance)
@@ -135,15 +159,22 @@ internal class Program
             // load.
             VlcAudioPlayer.HeadphoneSurroundAtLaunch = PersistenceService.ReadBoolSettingAtLaunch(
                 AppPaths.DataRoot, nameof(Noctis.Models.AppSettings.HeadphoneSurround));
+            // Multichannel output fixes the engine's channel count when the sink opens (GitHub #200).
+            Noctis.Services.MultichannelLayout.EnabledAtLaunch = PersistenceService.ReadBoolSettingAtLaunch(
+                AppPaths.DataRoot, nameof(Noctis.Models.AppSettings.MultichannelOutput));
             VlcAudioPlayer.OutputDeviceAtLaunch = PersistenceService.ReadStringSettingAtLaunch(
                 AppPaths.DataRoot, nameof(Noctis.Models.AppSettings.AudioOutputDeviceId));
             VlcAudioPlayer.DecoderFallbackListPathAtLaunch = Path.Combine(AppPaths.DataRoot, "mp3_decoder_fallback.txt");
+            // The engine opens its output inside the player's constructor (see SessionVolumeReset).
+            SessionVolumeReset.Shared = new SessionVolumeReset(Path.Combine(AppPaths.DataRoot, "session_volume_reset.txt"));
             // The interface size (GitHub #145) before the main window is built, so it opens at
             // its size instead of jumping there when the settings load lands.
             Noctis.Helpers.UiScale.SetFactor(Noctis.Models.AppSettings.SnapUiScale(
                 PersistenceService.ReadIntSettingAtLaunch(AppPaths.DataRoot,
                     nameof(Noctis.Models.AppSettings.UiScalePercent), 100)) / 100.0);
-            _ = Task.Run(() =>
+            // App waits on this task before it builds the main window (AudioWarmupGate), with a
+            // starting window up meanwhile when it runs long (plugins cache rebuild after an update).
+            App.AudioWarmup = Task.Run(() =>
             {
                 try { provider.GetRequiredService<IAudioPlayer>(); }
                 catch { /* a broken libvlc install surfaces the same error on the UI-thread resolve */ }
@@ -172,8 +203,16 @@ internal class Program
             // Launch the Avalonia application
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
 
-            // Cleanup
-            provider.Dispose();
+            // The main window build failed after the starting window showed: report it like
+            // a build that throws inside the lifetime start (the catch below).
+            App.StartupFailure?.Throw();
+
+            // Cleanup, bounded: the window is gone and the state is saved, but the process (and
+            // the single-instance guard with it) lives until this returns. Disposing the audio
+            // player sat in libvlc_release for over 8 s once (11-29 dump of a session closed
+            // during a library storm; the user saw no window for ~a minute and a relaunch went
+            // to the exiting process). Past the deadline the process exits anyway.
+            DisposeWithDeadline(provider, ServiceDisposeDeadline);
 
             // The lifetime exited under its own power (window close, tray quit,
             // OS session end after the shutdown save) — the only clean-exit path
@@ -206,8 +245,44 @@ internal class Program
         }
     }
 
+    /// <summary>How long disposing the services may hold the exit (see Main).</summary>
+    internal static readonly TimeSpan ServiceDisposeDeadline = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Disposes <paramref name="disposable"/> on a background thread and waits at most
+    /// <paramref name="deadline"/>; true when it finished. A dispose that throws in time
+    /// rethrows here, as the inline dispose did. Internal for tests.
+    /// </summary>
+    internal static bool DisposeWithDeadline(IDisposable disposable, TimeSpan deadline)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var worker = new Thread(() =>
+        {
+            try { disposable.Dispose(); }
+            catch (Exception ex) { failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+        }) { IsBackground = true, Name = "Noctis service dispose" };
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        worker.Start();
+        if (!worker.Join(deadline))
+        {
+            Services.DebugLog.Write("Shutdown",
+                $"disposing the services did not finish within {deadline.TotalSeconds:0} s: exiting anyway");
+            return false;
+        }
+        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        if (ms > 1000)
+            Services.DebugLog.Write("Shutdown", $"disposing the services took {ms:0} ms");
+        failure?.Throw();
+        return true;
+    }
+
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
+
+    /// <summary>What a launch that handed itself to the running instance prints. Internal for tests.</summary>
+    internal static string HandedToRunningInstanceText(string homeRoot) =>
+        "Noctis is already running for this data folder (" + homeRoot + "), so this launch asked it to show " +
+        "its window and quit. If no window appears, that copy is stuck: end it (e.g. `pkill -x Noctis`) and start Noctis again.";
 
     /// <summary>The argument a Settings restart passes: the exiting process to wait for.</summary>
     internal const string WaitForPidArgument = "--wait-for-pid";
@@ -353,6 +428,13 @@ internal class Program
         }
     }
 
+    /// <summary>Skia's GPU resource cache cap: 128 MB, or NOCTIS_GPU_CACHE_MB (16..1024) for a
+    /// measurement run.</summary>
+    internal static long GpuCacheBytes() =>
+        int.TryParse(Environment.GetEnvironmentVariable("NOCTIS_GPU_CACHE_MB"), out var mb) && mb is >= 16 and <= 1024
+            ? mb * 1024L * 1024
+            : 128L * 1024 * 1024;
+
     public static AppBuilder BuildAvaloniaApp()
     {
         var builder = AppBuilder.Configure<App>()
@@ -367,7 +449,7 @@ internal class Program
             // 128 MB holds the visible+nearby textures for a 10K-track library with
             // room to spare; on integrated GPUs and the software path this cache is
             // host RAM, which is why it is not larger.
-            .With(new SkiaOptions { MaxGpuResourceSizeBytes = 128L * 1024 * 1024 })
+            .With(new SkiaOptions { MaxGpuResourceSizeBytes = GpuCacheBytes() })
             .LogToTrace();
 
         // LogToTrace installed its sink; wrap it so Avalonia's own warnings and
@@ -381,32 +463,17 @@ internal class Program
         // font manager automatically, but on macOS/Linux that lookup doesn't
         // reliably engage for embedded fonts, so Korean/Japanese/Chinese lyrics
         // rendered as "?" boxes. Provide an explicit fallback chain of each
-        // platform's stock CJK-capable fonts.
+        // platform's stock CJK-capable fonts. Arabic-script text (Persian, Arabic, Urdu) draws
+        // in the bundled Vazirmatn on every platform, ahead of the platform faces (#269).
         if (OperatingSystem.IsMacOS())
         {
-            builder = builder.With(new Avalonia.Media.FontManagerOptions
-            {
-                FontFallbacks = new[]
-                {
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("PingFang SC") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Hiragino Sans") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Apple SD Gothic Neo") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Apple Color Emoji") },
-                }
-            });
+            builder = builder.With(ScriptFonts.Options(
+                "PingFang SC", "Hiragino Sans", "Apple SD Gothic Neo", "Apple Color Emoji"));
         }
         else if (OperatingSystem.IsLinux())
         {
-            builder = builder.With(new Avalonia.Media.FontManagerOptions
-            {
-                FontFallbacks = new[]
-                {
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Noto Sans CJK SC") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Noto Sans CJK KR") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Noto Sans CJK JP") },
-                    new Avalonia.Media.FontFallback { FontFamily = new Avalonia.Media.FontFamily("Noto Color Emoji") },
-                }
-            });
+            builder = builder.With(ScriptFonts.Options(
+                "Noto Sans CJK SC", "Noto Sans CJK KR", "Noto Sans CJK JP", "Noto Color Emoji"));
 
             // Escape hatch for GPU/driver rendering trouble on Linux (issue #26:
             // heavy stutter + windows flashing transparent on Arch/X11).
@@ -422,6 +489,11 @@ internal class Program
                     RenderingMode = new[] { X11RenderingMode.Software }
                 });
             }
+        }
+        else
+        {
+            // Windows finds CJK and emoji faces on its own; only the Arabic-script face is named.
+            builder = builder.With(ScriptFonts.Options());
         }
 
         return builder;
@@ -471,21 +543,44 @@ internal class Program
         {
             var persistence = sp.GetRequiredService<IPersistenceService>();
             var artworkDir = Path.Combine(persistence.DataDirectory, "artwork");
-            return new LoonClient(artworkDir, sp.GetRequiredService<HttpClient>());
+            return new LoonClient(artworkDir, sp.GetRequiredService<HttpClient>(), sp.GetRequiredService<DiscordMotionCovers>().Folder);
         });
+        // Animated covers for the Discord card: small GIFs made from the albums' loops.
+        services.AddSingleton(sp => new DiscordMotionCovers(
+            Path.Combine(sp.GetRequiredService<IPersistenceService>().DataDirectory, "cache", "discord_covers"),
+            () => sp.GetService<IAudioConverterService>()?.GetFfmpegPath()));
         services.AddSingleton<IDiscordPresenceService, DiscordPresenceService>();
         services.AddSingleton<ILastFmService, LastFmService>();
         // GitHub #177: Home's Last.fm mixes and Discover (read-only account charts, cached 12 h).
         services.AddSingleton(sp => new LastFmTasteService(sp.GetRequiredService<HttpClient>(),
             Path.Combine(AppPaths.DataRoot, "cache", "lastfm_taste.json")));
+        // GitHub #222: Statistics with Last.fm as its source (read-only account charts, cached 1 h).
+        services.AddSingleton(sp => new LastFmStatsService(sp.GetRequiredService<HttpClient>(),
+            Path.Combine(AppPaths.DataRoot, "cache", "lastfm_stats.json")));
         services.AddSingleton<IListenBrainzService, ListenBrainzService>();
-        services.AddSingleton<ArtistImageService>();
+        // Apple Music pictures first (12-05): through the shared artist fetcher. Wired here, not as
+        // the service's default, so a service a test builds stays Deezer-only.
+        services.AddSingleton(sp => new ArtistImageService(sp.GetRequiredService<HttpClient>(),
+            sp.GetRequiredService<IPersistenceService>(), sp.GetService<ILibraryService>())
+        {
+            AppleProvider = () => Noctis.ViewModels.MetadataHelper.ArtistVideoFetcher,
+        });
         services.AddSingleton<ArtistInfoService>();
         services.AddSingleton<SimilarArtistsService>();
+        services.AddSingleton<ArtistDiscographyService>(); // GitHub #277: Not in Library tab
+        services.AddSingleton<AlbumTracklistService>(); // Discord 12-15: an album's songs not in the library
+        // GitHub #279: the Wishlist (wishlist.json under the data root, read when first asked for:
+        // at MainWindowViewModel's start, off the UI thread) and its rows' covers (only while its page is open).
+        services.AddSingleton(_ => new WishlistService());
+        services.AddSingleton(sp => new WishlistCoverCache(sp.GetRequiredService<HttpClient>(),
+            Path.Combine(AppPaths.DataRoot, "artwork", "wishlist")));
         services.AddSingleton<ITunesArtworkService>();
+        // GitHub #267: one Discogs client for the app, so every genre lookup shares its pacing.
+        services.AddSingleton(sp => new DiscogsGenreService(sp.GetRequiredService<HttpClient>()));
         services.AddSingleton<UpdateService>();
         services.AddSingleton<ShortcutService>();
         services.AddSingleton<ILrcLibService, LrcLibService>();
+        services.AddSingleton<Services.Lyrics.ILrcLibPublisher, Services.Lyrics.LrcLibPublisher>();
         services.AddSingleton<INetEaseService, NetEaseService>();
         services.AddSingleton<IMusixmatchService, MusixmatchService>();
         services.AddSingleton<IKugouLyricsService, KugouLyricsService>();
@@ -493,6 +588,9 @@ internal class Program
         services.AddSingleton<ILrcRedLyricsService>(sp =>
             new LrcRedLyricsService(sp.GetRequiredService<HttpClient>(), LrcRedLyricsService.CreateModelHttpClient()));
         services.AddSingleton<IUnisonLyricsService, UnisonLyricsService>();
+        services.AddSingleton<ILrcMuxLyricsService, LrcMuxLyricsService>();
+        services.AddSingleton<IGeniusLyricsService>(sp =>
+            new GeniusLyricsService(GeniusLyricsService.CreateHttpClient() ?? sp.GetRequiredService<HttpClient>()));
         services.AddSingleton<IYouTubeMusicLyricsService, YouTubeMusicLyricsService>();
         services.AddSingleton<IPlayHistoryService, PlayHistoryService>();
         services.AddSingleton<PhoneHandoffInbox>();
@@ -552,6 +650,22 @@ internal class Program
                           ?? new Noctis.Models.AppSettings(),
                     sp.GetRequiredService<IPersistenceService>()));
             services.AddSingleton<Services.Sync.ITrackStateRecorder>(sp => sp.GetRequiredService<Services.Sync.ILibrarySyncService>());
+            // Sync with another computer (Settings › Account & Devices): this computer signs in to
+            // the other one's Noctis Server. What arrives lands as a phone's changes do (UI thread).
+            services.AddSingleton(sp => new Services.Sync.ComputerLinkService(
+                sp.GetRequiredService<ILibraryService>(),
+                sp.GetRequiredService<IPersistenceService>(),
+                sp.GetRequiredService<Services.Sync.ILibrarySyncService>(),
+                new Services.Server.LibraryServerAdapter(
+                    sp.GetRequiredService<ILibraryService>(),
+                    sp.GetRequiredService<IPersistenceService>(),
+                    sp.GetRequiredService<IPlayHistoryService>(),
+                    () => App.Services?.GetService<MainWindowViewModel>()?.Sidebar.LoadPlaylistsAsync() ?? Task.CompletedTask,
+                    marshal: work => Avalonia.Threading.Dispatcher.UIThread.CheckAccess() ? work() : Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(work)),
+                Mobile.Services.Account.NoctisHandlers.Sockets)
+            {
+                OwnAddresses = () => Services.Server.LanAddresses.ForPairing(null),
+            });
         }
 
         // Bulk lyrics (fetch / remove) and Lyrics Studio share one writer so every path
@@ -578,16 +692,28 @@ internal class Program
                     list.AddRange(Services.Lyrics.OnlineLyricsSource.BuiltIns(
                             sp.GetRequiredService<IMusixmatchService>(), sp.GetRequiredService<IKugouLyricsService>(),
                             sp.GetRequiredService<IYouTubeMusicLyricsService>(), sp.GetRequiredService<ILrcRedLyricsService>(),
-                            sp.GetRequiredService<IUnisonLyricsService>())
-                        .Select(x => new Services.Lyrics.LyricsBulkSource(x.Name, x.IsEnabled, x.SearchAsync)));
+                            sp.GetRequiredService<IUnisonLyricsService>(), sp.GetRequiredService<ILrcMuxLyricsService>(),
+                            sp.GetRequiredService<IGeniusLyricsService>())
+                        .Select(x => new Services.Lyrics.LyricsBulkSource(x.Name, x.IsEnabled, x.SearchAsync) { MinInterval = x.MinInterval }));
                     return list;
                 },
                 Path.Combine(sp.GetRequiredService<IPersistenceService>().DataDirectory, "lyrics_bulk_ledger.json")));
+        // GitHub #195: new songs → a background bulk lyrics run. Inert until Settings ▸ Lyrics ▸
+        // "Find lyrics for new songs" is on.
+        services.AddSingleton<Services.Lyrics.LyricsAutoFindService>(sp =>
+            new Services.Lyrics.LyricsAutoFindService(
+                sp.GetRequiredService<Services.Lyrics.ILyricsBulkService>(),
+                sp.GetRequiredService<ILibraryService>(),
+                () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings()
+                      ?? new Noctis.Models.AppSettings()));
         services.AddSingleton<Services.LyricsStudio.ILyricsStudioEngine>(sp =>
             new Services.LyricsStudio.LyricsStudioEngine(
                 sp.GetRequiredService<IAudioConverterService>(),
                 sp.GetRequiredService<ILrcLibService>(),
-                sp.GetRequiredService<IPersistenceService>()));
+                sp.GetRequiredService<IPersistenceService>(),
+                // GitHub #265: Genius' plain lyrics when LRCLIB has none, while on in Settings.
+                sp.GetRequiredService<IGeniusLyricsService>(),
+                () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings().GeniusEnabled ?? true));
 
         // Send to Folder (MusicBee-style copy to a drive/folder). With the library and the
         // watcher, a Move relocates the tracks like Organize Files (GitHub #121).
@@ -600,7 +726,26 @@ internal class Program
             new Services.YouTube.YtDlpTool(
                 sp.GetRequiredService<HttpClient>(),
                 sp.GetRequiredService<IPersistenceService>().DataDirectory,
-                () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings().YtDlpPath ?? string.Empty));
+                () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings().YtDlpPath ?? string.Empty,
+                // Settings › Lyrics › Music videos › Use my browser's YouTube sign-in (11-25).
+                () => App.Services?.GetService<MainWindowViewModel>()?.Settings.MusicVideoCookiesFromBrowser));
+        // Discord #feedback 11-25: music videos streamed from YouTube behind the lyrics; the
+        // per-song choices live in music_video_choices.json.
+        services.AddSingleton<Services.YouTube.MusicVideoStreamService>(sp =>
+            new Services.YouTube.MusicVideoStreamService(
+                sp.GetRequiredService<Services.YouTube.YtDlpTool>(),
+                new Services.YouTube.MusicVideoChoiceStore(Path.Combine(
+                    sp.GetRequiredService<IPersistenceService>().DataDirectory, "music_video_choices.json")))
+            {
+                // 12-01: the decoder reads streams through the loopback relay (bounded ranges).
+                Relay = Services.YouTube.StreamRangeProxy.Shared.Register,
+                // 12-16: a video is lined up with the song by its sound (ffmpeg found like the converter's).
+                Aligner = new Services.YouTube.MusicVideoAligner(
+                    sp.GetRequiredService<Services.YouTube.YtDlpTool>(),
+                    () => sp.GetRequiredService<IAudioConverterService>().GetFfmpegPath()),
+            });
+        // 12-01 (Duckyvictus): "Save this video", kept as the song's own clip in step.
+        services.AddSingleton<Services.YouTube.MusicVideoSaver>(sp => Services.YouTube.MusicVideoSaving.Create(sp));
 
         // Background BPM/key analysis pipeline. Decodes via ffmpeg out-of-process
         // (reusing AudioConverterService for ffmpeg discovery) and runs managed DSP;
@@ -626,7 +771,9 @@ internal class Program
                 sp.GetRequiredService<IAudioAnalysisStore>(),
                 sp.GetRequiredService<ILibraryService>(),
                 () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings()
-                      ?? new Noctis.Models.AppSettings()));
+                      ?? new Noctis.Models.AppSettings(),
+                // GitHub #283: songs whose analysis found nothing confident, kept across launches.
+                Path.Combine(sp.GetRequiredService<IPersistenceService>().DataDirectory, "bpm_key_settled.json")));
 
         // GitHub #148: measures and tags new files once their album has finished copying.
         // Inert until Settings → Audio → Output → ReplayGain → "Scan new files automatically" is on.
@@ -689,5 +836,11 @@ internal class Program
 
         // Also surface it in the in-app session log (Settings → About → Developer Mode).
         try { Services.DebugLog.Write(source, ex); } catch { }
+        // The session log is written by a background thread: a fatal fault may end the
+        // process right after this, so wait (bounded) for the marker and the stack.
+        if (fatal)
+        {
+            try { Services.CrashJournal.Flush(); } catch { }
+        }
     }
 }

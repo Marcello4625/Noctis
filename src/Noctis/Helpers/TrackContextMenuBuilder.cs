@@ -22,19 +22,15 @@ namespace Noctis.Helpers;
 /// <summary>Parameter of the Rate ▸ menu: which row was clicked and the stars chosen (0 = clear).</summary>
 public sealed record RateRequest(Track Track, int Stars);
 
+/// <summary>Parameter of Other Versions ▸: the clicked (or playing) song and the version picked.</summary>
+public sealed record VersionSwitchRequest(Track From, Track To);
+
 /// <summary>
 /// Builds and binds a reusable track context menu shared across views.
 /// Stores named references to menu items to avoid fragile index-based access.
 /// </summary>
 public sealed class TrackContextMenuBuilder
 {
-    private static IBrush ResolveAccentBrush()
-    {
-        if (Application.Current?.Resources.TryGetResource("AccentColorBrush", null, out var brush) == true && brush is IBrush b)
-            return b;
-        return new SolidColorBrush(Color.Parse("#E74856"));
-    }
-
     // ── Named menu item references ──
     public MenuItem Play { get; private set; } = null!;
     public MenuItem Shuffle { get; private set; } = null!;
@@ -49,10 +45,19 @@ public sealed class TrackContextMenuBuilder
     /// commands; with several credited artists View Artist is a submenu, one entry per name.</summary>
     public MenuItem ViewAlbum { get; private set; } = null!;
     public MenuItem ViewArtist { get; private set; } = null!;
+    /// <summary>"Other Versions ▸" (Discord, Cosmo 11-08): the library's other recordings of the
+    /// song (Instrumental, Remastered, Live …). Shown only when there are some and
+    /// <see cref="OtherVersionsSource"/> / <see cref="SwitchVersionCommand"/> are set.</summary>
+    public MenuItem OtherVersions { get; private set; } = null!;
     public MenuItem AddToPlaylist { get; private set; } = null!;
     public MenuItem Favorite { get; private set; } = null!;
     public MenuItem Unfavorite { get; private set; } = null!;
     public MenuItem Metadata { get; private set; } = null!;
+    /// <summary>"Move to Album" (GitHub #239): hidden unless the view passes a moveToAlbumCommand.</summary>
+    public MenuItem MoveToAlbum { get; private set; } = null!;
+    /// <summary>"Unlink from This Album" (Discord 12-13): hidden; the album page shows it on a row
+    /// it lists through a song link and sets its command after Bind.</summary>
+    public MenuItem UnlinkFromAlbum { get; private set; } = null!;
     public MenuItem Convert { get; private set; } = null!;
     public MenuItem ScanReplayGain { get; private set; } = null!;
     public MenuItem Spectrogram { get; private set; } = null!;
@@ -60,6 +65,8 @@ public sealed class TrackContextMenuBuilder
     /// <summary>"Lyrics ▸" submenu: Search Lyrics plus the bulk actions (hidden until a view wires them).</summary>
     public MenuItem Lyrics { get; private set; } = null!;
     public MenuItem FetchLyrics { get; private set; } = null!;
+    /// <summary>The entry's own label, put back once no hidden Find Lyrics run is pending.</summary>
+    private object? _fetchLyricsHeader;
     public MenuItem LyricsStudio { get; private set; } = null!;
     public MenuItem RemoveLyrics { get; private set; } = null!;
     /// <summary>"Rate ▸" submenu: ★ … ★★★★★ and Clear rating. Hidden unless the view passes a rateCommand.</summary>
@@ -69,13 +76,24 @@ public sealed class TrackContextMenuBuilder
     /// Hidden unless the view passes a badgeCommand; rebuilt on every Bind since the list changes.</summary>
     public MenuItem Badge { get; private set; } = null!;
     public MenuItem SendToFolder { get; private set; } = null!;
+    /// <summary>GitHub #267: the songs' albums → Get Genres from Discogs. Bound by <see cref="BindDiscogsGenres"/>.</summary>
+    public MenuItem DiscogsGenres { get; private set; } = null!;
     public MenuItem LyricsBackground { get; private set; } = null!;
     public MenuItem LyricsBackgroundChoose { get; private set; } = null!;
     public MenuItem LyricsBackgroundClear { get; private set; } = null!;
+    /// <summary>Discord 11-25: paste a YouTube link (stream or download) or pick from a search.</summary>
+    public MenuItem LyricsBackgroundYouTube { get; private set; } = null!;
+    /// <summary>Discord 11-29: the song's own clip plays in step with it, or loops (checked = in step).</summary>
+    public MenuItem LyricsBackgroundInStep { get; private set; } = null!;
+    /// <summary>The last off-thread length read behind the In step check (tests await it).</summary>
+    internal Task InStepCheckRead { get; private set; } = Task.CompletedTask;
     public MenuItem DontScrobble { get; private set; } = null!;
     public MenuItem ShowFolder { get; private set; } = null!;
     public MenuItem OpenWith { get; private set; } = null!;
     public MenuItem Remove { get; private set; } = null!;
+    /// <summary>"Select": starts the list's checkbox mode with this row checked (Discord, Mapletic
+    /// 12-05). Hidden until the view gives it a command (TrackCheckMode); v2 menus only.</summary>
+    public MenuItem Select { get; private set; } = null!;
 
     /// <summary>Commands plugins registered ("menu.commands"); set once by MainWindowViewModel.
     /// Read on every Bind so enabling/disabling a plugin shows up on the next menu open.</summary>
@@ -83,6 +101,16 @@ public sealed class TrackContextMenuBuilder
 
     /// <summary>Makes a playlist mix from the clicked song; set once by MainWindowViewModel.</summary>
     public static ICommand? CreateMixCommand { get; set; }
+
+    /// <summary>The library's other versions of a song (<see cref="SongVersions.FindOtherVersions"/>);
+    /// set once by MainWindowViewModel, read on every Bind.</summary>
+    public static Func<Track, IReadOnlyList<Track>>? OtherVersionsSource { get; set; }
+
+    /// <summary>Plays the picked version (<see cref="VersionSwitchRequest"/>); set once by MainWindowViewModel.</summary>
+    public static ICommand? SwitchVersionCommand { get; set; }
+
+    /// <summary>At most this many rows in Other Versions ▸ (a song on many compilations).</summary>
+    internal const int MaxVersionRows = 20;
 
     /// <summary>App-wide artist picture lookup for View Artist ▸, set once by MainWindowViewModel
     /// (owner 10-10: the round pictures in every track menu, not only Home's charts). A Bind
@@ -128,6 +156,7 @@ public sealed class TrackContextMenuBuilder
 
         Menu = new ContextMenu();
         var items = Menu.Items;
+        Select = new MenuItem { IsVisible = false }; // off-menu: the classic layout has no Select
 
         Play = new MenuItem { MaxWidth = 400 };
         Play.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Play%20ICON.png");
@@ -169,6 +198,10 @@ public sealed class TrackContextMenuBuilder
         ViewArtist = new MenuItem { Header = "View Artist", IsVisible = false };
         ViewArtist.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Artists%20ICON.png");
         items.Add(ViewArtist);
+
+        OtherVersions = new MenuItem { Header = Loc.T("Menu.OtherVersions"), IsVisible = false };
+        OtherVersions.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Albums%20ICON.png");
+        items.Add(OtherVersions);
 
         items.Add(new Separator());
 
@@ -214,6 +247,14 @@ public sealed class TrackContextMenuBuilder
         Metadata.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(Metadata);
 
+        MoveToAlbum = new MenuItem { Header = Loc.T("MoveToAlbum.Menu"), IsVisible = false };
+        MoveToAlbum.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Albums%20ICON.png");
+        items.Add(MoveToAlbum);
+
+        UnlinkFromAlbum = new MenuItem { Header = Loc.T("AlbumDetail.UnlinkSong"), IsVisible = false };
+        UnlinkFromAlbum.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Albums%20ICON.png");
+        items.Add(UnlinkFromAlbum);
+
         Convert = new MenuItem { Header = "Convert File", IsVisible = false };
         Convert.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(Convert);
@@ -236,6 +277,7 @@ public sealed class TrackContextMenuBuilder
         SearchLyrics = new MenuItem { Header = "Search Lyrics" };
         Lyrics.Items.Add(SearchLyrics);
         FetchLyrics = new MenuItem { Header = "Fetch & Save Lyrics", IsVisible = false };
+        _fetchLyricsHeader = FetchLyrics.Header;
         Lyrics.Items.Add(FetchLyrics);
         LyricsStudio = new MenuItem { Header = "Open in Lyrics Studio", IsVisible = false };
         Lyrics.Items.Add(LyricsStudio);
@@ -246,11 +288,15 @@ public sealed class TrackContextMenuBuilder
 
         // Lyrics Background Video ▸ — this song's own clip behind the lyrics page (static
         // commands, so no per-view wiring; "Use default" shows only when the song has one).
-        LyricsBackground = new MenuItem { Header = "Lyrics Background Video" };
+        LyricsBackground = new MenuItem { Header = Loc.T("AlbumDetail.LyricsBackgroundVideo") };
         LyricsBackground.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
-        LyricsBackgroundChoose = new MenuItem { Header = "Choose video for this song", Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
+        LyricsBackgroundChoose = new MenuItem { Header = Loc.T("Menu.ChooseSongVideo"), Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
-        LyricsBackgroundClear = new MenuItem { Header = "Use default video", Command = LyricsBackgroundOverrides.ClearForTrackCommand };
+        LyricsBackgroundYouTube = new MenuItem { Header = Loc.T("Menu.MusicVideoFromYouTube"), Command = LyricsBackgroundOverrides.MusicVideoFromYouTubeCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundYouTube);
+        LyricsBackgroundInStep = new MenuItem { Header = Loc.T("LyricsVideo.InStep"), Command = LyricsBackgroundOverrides.ToggleInStepForTrackCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundInStep);
+        LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
 
@@ -262,6 +308,9 @@ public sealed class TrackContextMenuBuilder
         SendToFolder = new MenuItem { Header = "Send to Folder…", IsVisible = false };
         SendToFolder.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Folder%20ICON.png");
         items.Add(SendToFolder);
+
+        DiscogsGenres = MenuV2.Row(resourceHost, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        items.Add(DiscogsGenres);
 
         ShowFolder = new MenuItem { Header = "Show Folder" };
         ShowFolder.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Folder%20ICON.png");
@@ -328,6 +377,8 @@ public sealed class TrackContextMenuBuilder
         items.Add(MenuV2.TileRow(QuickPlay, QuickShuffle, QuickPlayNext, QuickAddToQueue));
 
         items.Add(new Separator());
+        Select = MenuV2.Row(host, Loc.T("Menu.Select"), "MenuLineCheck", visible: false);
+        items.Add(Select);
         AddToPlaylist = MenuV2.Row(host, Loc.T("LibraryAlbums.AddPlaylist"), "MenuLinePlaylistAdd");
         items.Add(AddToPlaylist);
         Favorite = MenuV2.Row(host, Loc.T("LibraryAlbums.Favorites"), "MenuLineHeart");
@@ -335,7 +386,8 @@ public sealed class TrackContextMenuBuilder
         Unfavorite = MenuV2.Row(host, Loc.T("LibraryAlbums.RemoveFromFavorites"), "MenuLineHeart");
         MenuV2.IconPath(Unfavorite.Icon)?.Classes.Add("mv2-fav");
         items.Add(Unfavorite);
-        Rating = new MenuV2Rating(host, Menu);
+        MenuV2.KeepOpen(Favorite, Unfavorite, () => Favorite.CommandParameter is Track { IsFavorite: true });
+        Rating = new MenuV2Rating(host);
         Rate = Rating.Item;
         Rate.IsVisible = false;
         items.Add(Rate);
@@ -348,6 +400,8 @@ public sealed class TrackContextMenuBuilder
         items.Add(ViewAlbum);
         ViewArtist = MenuV2.Row(host, Loc.T("PlaybackBar.ViewArtistTip"), "MenuLineArtist", visible: false);
         items.Add(ViewArtist);
+        OtherVersions = MenuV2.Row(host, Loc.T("Menu.OtherVersions"), "MenuLineVersions", visible: false);
+        items.Add(OtherVersions);
         StartRadio = MenuV2.Row(host, Loc.T("Menu.StartRadio"), "MenuLineRadio", visible: false);
         items.Add(StartRadio);
         CreateMix = MenuV2.Row(host, Loc.T("Menu.CreateMix"), "MenuLineSmartPlaylist", visible: false);
@@ -358,10 +412,15 @@ public sealed class TrackContextMenuBuilder
         items.Add(new Separator());
         Metadata = MenuV2.Row(host, Loc.T("LibraryAlbums.Metadata"), "MenuLineEdit");
         items.Add(Metadata);
+        MoveToAlbum = MenuV2.Row(host, Loc.T("MoveToAlbum.Menu"), "MenuLineMoveToAlbum", visible: false);
+        items.Add(MoveToAlbum);
+        UnlinkFromAlbum = MenuV2.Row(host, Loc.T("AlbumDetail.UnlinkSong"), "MenuLinePlaylistRemove", visible: false);
+        items.Add(UnlinkFromAlbum);
         Lyrics = MenuV2.Row(host, Loc.T("Tab.Lyrics"), "MenuLineLyrics");
         SearchLyrics = new MenuItem { Header = Loc.T("Lyrics.SearchLyrics") };
         Lyrics.Items.Add(SearchLyrics);
         FetchLyrics = new MenuItem { Header = Loc.T("Menu.FetchLyrics"), IsVisible = false };
+        _fetchLyricsHeader = FetchLyrics.Header;
         Lyrics.Items.Add(FetchLyrics);
         LyricsStudio = new MenuItem { Header = Loc.T("Menu.LyricsStudio"), IsVisible = false };
         Lyrics.Items.Add(LyricsStudio);
@@ -372,6 +431,17 @@ public sealed class TrackContextMenuBuilder
         LyricsBackground = MenuV2.Row(host, Loc.T("AlbumDetail.LyricsBackgroundVideo"), "MenuLineVideo");
         LyricsBackgroundChoose = new MenuItem { Header = Loc.T("Menu.ChooseSongVideo"), Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
+        LyricsBackgroundYouTube = new MenuItem { Header = Loc.T("Menu.MusicVideoFromYouTube"), Command = LyricsBackgroundOverrides.MusicVideoFromYouTubeCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundYouTube);
+        // Same set and order as the island's Lyrics Background Video submenu (Discord 11-29).
+        LyricsBackgroundInStep = new MenuItem
+        {
+            Header = Loc.T("LyricsVideo.InStep"),
+            Command = LyricsBackgroundOverrides.ToggleInStepForTrackCommand,
+            Icon = new LineIcon { Data = MenuV2.FindGeometry(host, "MenuLineCheck"), Classes = { "mv2-icon", "mv2-check" } },
+        };
+        ToolTip.SetTip(LyricsBackgroundInStep, Loc.T("LyricsVideo.InStepTip"));
+        LyricsBackground.Items.Add(LyricsBackgroundInStep);
         LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
@@ -390,6 +460,9 @@ public sealed class TrackContextMenuBuilder
         Tools.Items.Add(Spectrogram);
         SendToFolder = MenuV2.Row(host, Loc.T("SendTo.Title"), "MenuLineSendToFolder", visible: false);
         Tools.Items.Add(SendToFolder);
+        // GitHub #267
+        DiscogsGenres = MenuV2.Row(host, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        Tools.Items.Add(DiscogsGenres);
         OpenWith = MenuV2.Row(host, Loc.T("Menu.OpenFileWith"), "MenuLineOpenWith");
         Tools.Items.Add(OpenWith);
         DontScrobble = MenuV2.Row(host, string.Empty, "MenuLineScrobbleOff", visible: false);
@@ -411,6 +484,13 @@ public sealed class TrackContextMenuBuilder
         Menu.Opening += (_, _) => MenuV2.RefreshLayout(Menu.Items);
         return Menu;
     }
+
+    /// <summary>
+    /// Whether the Rate item shows: the view offers rating and Settings › Show Star Ratings is on
+    /// (Discord 11-24, Halil: people who never rate don't want the stars in every menu).
+    /// </summary>
+    internal static bool ShowsRate(ICommand? rateCommand, ViewModels.SettingsViewModel? settings) =>
+        rateCommand != null && (settings?.ShowStarRatings ?? true);
 
     /// <summary>v2 extras of a Bind: tiles, stars, then collapse empty groups.</summary>
     private void BindV2(Track track, ICommand? rateCommand)
@@ -456,7 +536,8 @@ public sealed class TrackContextMenuBuilder
         IReadOnlyList<string>? badgeNames = null,
         ICommand? viewAlbumCommand = null,
         ICommand? viewArtistCommand = null,
-        Func<string, string?>? artistPhotoSource = null)
+        Func<string, string?>? artistPhotoSource = null,
+        ICommand? moveToAlbumCommand = null)
     {
         Menu.DataContext = track;
 
@@ -464,7 +545,8 @@ public sealed class TrackContextMenuBuilder
         // artist's round picture beside their name in View Artist ▸.
         BindViewAlbum(track, viewAlbumCommand);
         BindViewArtist(track, viewArtistCommand, artistPhotoSource ?? ArtistPhotoSource);
-        _viewSeparator.IsVisible = ViewAlbum.IsVisible || ViewArtist.IsVisible;
+        BindOtherVersions(OtherVersions, track);
+        _viewSeparator.IsVisible = ViewAlbum.IsVisible || ViewArtist.IsVisible || OtherVersions.IsVisible;
 
         // Badge ▸ (optional). Rebuilt per bind: the names come from what the library holds now.
         Badge.IsVisible = badgeCommand != null;
@@ -506,7 +588,7 @@ public sealed class TrackContextMenuBuilder
         }
 
         // Rate ▸ (optional). Parameter carries the track so the same command serves every row.
-        Rate.IsVisible = rateCommand != null;
+        Rate.IsVisible = ShowsRate(rateCommand, App.Services?.GetService<ViewModels.MainWindowViewModel>()?.Settings);
         if (rateCommand != null)
         {
             for (var stars = 0; stars <= 5; stars++)
@@ -520,13 +602,31 @@ public sealed class TrackContextMenuBuilder
 
         // Lyrics ▸ bulk entries (optional).
         BindOptional(FetchLyrics, fetchLyricsCommand, track);
+        // GitHub #214: while a hidden Find Lyrics run is pending, this entry brings it back.
+        FetchLyrics.Header = ViewModels.MetadataHelper.PendingFindLyricsMenuHeader() ?? _fetchLyricsHeader;
         BindOptional(LyricsStudio, lyricsStudioCommand, track);
         BindOptional(RemoveLyrics, removeLyricsCommand, track);
         BindOptional(SendToFolder, sendToFolderCommand, track);
+        BindOptional(MoveToAlbum, moveToAlbumCommand, track);
 
         LyricsBackgroundChoose.CommandParameter = track;
+        LyricsBackgroundYouTube.CommandParameter = track;
+        LyricsBackgroundYouTube.IsVisible = !track.IsRemoteStream;
         LyricsBackgroundClear.CommandParameter = track;
-        LyricsBackgroundClear.IsVisible = LyricsBackgroundOverrides.HasOverride(LyricsBackgroundOverrides.KeyForTrack(track));
+        var hasOwnVideo = LyricsBackgroundOverrides.HasOverride(LyricsBackgroundOverrides.KeyForTrack(track));
+        LyricsBackgroundClear.IsVisible = hasOwnVideo;
+        LyricsBackgroundInStep.CommandParameter = track;
+        LyricsBackgroundInStep.IsVisible = hasOwnVideo;
+        if (LyricsBackgroundInStep.Icon is Control inStepCheck)
+        {
+            inStepCheck.IsVisible = false;
+            // What is known now; an unknown clip length is read off the UI thread (12-01).
+            if (hasOwnVideo)
+                InStepCheckRead = LyricsBackgroundOverrides.ShowInStep(track, on =>
+                {
+                    if (ReferenceEquals(LyricsBackgroundInStep.CommandParameter, track)) inStepCheck.IsVisible = on;
+                });
+        }
 
         ScrobbleMenu.BindTrack(DontScrobble, track);
 
@@ -670,11 +770,77 @@ public sealed class TrackContextMenuBuilder
         catch { return null; }
     }
 
+    /// <summary>
+    /// GitHub #267: "Get Genres from Discogs" for the song's album (or the albums of the
+    /// Ctrl-selection it is in); hidden when null. Call after <see cref="Bind"/>.
+    /// </summary>
+    public void BindDiscogsGenres(Track track, ICommand? discogsGenresCommand)
+    {
+        BindOptional(DiscogsGenres, discogsGenresCommand, track);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
     private static void BindOptional(MenuItem item, ICommand? command, Track track)
     {
         item.IsVisible = command != null;
         item.Command = command;
         item.CommandParameter = track;
+    }
+
+    /// <summary>
+    /// Fills Other Versions ▸ for <paramref name="track"/>: one row per other recording, its
+    /// version ("Live", "2011 Remaster", or "Original" for the plain title), album and year.
+    /// Hidden when the library has none. Shared with the playback bar's "…" menu.
+    /// </summary>
+    internal static void BindOtherVersions(MenuItem item, Track? track)
+    {
+        item.Items.Clear();
+        IReadOnlyList<Track> versions = Array.Empty<Track>();
+        if (track != null && OtherVersionsSource is { } source && SwitchVersionCommand != null)
+        {
+            try { versions = source(track); }
+            catch { versions = Array.Empty<Track>(); } // a library mid-reload: no versions this open
+        }
+        item.IsVisible = versions.Count > 0;
+        var shown = versions
+            .OrderBy(v => v.Year == 0 ? int.MaxValue : v.Year)
+            .ThenBy(v => v.Album, StringComparer.CurrentCultureIgnoreCase)
+            .Take(MaxVersionRows)
+            .ToList();
+        // Short rows ("Live · 2016", owner 11-08: the album made every row trim). The album comes
+        // back only where two rows would otherwise read the same; the tooltip always has it.
+        var shortTexts = shown.Select(v => VersionRowText(v, withAlbum: false)).ToList();
+        for (var i = 0; i < shown.Count; i++)
+        {
+            var version = shown[i];
+            var clash = shortTexts.Count(t => t == shortTexts[i]) > 1;
+            var item2 = new MenuItem
+            {
+                Header = clash ? VersionRowText(version) : shortTexts[i],
+                Command = SwitchVersionCommand,
+                CommandParameter = new VersionSwitchRequest(track!, version),
+            };
+            ToolTip.SetTip(item2, VersionRowText(version));
+            // The version's album cover (owner 11-08): the path is already on the track, and the
+            // image decodes through the shared artwork cache only while the submenu is shown.
+            item2.Icon = MenuV2.AlbumThumb(out var cover);
+            cover.DecodeWidth = 64;
+            cover.SourcePath = version.AlbumArtworkPath;
+            cover.IsVisible = version.HasAlbumArt;
+            item.Items.Add(item2);
+        }
+    }
+
+    /// <summary>"Live · Live at Wembley · 1986" (or "Live · 1986" without the album); the song's
+    /// Version tag names it when set, else the title's suffix; neither reads "Original".
+    /// Internal for tests.</summary>
+    internal static string VersionRowText(Track version, bool withAlbum = true)
+    {
+        var label = SongVersions.VersionLabel(version);
+        var parts = new List<string> { label.Length > 0 ? label : Loc.T("Menu.OriginalVersion") };
+        if (withAlbum && Track.IsRealAlbumName(version.Album)) parts.Add(version.Album);
+        if (version.Year > 0) parts.Add(version.Year.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return string.Join(" · ", parts);
     }
 
     /// <summary>

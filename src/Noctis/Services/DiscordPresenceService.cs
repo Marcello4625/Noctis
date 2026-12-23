@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using DiscordRPC;
+using DiscordRPC.IO;
+using DiscordRPC.Logging;
+using Newtonsoft.Json.Linq;
 
 using Noctis.Models;
 
@@ -28,10 +31,83 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
     private readonly Func<DiscordRpcClient> _createClient;
     private DiscordRpcClient? _client;
 
-    public DiscordPresenceService() : this(() => new DiscordRpcClient(ApplicationId)) { }
+    public DiscordPresenceService()
+        => _createClient = () => new DiscordRpcClient(ApplicationId, client: WrapPipe(new ManagedNamedPipeClient()));
 
     /// <summary>Tests hand in a client over a fake pipe to read the frames Discord would get.</summary>
     internal DiscordPresenceService(Func<DiscordRpcClient> createClient) => _createClient = createClient;
+
+    /// <summary>The activity's name (the card's "Listening to …" title), or null for the
+    /// application's own ("Noctis"). Read by the pipe wrapper as each frame is written.</summary>
+    private volatile string? _activityName;
+
+    /// <summary>
+    /// DiscordRPC's RichPresence has no "name" field (sealed, and cloned on the way out), but
+    /// Discord takes one in SET_ACTIVITY and shows it as the card's title (asked 12-13: its
+    /// answer echoed the name back). So the pipe the library writes to is wrapped, and the
+    /// name is added to each activity frame as it goes out.
+    /// </summary>
+    internal INamedPipeClient WrapPipe(INamedPipeClient inner) => new NamingPipe(inner, () => _activityName);
+
+    /// <summary>The name to send: the artist or the song title, as the status line's choice
+    /// says, when the option is on; null (Discord uses "Noctis") otherwise.</summary>
+    internal static string? ActivityName(DiscordPresenceTrack track, string title, string artist)
+    {
+        if (!track.SongInfoAsCardTitle) return null;
+        var name = track.StatusDisplay switch
+        {
+            DiscordStatusDisplay.Title => Truncate(title, 128),
+            DiscordStatusDisplay.AppName => null,
+            _ => Truncate(artist, 128),
+        };
+        return string.IsNullOrEmpty(name) ? null : name;
+    }
+
+    /// <summary>Adds "name" to the activity of a SET_ACTIVITY frame. Any other frame, a clear
+    /// (activity null) and anything unreadable come back unchanged.</summary>
+    internal static string WithActivityName(string message, string? name)
+    {
+        if (string.IsNullOrEmpty(name) || !message.Contains("SET_ACTIVITY", StringComparison.Ordinal)) return message;
+        try
+        {
+            // Dates stay text: a title that reads like one ("2020-01-01T00:00:00Z") would
+            // otherwise be parsed and written back in another form.
+            using var reader = new Newtonsoft.Json.JsonTextReader(new StringReader(message))
+            {
+                DateParseHandling = Newtonsoft.Json.DateParseHandling.None,
+            };
+            var body = JObject.Load(reader);
+            if ((string?)body["cmd"] != "SET_ACTIVITY" || body["args"]?["activity"] is not JObject activity) return message;
+            activity["name"] = name;
+            return body.ToString(Newtonsoft.Json.Formatting.None);
+        }
+        catch (Newtonsoft.Json.JsonException) { return message; }
+    }
+
+    private sealed class NamingPipe(INamedPipeClient inner, Func<string?> name) : INamedPipeClient
+    {
+        public ILogger Logger { get => inner.Logger; set => inner.Logger = value; }
+        public bool IsConnected => inner.IsConnected;
+#pragma warning disable CS0618 // the interface still declares it
+        public int ConnectedPipe => inner.ConnectedPipe;
+#pragma warning restore CS0618
+        public bool Connect(int pipe) => inner.Connect(pipe);
+        public bool ReadFrame(out PipeFrame frame) => inner.ReadFrame(out frame);
+        public bool WriteFrame(PipeFrame frame)
+        {
+            if (frame.Opcode == Opcode.Frame)
+            {
+                var original = frame.Message;
+                var message = WithActivityName(original, name());
+                // Message's setter takes the text as it is; PipeFrame's constructor would
+                // serialize the string again, as a quoted JSON string.
+                if (!ReferenceEquals(message, original)) frame.Message = message;
+            }
+            return inner.WriteFrame(frame);
+        }
+        public void Close() => inner.Close();
+        public void Dispose() => inner.Dispose();
+    }
 
     // Monotonic stamp for presence mutations (updates and clears). SemaphoreSlim
     // wakes waiters in no particular order, so when tracks are skipped rapidly an
@@ -105,9 +181,12 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
         try { cts?.Cancel(); cts?.Dispose(); } catch { }
     }
 
+    public event Action? Connected;
+
     public async Task<bool> ConnectAsync(CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct);
+        var connectedNow = false;
         try
         {
             if (IsConnected) return true;
@@ -150,6 +229,7 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
             _reconnectAttempts = 0;
             Debug.WriteLine("[Discord] Connected.");
             DebugLog.Write("Discord", "Rich Presence connected.");
+            connectedNow = true;
             return true;
         }
         catch (Exception ex)
@@ -160,6 +240,12 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
         finally
         {
             _gate.Release();
+            // After the gate: the handler publishes the playing song, which takes the gate itself.
+            if (connectedNow)
+            {
+                try { Connected?.Invoke(); }
+                catch (Exception ex) { Debug.WriteLine($"[Discord] Connected handler: {ex.Message}"); }
+            }
         }
     }
 
@@ -225,7 +311,7 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
                 Type = ActivityType.Listening,
                 StatusDisplay = MapStatusDisplay(track.StatusDisplay),
                 Details = Truncate(title, 128),
-                State = Truncate(artist, 128),
+                State = Truncate(isPlaying ? artist : BuildPausedState(artist, position), 128),
                 // Only the artwork URL goes in here. Every asset *name* this used to send
                 // ("noctis_icon" large, "play"/"pause" small) has to exist in the Discord
                 // application's Art Assets, and it has none — GET /oauth2/applications/
@@ -250,12 +336,20 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
                     End = now + (duration.Value - position),
                 };
             }
+            else if (!isPlaying)
+            {
+                presence.Timestamps = PausedTimestamps(position, duration, DateTime.UtcNow);
+            }
 
             // SkipIdenticalPresence compares every field except StatusDisplay, so a change of
             // the status line alone (Settings while paused: no timestamps to differ) was
-            // dropped and the member list kept the old line until the next song.
+            // dropped and the member list kept the old line until the next song. The name is
+            // not a field of the library's at all, so a change of it alone is forced too.
             var client = _client!;
-            var forceSend = StatusDisplayChanged(client.CurrentPresence, presence);
+            var name = ActivityName(track, title, artist);
+            var forceSend = StatusDisplayChanged(client.CurrentPresence, presence)
+                || !string.Equals(name, _activityName, StringComparison.Ordinal);
+            _activityName = name;
             if (forceSend) client.SkipIdenticalPresence = false;
             try { client.SetPresence(presence); }
             finally { if (forceSend) client.SkipIdenticalPresence = true; }
@@ -357,6 +451,47 @@ public sealed class DiscordPresenceService : IDiscordPresenceService
     /// </summary>
     internal static bool StatusDisplayChanged(RichPresence? current, RichPresence next)
         => current != null && current.StatusDisplay != next.StatusDisplay;
+
+    /// <summary>How far before now the paused bar ends, so a viewer whose clock runs up to this
+    /// much behind still sees the bar standing still.</summary>
+    private static readonly TimeSpan PausedBarSlack = TimeSpan.FromMinutes(1);
+
+    /// <summary>How far ahead a bar paused at 0:00 starts: it stands at 0:00 until then.</summary>
+    private static readonly TimeSpan PausedAtStartHorizon = TimeSpan.FromDays(30);
+
+    /// <summary>
+    /// The paused card's time bar (GitHub #311; PR #313 by AnonymousWP). Without timestamps Discord draws its own green
+    /// counter from when it got the activity, which reads as a song playing from 0:00. With
+    /// both it draws a Listening bar of (end - start) with clamp(now - start, 0, end - start)
+    /// played (its web client, read 2026-12-16), so a bar only stands still at one of its two
+    /// ends: the bar ends at the paused position, standing at it for as long as the pause lasts.
+    /// At the very start it stands at 0:00 of the song's length instead; with neither a
+    /// position nor a length there is no bar to draw (null, as before).
+    /// </summary>
+    internal static Timestamps? PausedTimestamps(TimeSpan position, TimeSpan? duration, DateTime nowUtc)
+    {
+        if (position >= TimeSpan.FromSeconds(1))
+        {
+            var end = nowUtc - PausedBarSlack;
+            return new Timestamps { Start = end - position, End = end };
+        }
+        if (duration is { TotalSeconds: > 0 } length)
+        {
+            var start = nowUtc + PausedAtStartHorizon;
+            return new Timestamps { Start = start, End = start + length };
+        }
+        return null;
+    }
+
+    // The paused position as text too: the bar stands still (PausedTimestamps), but its right
+    // end is the position, not the song's length.
+    internal static string BuildPausedState(string artist, TimeSpan position)
+    {
+        var time = position.TotalHours >= 1
+            ? position.ToString(@"h\:mm\:ss")
+            : position.ToString(@"m\:ss");
+        return $"\u23F8 {artist.Trim()} \u00B7 {time}";
+    }
 
     /// <summary>
     /// The large image's hover text, which Discord's "Listening to" card renders as the

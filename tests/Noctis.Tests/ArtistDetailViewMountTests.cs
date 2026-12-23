@@ -83,7 +83,7 @@ public class ArtistDetailViewMountTests
         var overviewTexts = overview.GetVisualDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
         Assert.Contains("Live Albums", overviewTexts);
         Assert.Contains("Compilations", overviewTexts);
-        Assert.Contains("Live Album · 2003", overviewTexts);
+        Assert.Contains("Live Album · 2003 · 12 songs", overviewTexts);
 
         vm.SelectTabCommand.Execute("live");
         Dispatcher.UIThread.RunJobs();
@@ -142,6 +142,76 @@ public class ArtistDetailViewMountTests
         win.Close();
     }
 
+    /// <summary>Discord 11-24: Singles &amp; EPs and Live Albums get the Albums tab's grid /
+    /// carousel toggle, each tab keeping its own choice (the Albums tab stays a grid).</summary>
+    [AvaloniaTheory]
+    [InlineData("singles", "SinglesPanel")]
+    [InlineData("live", "LivePanel")]
+    public void ArtistPage_SinglesAndLiveTabs_SwitchToTheCarousel(string tab, string panelName)
+    {
+        EnsureAppStyles();
+        Album Release(string name, int year, ReleaseType type)
+        {
+            var a = MakeAlbum(name, "Death Cab", year, type == ReleaseType.Single ? 1 : 10);
+            foreach (var t in a.Tracks) { t.ReleaseType = type; t.ReleaseTypeFromTag = true; }
+            return a;
+        }
+        var lib = new FakeLibraryService();
+        ((List<Album>)lib.Albums).AddRange(new[]
+        {
+            Release("Codes and Keys", 2011, ReleaseType.Album),
+            Release("Old Single", 2003, ReleaseType.Single),
+            Release("New Single", 2015, ReleaseType.Single),
+            Release("Old Live", 2004, ReleaseType.Live),
+            Release("New Live", 2016, ReleaseType.Live),
+        });
+        var persistence = new TestPersistenceService();
+        var player = new PlayerViewModel(new FakeAudioPlayer(), lib, persistence, new FakeAnimatedCoverService());
+        var settings = new SettingsViewModel(persistence, lib, new FakeHistoryLog());
+        var vm = new ArtistDetailViewModel("Death Cab", lib, player, settings: settings);
+        var view = new ArtistDetailView { DataContext = vm };
+        var win = new Window { Width = 1280, Height = 900, Content = view };
+        win.Show();
+        vm.SelectTabCommand.Execute(tab);
+        Dispatcher.UIThread.RunJobs();
+
+        var panel = view.FindControl<StackPanel>(panelName)!;
+        var carousel = panel.GetVisualDescendants().OfType<AlbumCarousel>().Single();
+        object releases = tab == "singles" ? vm.SingleReleases : vm.LiveReleases;
+        var grid = panel.GetVisualDescendants().OfType<ItemsControl>().First(i => ReferenceEquals(i.ItemsSource, releases));
+        Assert.False(carousel.IsVisible);
+        Assert.True(grid.IsVisible);
+
+        var toggle = panel.GetVisualDescendants().OfType<Button>()
+            .Single(b => Avalonia.Automation.AutomationProperties.GetName(b) == "Show as Carousel");
+        toggle.Command!.Execute(null);
+        Dispatcher.UIThread.RunJobs();
+        win.UpdateLayout();
+
+        Assert.True(carousel.IsVisible);
+        Assert.False(grid.IsVisible);
+        Assert.Equal("Show as Grid", Avalonia.Automation.AutomationProperties.GetName(toggle));
+        var (newest, oldest) = tab == "singles" ? ("New Single", "Old Single") : ("New Live", "Old Live");
+        Assert.Contains(carousel.RealizedCards.Values, c => c.Album?.Name == newest);
+        Assert.Contains(carousel.RealizedCards.Values, c => c.Album?.Name == oldest);
+        Assert.Equal(newest, carousel.CenterAlbum?.Name);
+        Assert.Equal(tab == "singles" ? "carousel" : "grid", settings.ArtistSinglesViewMode);
+        Assert.Equal(tab == "live" ? "carousel" : "grid", settings.ArtistLiveViewMode);
+        Assert.Equal("grid", settings.ArtistAlbumsViewMode);
+
+        // Every artist page shares the choice; the other tabs keep theirs.
+        var other = new ArtistDetailViewModel("Death Cab", lib, player, settings: settings);
+        Assert.Equal(tab == "singles", other.IsSinglesCarousel);
+        Assert.Equal(tab == "live", other.IsLiveCarousel);
+        Assert.False(other.IsAlbumsCarousel);
+
+        toggle.Command!.Execute(null);
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(carousel.IsVisible);
+        Assert.True(grid.IsVisible);
+        win.Close();
+    }
+
     [AvaloniaFact]
     public void ArtistPage_MountsWithHeroPopularAndReleases()
     {
@@ -164,13 +234,17 @@ public class ArtistDetailViewMountTests
         var texts = view.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text).ToList();
         Assert.Contains("Chase Atlantic", texts);
         Assert.DoesNotContain("ARTIST", texts); // the old release-kind kicker stays gone (09-03)
-        Assert.Contains("ALTERNATIVE", texts);  // genre kicker (09-13 redesign): dominant library genre
+        // The dominant library genre: in the About pop-up's genres, where it opens its page (Facts at
+        // the end of the Overview until 12-17, the line over the name before that).
+        var genre = Assert.Single(vm.GenreFactLinks);
+        Assert.Equal("ALTERNATIVE", genre.Text.ToUpperInvariant());
+        Assert.True(genre.CanOpen);
+        Assert.Null(view.FindControl<Button>("FactGenreLink"));
         Assert.Contains("Top Songs", texts);
         Assert.DoesNotContain("Popular", texts);
         Assert.Contains("Latest Release", texts);
-        // GENRE fact from the library tag even before any web lookup.
-        Assert.Contains("GENRE", texts);
-        Assert.Contains("Alternative", texts);
+        // The genres in full are in the About pop-up only (owner 12-06).
+        Assert.DoesNotContain("GENRE", texts);
         // Tab strip (09-13 redesign, design 4): Overview selected, the rest plain.
         foreach (var tab in new[] { "Overview", "Albums", "Singles & EPs", "Songs", "Similar Artists" })
             Assert.Contains(tab, texts);
@@ -184,18 +258,20 @@ public class ArtistDetailViewMountTests
         var tiles = view.GetVisualDescendants().OfType<Button>().Count(b => b.Classes.Contains("album-tile"));
         Assert.Equal(3, tiles);
         var rows = view.GetVisualDescendants().OfType<Button>().Where(b => b.Classes.Contains("song-row")).ToList();
-        Assert.Equal(ArtistDetailViewModel.MaxPopular, rows.Count);
+        var shown = ArtistDetailViewModel.PopularRows * vm.PopularColumns;
+        Assert.Equal(shown, rows.Count);
         var menuButtons = rows.Sum(r => r.GetVisualDescendants().OfType<Button>().Count(b => b.Classes.Contains("row-menu-btn")));
-        Assert.Equal(ArtistDetailViewModel.MaxPopular, menuButtons);
+        Assert.Equal(shown, menuButtons);
         // Inner buttons per row: the "…" menu glyph and (09-14) the hover Play over the art.
         var playOverlays = rows.Sum(r => r.GetVisualDescendants().OfType<Button>().Count(b => b.Classes.Contains("art-play-overlay")));
-        Assert.Equal(ArtistDetailViewModel.MaxPopular, playOverlays);
-        Assert.Equal(ArtistDetailViewModel.MaxPopular * 2, rows.Sum(r => r.GetVisualDescendants().OfType<Button>().Count()) ); // no other inner buttons
-        // Year under the title (the reference's "2017"), not the album name.
-        Assert.Contains("2019", texts);
-        // Tile captions read "Album · 2019" (title case), the kicker form stays upper-case.
-        Assert.Contains("Album · 2019", texts);
-        Assert.Contains("Single · 2022", texts);
+        Assert.Equal(shown, playOverlays);
+        Assert.Equal(shown * 2, rows.Sum(r => r.GetVisualDescendants().OfType<Button>().Count()) ); // no other inner buttons
+        // "Album · Year" under the title (12-17).
+        Assert.Contains("Phases · 2019", texts);
+        // Tile captions read "Album · 2019" (title case), the kicker form stays upper-case,
+        // and end with the song count (GitHub #258).
+        Assert.Contains("Album · 2019 · 12 songs", texts);
+        Assert.Contains("Single · 2022 · 1 song", texts);
 
         // The playing song's row takes the accent fill: play the #1 song through the
         // player, the shared Track's IsNowPlaying flips, the row's class follows.
@@ -207,15 +283,8 @@ public class ArtistDetailViewMountTests
         Assert.Single(playingRows);
         Assert.Same(top, ((TopSongRow)playingRows[0].DataContext!).Track);
 
-        // Rank numerals: plain theme text at full opacity, no podium tints (09-13 ask).
-        var ranks = view.GetVisualDescendants().OfType<TextBlock>()
-            .Where(t => t.Classes.Contains("rank-num")).ToList();
-        Assert.Equal(ArtistDetailViewModel.MaxPopular, ranks.Count);
-        Assert.All(ranks, r =>
-        {
-            Assert.Equal(1.0, r.Opacity);
-            Assert.False(r.Classes.Contains("gold") || r.Classes.Contains("silver") || r.Classes.Contains("bronze"));
-        });
+        // No rank numbers in the columns (12-17): the order reads down them.
+        Assert.DoesNotContain(view.GetVisualDescendants().OfType<TextBlock>(), t => t.Classes.Contains("rank-num") && t.IsEffectivelyVisible);
 
         // Singles & EPs tab: the Overview folds away, one tile in the full grid.
         vm.SelectTabCommand.Execute("singles");
@@ -259,9 +328,8 @@ public class ArtistDetailViewMountTests
         var row = view.GetVisualDescendants().OfType<Button>().First(b => b.Classes.Contains("song-row"));
         var presenter = row.GetVisualDescendants().OfType<ContentPresenter>().First(p => p.Name == "PART_ContentPresenter");
         var hover = (Avalonia.Media.IBrush)view.FindResource(Avalonia.Styling.ThemeVariant.Dark, "HomeCardHoverBackground")!;
-        var rest = (Avalonia.Media.IBrush)view.FindResource(Avalonia.Styling.ThemeVariant.Dark, "HomeCardBackground")!;
 
-        Assert.Same(rest, presenter.Background);
+        Assert.Equal(Avalonia.Media.Colors.Transparent, ((Avalonia.Media.ISolidColorBrush)presenter.Background!).Color); // flat since 12-17
         var brushTransition = Assert.IsType<Avalonia.Animation.BrushTransition>(Assert.Single(presenter.Transitions!));
         Assert.Equal(ContentPresenter.BackgroundProperty, brushTransition.Property);
         Assert.Equal(TimeSpan.FromMilliseconds(80), brushTransition.Duration);
@@ -274,7 +342,7 @@ public class ArtistDetailViewMountTests
         Assert.Same(hover, presenter.Background);
 
         ((Avalonia.Controls.IPseudoClasses)row.Classes).Set(":pointerover", false);
-        Assert.Same(rest, presenter.Background);
+        Assert.Equal(Avalonia.Media.Colors.Transparent, ((Avalonia.Media.ISolidColorBrush)presenter.Background!).Color);
     }
 
     // -- Track menu after "Remove from Favorites" (09-14 user report: "freezes the UI,
@@ -603,6 +671,45 @@ public class ArtistDetailViewMountTests
         Assert.False(layer.IsVisible);
     }
 
+    /// <summary>Owner 12-10: over a music video the volume pop-up (opaque with Liquid Glass off) was
+    /// a flat brown capsule, the cover's tint, in a grey bar. While a video covers the page the
+    /// island's backdrop is the scrimmed neutral page, not the cover's tint; without one, the tint.</summary>
+    [AvaloniaFact]
+    public void LyricsPage_IslandBackdrop_IsTheVideoPage_WhileAVideoCoversIt()
+    {
+        EnsureAppStyles();
+        var lib = new FakeLibraryService();
+        var persistence = new TestPersistenceService();
+        var player = new PlayerViewModel(new FakeAudioPlayer(), lib, persistence, new FakeAnimatedCoverService());
+        var vm = new LyricsViewModel(player, new StubLrcLib(), new StubNetEase(), new StubMetadata(), persistence, lib);
+        var view = new LyricsView { DataContext = vm };
+        var win = new Window { Width = 1280, Height = 800, Content = view };
+        win.Show();
+        Dispatcher.UIThread.RunJobs();
+        var bar = view.FindControl<PlaybackBarView>("LyricsPlaybackBar")!;
+
+        // No video on the page: the island lies over the page's tint.
+        Assert.False(vm.VideoCoversPage);
+        Assert.Equal(vm.PageTintColor, vm.IslandBackdropColor);
+        Assert.Equal(vm.PageTintColor, bar.BackdropColor);
+
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        vm.VideoCoversPage = true;
+        Dispatcher.UIThread.RunJobs();
+        Assert.Contains(nameof(LyricsViewModel.IslandBackdropColor), changed);
+        // The scrim (#8C000000) over mid-grey: neutral and dark, whatever the cover's colour.
+        var page = LyricsViewModel.VideoPageColor;
+        Assert.True(page.R == page.G && page.G == page.B && page.R is > 40 and < 80, $"video page {page}");
+        Assert.Equal(page, vm.IslandBackdropColor);
+        Assert.Equal(page, bar.BackdropColor);
+
+        vm.VideoCoversPage = false;
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(vm.PageTintColor, bar.BackdropColor);
+        win.Close();
+    }
+
     private sealed class StubLrcLib : ILrcLibService
     {
         public Task<LrcLibResult?> GetLyricsAsync(string artist, string trackName, double durationSeconds, CancellationToken ct = default)
@@ -631,32 +738,48 @@ public class ArtistDetailViewMountTests
         public AudioFileInfo? ReadFileInfo(string filePath) => null;
     }
 
-    /// <summary>A narrow page (wide sidebar, smaller window) squeezed Top Songs to a sliver
-    /// beside the fixed Latest Release and About columns; About now stacks underneath, and
-    /// a wide page keeps the three columns.</summary>
+    /// <summary>
+    /// GitHub #223: scrolled far down an artist's Albums tab (or the Overview), Edit Info or Find
+    /// Lyrics on a tile, save, close: the page was back at the top. The save rebuilds the
+    /// library's indexes, which hands the page new Album objects for the same releases.
+    /// </summary>
     [AvaloniaTheory]
-    [InlineData(900, true)]
-    [InlineData(1700, false)]
-    public void Overview_StacksTheAboutCard_OnlyWhenNarrow(double width, bool stacked)
+    [InlineData("albums")]
+    [InlineData("overview")]
+    public void ARebuildWithTheSameReleases_KeepsTheScrollPosition(string tab)
     {
         EnsureAppStyles();
         var lib = new FakeLibraryService();
-        ((List<Album>)lib.Albums).Add(MakeAlbum("Phases", "Chase Atlantic", 2019, 12));
-        var persistence = new TestPersistenceService();
-        var player = new PlayerViewModel(new FakeAudioPlayer(), lib, persistence, new FakeAnimatedCoverService());
-        var view = new ArtistDetailView { DataContext = new ArtistDetailViewModel("Chase Atlantic", lib, player) };
-        var win = new Window { Width = width, Height = 900, Content = view };
+        var albums = (List<Album>)lib.Albums;
+        for (var i = 0; i < 40; i++)
+            albums.Add(MakeAlbum($"Album {i:00}", "Chase Atlantic", 1980 + i, 10));
+        var player = new PlayerViewModel(new FakeAudioPlayer(), lib, new TestPersistenceService(), new FakeAnimatedCoverService());
+        var vm = new ArtistDetailViewModel("Chase Atlantic", lib, player) { SelectedTab = tab };
+        var view = new ArtistDetailView { DataContext = vm };
+        // The Overview ends at its last section since 12-17 (no About / Facts below): a lower window
+        // so it still scrolls far enough.
+        var win = new Window { Width = 1280, Height = tab == "overview" ? 600 : 900, Content = view };
         win.Show();
-        Dispatcher.UIThread.RunJobs();
+        for (var i = 0; i < 20; i++) Dispatcher.UIThread.RunJobs(); // the tab grid streams in
 
-        var row = view.FindControl<Grid>("OverviewTopRow")!;
-        var about = row.Children.OfType<Border>().Single(b => b.Classes.Contains("about-card"));
-        Assert.Equal(stacked, row.Classes.Contains("stacked"));
-        Assert.Equal(stacked ? 1 : 0, Grid.GetRow(about));
-        Assert.Equal(stacked ? 0 : 4, Grid.GetColumn(about));
-        // Top Songs keeps a usable width either way.
-        var popular = row.Children.OfType<StackPanel>().First(p => Grid.GetColumn(p) == 0);
-        Assert.True(popular.Bounds.Width >= 300, $"Top Songs column is {popular.Bounds.Width}px");
+        var sv = view.FindControl<ScrollViewer>("PageScrollViewer")!;
+        var bottom = sv.Extent.Height - sv.Viewport.Height;
+        Assert.True(bottom > (tab == "albums" ? 1200 : 300), $"page only scrolls {bottom}px");
+        var target = bottom - 50;
+        sv.Offset = new Vector(0, target);
+        Dispatcher.UIThread.RunJobs();
+        var before = sv.Offset.Y;
+
+        // What the metadata save publishes: every release again, as new objects.
+        for (var i = 0; i < albums.Count; i++)
+        {
+            var a = albums[i];
+            albums[i] = new Album { Id = a.Id, Name = a.Name, Artist = a.Artist, Year = a.Year, Tracks = a.Tracks, TrackCount = a.TrackCount };
+        }
+        lib.RaiseLibraryUpdated();
+        for (var i = 0; i < 20; i++) Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(before, sv.Offset.Y, 1);
         win.Close();
     }
 }

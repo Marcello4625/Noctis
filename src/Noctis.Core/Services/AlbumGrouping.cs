@@ -20,7 +20,13 @@ namespace Noctis.Services;
 ///      credited on every song: "Sushin Shyam, Anwar Ali" and "Sushin Shyam" → Sushin Shyam);
 ///   3. otherwise "Various Artists", as for compilations.
 /// A real album-artist tag is never overridden, and the same album name in two folders stays
-/// two albums ("Greatest Hits" by two artists).
+/// two albums ("Greatest Hits" by two artists). An album name Noctis took from the folder
+/// (<see cref="Track.AlbumFromFolder"/>, a file without an album tag) is no album evidence: a
+/// folder of loose singles is not one album (GitHub #193).
+///
+/// The rule can be switched off (Settings › Library, GitHub #193): <see cref="Restore"/> puts
+/// every re-keyed song back on the album artist and album name it had before
+/// (<see cref="Track.UngroupedAlbumArtist"/>, kept by <see cref="Apply"/>).
 ///
 /// Stable by construction: a folder's untagged songs that already share one album key are left
 /// alone, so a pass over an unchanged library changes nothing; a new or re-read song (which
@@ -32,13 +38,14 @@ public static class AlbumGrouping
     /// <summary>One song re-keyed from album <paramref name="From"/> to <paramref name="To"/>.</summary>
     public readonly record struct Move(Guid TrackId, Guid From, Guid To);
 
-    /// <summary>A song the rule may re-key: album artist filled in by Noctis, a real album name,
-    /// not a compilation (those are "Various Artists" already).</summary>
+    /// <summary>A song the rule may re-key: album artist filled in by Noctis, a real album name
+    /// from the file's own tag (not its folder's name, GitHub #193), not a compilation (those are
+    /// "Various Artists" already).</summary>
     public static bool IsCandidate(Track t) =>
-        t.AlbumArtistFromTag == false && !t.IsCompilation && Track.IsRealAlbumName(t.Album);
+        t.AlbumArtistFromTag == false && !t.IsCompilation && !t.AlbumFromFolder && Track.IsRealAlbumName(t.Album);
 
     private static bool IsTaggedPeer(Track t) =>
-        t.AlbumArtistFromTag == true && !t.IsCompilation && Track.IsRealAlbumName(t.Album)
+        t.AlbumArtistFromTag == true && !t.IsCompilation && !t.AlbumFromFolder && Track.IsRealAlbumName(t.Album)
         && !string.IsNullOrWhiteSpace(t.AlbumArtist);
 
     /// <summary>Album name as the rule compares it: trimmed, inner runs of spaces collapsed.
@@ -160,6 +167,117 @@ public static class AlbumGrouping
         return moves;
     }
 
+    /// <summary>
+    /// GitHub #193: puts the songs the rule re-keyed back on their own album artist and album
+    /// name (<see cref="Track.UngroupedAlbumArtist"/>) once the rule no longer applies to them:
+    /// the grouping is switched off (<paramref name="groupingEnabled"/> false), or the song is no
+    /// candidate any more (its album name turned out to be its folder's). A song whose album
+    /// artist is a real tag by now, or whose album was renamed since, keeps its album and drops
+    /// the old values. Returns the songs moved, for the same carrying as <see cref="Apply"/>.
+    /// </summary>
+    public static List<Move> Restore(IReadOnlyList<Track> tracks, bool groupingEnabled)
+    {
+        var moves = new List<Move>();
+        foreach (var t in tracks)
+        {
+            if (t.UngroupedAlbumArtist is not { } artist) continue;
+            var album = t.UngroupedAlbum ?? t.Album;
+            if (t.AlbumArtistFromTag == true || string.IsNullOrWhiteSpace(artist)
+                || !string.Equals(AlbumKey(t.Album), AlbumKey(album), StringComparison.OrdinalIgnoreCase))
+            {
+                ForgetUngrouped(t);
+                continue;
+            }
+            if (groupingEnabled && IsCandidate(t)) continue;
+
+            var id = Track.ComputeAlbumId(artist, album);
+            if (id != t.AlbumId) moves.Add(new Move(t.Id, t.AlbumId, id));
+            t.AlbumArtist = artist;
+            t.Album = album;
+            t.AlbumId = id;
+            ForgetUngrouped(t);
+        }
+        return moves;
+    }
+
+    private static void ForgetUngrouped(Track t)
+    {
+        t.UngroupedAlbumArtist = null;
+        t.UngroupedAlbum = null;
+    }
+
+    /// <summary>
+    /// GitHub #190: the songs the rule has re-keyed into a grouped album that their files do not
+    /// name yet: candidates whose own album key (<see cref="Track.UngroupedAlbumArtist"/>) differs
+    /// from the grouped one. Writing the album artist to these files makes other players show
+    /// the album as Noctis does.
+    /// </summary>
+    public static List<Track> RegroupedSongs(IReadOnlyList<Track> tracks)
+    {
+        var result = new List<Track>();
+        foreach (var t in tracks)
+            if (t.UngroupedAlbumArtist is { } artist && IsCandidate(t)
+                && Track.ComputeAlbumId(artist, t.UngroupedAlbum ?? t.Album) != t.AlbumId)
+                result.Add(t);
+        return result;
+    }
+
+    /// <summary>
+    /// GitHub #201: the songs whose files do not name their grouped album yet: the rule's
+    /// (<see cref="RegroupedSongs"/>, when <paramref name="rule"/>) and the "Group into One
+    /// Album" songs whose file could not be written then (<see cref="Track.AlbumGroupingUnwritten"/>).
+    /// </summary>
+    public static List<Track> SongsToWrite(IReadOnlyList<Track> tracks, bool rule)
+    {
+        var result = rule ? RegroupedSongs(tracks) : new List<Track>();
+        HashSet<Track>? seen = null;
+        foreach (var t in tracks)
+        {
+            if (!t.AlbumGroupingUnwritten) continue;
+            seen ??= new HashSet<Track>(result, ReferenceEqualityComparer.Instance);
+            if (seen.Add(t)) result.Add(t);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// GitHub #193, libraries grouped by 1.6.8: the rule re-keyed songs before it kept their own
+    /// values (<see cref="Track.UngroupedAlbumArtist"/>) and before an album name taken from the
+    /// folder was told apart (<see cref="Track.AlbumFromFolder"/>). Returns the songs that may
+    /// have been re-keyed, so only their files are re-read: the untagged songs of one album name
+    /// in one folder that share one album key although their credits differ, or although a
+    /// credit does not start with the album artist ("Various Artists", a tagged song's album
+    /// artist). A plain one-artist album is not among them.
+    /// </summary>
+    public static List<Track> UnrecordedRegroupedSongs(IReadOnlyList<Track> tracks)
+    {
+        var result = new List<Track>();
+        Dictionary<(string Name, string Folder), List<Track>>? groups = null;
+        foreach (var t in tracks)
+        {
+            if (t.UngroupedAlbumArtist != null || !IsCandidate(t)) continue;
+            if (FolderKey(t.FilePath) is not { } folder) continue;
+            groups ??= new Dictionary<(string, string), List<Track>>(NameFolderComparer.Instance);
+            var key = (AlbumKey(t.Album), folder);
+            if (!groups.TryGetValue(key, out var list)) groups[key] = list = new List<Track>();
+            list.Add(t);
+        }
+        if (groups == null) return result;
+
+        foreach (var list in groups.Values)
+        {
+            if (!AllSameAlbum(list)) continue;
+            var creditsDiffer = list
+                .Select(t => (t.Artist ?? string.Empty).Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Skip(1).Any();
+            if (creditsDiffer || list.Any(t => !(t.Artist ?? string.Empty).TrimStart()
+                    .StartsWith((t.AlbumArtist ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)))
+                result.AddRange(list);
+        }
+        return result;
+    }
+
     private static void GroupFolder(List<Track> candidates, List<Track> tagged, List<Move> moves)
     {
         candidates.Sort(AlbumOrder);
@@ -188,6 +306,13 @@ public static class AlbumGrouping
         {
             if (c.AlbumId == target) continue;
             moves.Add(new Move(c.Id, c.AlbumId, target));
+            // The file's own values, kept so switching the grouping off puts the song back
+            // (GitHub #193). The first re-key's: a later one starts from a grouped value.
+            if (c.UngroupedAlbumArtist == null)
+            {
+                c.UngroupedAlbumArtist = c.AlbumArtist;
+                c.UngroupedAlbum = c.Album;
+            }
             c.AlbumArtist = artist;
             c.Album = album;
             c.AlbumId = target;
@@ -221,6 +346,76 @@ public static class AlbumGrouping
             if (tracks[i].AlbumId != id) return false;
         return true;
     }
+
+    /// <summary>
+    /// Discord 12-01 (Halil): Group into One Album over albums that each start at track 1 gave a
+    /// grouped album that played 1, 1, 2, 2, 3 (albums sort by disc, then track). When two of the
+    /// source albums number a song alike (same disc and track), each source album becomes its own
+    /// disc: the album grouped into (<paramref name="targetAlbumId"/>, its songs not being grouped
+    /// in <paramref name="staying"/>) first, then the others in the order of
+    /// <paramref name="grouping"/> (the selection order). An album with several discs keeps them,
+    /// shifted after the discs before it. Returns each grouped song's new disc and disc count by
+    /// track id, or null when nothing collides (one album split by differing tags, #178: nothing
+    /// is renumbered). The album grouped into is left as it is (it gets no entry), so its files
+    /// are not rewritten for a disc count.
+    /// </summary>
+    public static Dictionary<Guid, (int Disc, int DiscCount)>? PlanDiscs(
+        IReadOnlyList<Track> grouping, IReadOnlyList<Track> staying, Guid targetAlbumId)
+    {
+        var order = new List<Guid>();
+        var groups = new Dictionary<Guid, List<Track>>();
+        void Add(Track t)
+        {
+            if (!groups.TryGetValue(t.AlbumId, out var list))
+            {
+                groups[t.AlbumId] = list = new List<Track>();
+                order.Add(t.AlbumId);
+            }
+            list.Add(t);
+        }
+        foreach (var t in staying) if (t != null) Add(t);
+        var groupingIds = new HashSet<Guid>();
+        foreach (var t in grouping)
+            if (t != null && groupingIds.Add(t.Id)) Add(t);
+        if (groups.Count < 2) return null;
+        if (order.Remove(targetAlbumId)) order.Insert(0, targetAlbumId);
+
+        // A disc and track number two source albums both use; songs without a number never collide.
+        var owner = new Dictionary<(int Disc, int Track), Guid>();
+        var collide = false;
+        foreach (var id in order)
+        {
+            foreach (var t in groups[id])
+            {
+                if (t.TrackNumber <= 0) continue;
+                var key = (DiscOf(t), t.TrackNumber);
+                if (!owner.TryAdd(key, id) && owner[key] != id) { collide = true; break; }
+            }
+            if (collide) break;
+        }
+        if (!collide) return null;
+
+        var discs = new Dictionary<Guid, int>();
+        var offset = 0;
+        foreach (var id in order)
+        {
+            var list = groups[id];
+            foreach (var t in list) discs[t.Id] = offset + DiscOf(t);
+            offset += list.Max(DiscOf);
+        }
+        var plan = new Dictionary<Guid, (int Disc, int DiscCount)>();
+        foreach (var t in grouping)
+            if (t != null && t.AlbumId != targetAlbumId)
+                plan[t.Id] = (discs[t.Id], offset);
+        return plan;
+    }
+
+    /// <summary>Whether grouping <paramref name="tracks"/> under a new name would give their
+    /// albums discs of their own (<see cref="PlanDiscs"/>): the Group prompt says so.</summary>
+    public static bool WouldAssignDiscs(IReadOnlyList<Track> tracks) =>
+        PlanDiscs(tracks, Array.Empty<Track>(), Guid.Empty) is { Count: > 0 };
+
+    private static int DiscOf(Track t) => t.DiscNumber <= 0 ? 1 : t.DiscNumber;
 
     internal static int AlbumOrder(Track a, Track b)
     {

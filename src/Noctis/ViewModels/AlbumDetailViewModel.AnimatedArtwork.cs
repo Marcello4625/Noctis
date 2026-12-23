@@ -23,18 +23,19 @@ public partial class AlbumDetailViewModel
     /// (saved, per-song or fetched). A cover.mp4 beside the music is the user's file and stays.
     /// </summary>
     public bool CanRemoveAnimatedArtwork =>
-        !string.IsNullOrEmpty(AnimatedCoverPath) && _animatedCovers.HasStoredCover(Tracks);
+        !string.IsNullOrEmpty(AnimatedCoverPath) && _animatedCovers.HasStoredCover(Album.Tracks);
 
     /// <summary>The page is on screen: fetch its loop when the setting asks for it.</summary>
     internal void StartAutoFetch()
     {
         StopAutoFetch();
         if (_settings is not { EnableAnimatedCovers: true, AnimatedArtworkAutoFetch: true }) return;
-        if (Tracks.Count == 0 || AutoFetcherProvider() is not { } fetcher) return;
+        if (Album.Tracks.Count == 0 || AutoFetcherProvider() is not { } fetcher) return;
 
         var cts = new CancellationTokenSource();
         _autoFetchCts = cts;
-        AutoFetchTask = AutoFetchAsync(fetcher, Tracks.ToList(), _settings.AnimatedArtworkCacheBytes, cts.Token);
+        AutoFetchTask = AutoFetchAsync(fetcher, Album.Tracks.ToList(), _settings.AnimatedArtworkCacheBytes,
+            _settings.AnimatedArtworkPrefersMax, cts.Token);
     }
 
     /// <summary>The page left the screen (or closed): stop asking for its loop.</summary>
@@ -44,12 +45,13 @@ public partial class AlbumDetailViewModel
         _autoFetchCts = null;
     }
 
-    private async Task AutoFetchAsync(AnimatedArtworkAutoFetcher fetcher, IReadOnlyList<Models.Track> tracks, long capBytes, CancellationToken ct)
+    private async Task AutoFetchAsync(AnimatedArtworkAutoFetcher fetcher, IReadOnlyList<Models.Track> tracks, long capBytes,
+        bool preferMax, CancellationToken ct)
     {
         try
         {
             // Off the UI thread: the lookup, the download and the cache's file checks.
-            var path = await Task.Run(() => fetcher.FetchAsync(tracks, capBytes, ct), ct);
+            var path = await Task.Run(() => fetcher.FetchAsync(tracks, capBytes, preferMax, ct), ct);
             if (path is null || ct.IsCancellationRequested) return;
             ShowStoredAnimatedCover();
         }
@@ -63,10 +65,18 @@ public partial class AlbumDetailViewModel
         }
     }
 
+    /// <summary>The header's loop file went (the start-up merge moved a song's copy into the album's
+    /// loop, or deleted it as a copy of that): read the loop again. The same loop when it is still
+    /// there; looked up rather than checked here, as it may sit beside the music (12-16).</summary>
+    internal void ResolveAnimatedCoverIfGone()
+    {
+        if (AnimatedCoverPath is { Length: > 0 }) LookUpAnimatedCover();
+    }
+
     /// <summary>Re-reads the loop for the header and, when this album plays, the player.</summary>
     private void ShowStoredAnimatedCover()
     {
-        AnimatedCoverPath = ResolveAlbumAnimatedCover();
+        LookUpAnimatedCover();
         OnPropertyChanged(nameof(CanRemoveAnimatedArtwork));
         if (_player.CurrentTrack?.AlbumId == Album.Id)
             _player.RefreshAnimatedCover();
@@ -80,7 +90,8 @@ public partial class AlbumDetailViewModel
     [RelayCommand]
     private async Task RemoveAnimatedArtwork()
     {
-        if (Tracks.Count == 0) return;
+        // The album's own files: songs linked in from another album keep that album's loop.
+        if (Album.Tracks.Count == 0) return;
         StopAutoFetch();
         var albumId = Album.Id;
         AutoFetcherProvider()?.Cache.Block(albumId);
@@ -90,7 +101,7 @@ public partial class AlbumDetailViewModel
         var playing = _player.CurrentTrack?.AlbumId == albumId;
         if (playing) _player.CurrentAnimatedCoverPath = null;
 
-        foreach (var track in Tracks.ToList())
+        foreach (var track in Album.Tracks.ToList())
             await _animatedCovers.RemoveAsync(track, AnimatedCoverScope.Album);
 
         ShowStoredAnimatedCover();

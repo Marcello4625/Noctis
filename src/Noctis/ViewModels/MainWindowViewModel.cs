@@ -30,9 +30,19 @@ public partial class MainWindowViewModel : ViewModelBase
     private readonly IDiscordPresenceService _discord;
     private readonly ILastFmService _lastFm;
     private readonly IListenBrainzService _listenBrainz;
+    /// <summary>GitHub #197: plays wait here until Last.fm / ListenBrainz has taken them.</summary>
+    private readonly ScrobbleQueue _scrobbleQueue;
+
+    /// <summary>Music folders on drives that come and go (Discord, jfoifs); made once the library
+    /// has loaded (InitializeAsync).</summary>
+    private OfflineFoldersCoordinator? _offlineFolders;
     private readonly ISyncService _syncService;
     private readonly ArtistImageService _artistImageService;
     private readonly LoonClient _loon;
+    /// <summary>The Discord card's picture: the cover, or the animated cover when that is switched on.</summary>
+    private readonly DiscordArtworkPicker _discordArtwork;
+    /// <summary>The song the Discord card was last sent for.</summary>
+    private Guid _discordCardTrackId;
     private readonly IPlayHistoryService _playHistory;
 
     // ── Settings modal ──
@@ -44,10 +54,20 @@ public partial class MainWindowViewModel : ViewModelBase
     /// undimmed for its first frames. Cleared by the MainWindow open handler.</summary>
     public bool SkipNextSettingsOpenAnimation { get; set; }
 
+    /// <summary>Settings at Lyrics › Lyrics background (the lyrics page's island ⋯, Lyrics Studio).</summary>
+    public void OpenLyricsBackgroundSettings()
+    {
+        Settings.ShowSettingsTab(SettingsViewModel.TabLyrics, SettingsViewModel.SubLyricsBackground);
+        OpenSettings();
+        Dispatcher.UIThread.Post(Settings.RequestLyricsBackgroundSection);
+    }
+
     /// <summary>Opens the Settings modal popup. Replaces page-based navigation to Settings.</summary>
     [RelayCommand]
     private void OpenSettings()
     {
+        // One sheet at a time on the shared backdrop: Settings replaces an open About pop-up.
+        ArtistAboutPage = null;
         // Open immediately so the click feels instant. Only the tab it opens on refreshes
         // its figures (off the UI thread); the others do when they're shown.
         IsSettingsModalOpen = true;
@@ -58,6 +78,9 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private void CloseSettings() => IsSettingsModalOpen = false;
 
+    /// <summary>How long the story waits after Settings closes (the sheet's fade-out).</summary>
+    internal const int SettingsFadeBeforeStoryMs = 320;
+
     // The modal fully covers the section beneath it, so that section counts as
     // hidden while it is open: settings flips that rebuild library views (Merge
     // Featured, Collapse Album Editions) used to rebuild the covered grid on the
@@ -65,8 +88,67 @@ public partial class MainWindowViewModel : ViewModelBase
     partial void OnIsSettingsModalOpenChanged(bool value)
     {
         UpdateSectionActiveFlags();
+        Sidebar.IsSettingsSheetOpen = value;
+        // An artist page's hero video holds still under the sheet (ArtistDetailViewModel.IsCovered).
+        UpdateArtistPageCovered();
         // A plugin view open in place of its page goes with the sheet (its control is released).
-        if (!value) Settings.LeavePluginView();
+        if (!value)
+        {
+            Settings.LeavePluginView();
+            // The sheet closing is leaving Settings (12-12): since Settings became a sheet this
+            // was only called for the old page, so Connect a phone stayed open with its QR
+            // code live behind the closed sheet, and old red texts were still there next time.
+            Settings.OnSettingsLeft();
+        }
+    }
+
+    /// <summary>A release kind (Album.ReleaseKindLabel, "LIVE ALBUM") as the artist page's captions
+    /// write it, in the UI language ("Live-Album").</summary>
+    internal static string LocalizedReleaseKind(string label) => Loc.T(label switch
+    {
+        "SINGLE" => "Album.Kind.Single",
+        "EP" => "Album.Kind.EP",
+        "COMPILATION" => "Album.Kind.Compilation",
+        "LIVE ALBUM" => "Album.Kind.Live",
+        "REMIX ALBUM" => "Album.Kind.Remix",
+        "SOUNDTRACK" => "Album.Kind.Soundtrack",
+        _ => "Album.Kind.Album",
+    });
+
+    // ── Artist About pop-up (owner 11-30) ──
+
+    /// <summary>
+    /// The artist page whose About pop-up is open over the blurred app (MainWindow's
+    /// ArtistAboutOverlay, on the Settings sheet's backdrop), or null. Only the page on screen
+    /// opens it; it closes when that page is left (Back, a sidebar click, a genre link) and gives
+    /// way to Settings.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsArtistAboutOpen))]
+    private ArtistDetailViewModel? _artistAboutPage;
+    public bool IsArtistAboutOpen => ArtistAboutPage != null;
+
+    internal void OpenArtistAbout(ArtistDetailViewModel page)
+    {
+        if (!ReferenceEquals(CurrentView, page) || IsSettingsModalOpen || !page.CanOpenAbout) return;
+        ArtistAboutPage = page;
+    }
+
+    [RelayCommand]
+    private void CloseArtistAbout() => ArtistAboutPage = null;
+
+    partial void OnArtistAboutPageChanged(ArtistDetailViewModel? oldValue, ArtistDetailViewModel? newValue)
+    {
+        if (oldValue != null && !ReferenceEquals(oldValue, newValue)) oldValue.IsCovered = false;
+        UpdateArtistPageCovered();
+    }
+
+    /// <summary>The artist page on screen is covered while Settings or its About pop-up is up: its
+    /// hero video holds still (ArtistDetailViewModel.IsCovered).</summary>
+    private void UpdateArtistPageCovered()
+    {
+        if (CurrentView is ArtistDetailViewModel page)
+            page.IsCovered = IsSettingsModalOpen || ReferenceEquals(ArtistAboutPage, page);
     }
 
     /// <summary>
@@ -84,9 +166,12 @@ public partial class MainWindowViewModel : ViewModelBase
         _homeVm.IsActive = ReferenceEquals(current, _homeVm);
         _coverFlowVm.IsActive = ReferenceEquals(current, _coverFlowVm);
         _songsVm.IsActive = ReferenceEquals(current, _songsVm);
+        // Lyric search lists library songs: offered on Songs (Discord, Cosmo 11-08).
+        TopBar.IsLyricsSearchAvailable = ReferenceEquals(CurrentView, _songsVm);
         _albumsVm.IsActive = ReferenceEquals(current, _albumsVm);
         _artistsVm.IsActive = ReferenceEquals(current, _artistsVm);
         _foldersVm.IsActive = ReferenceEquals(current, _foldersVm);
+        _genresVm.IsActive = ReferenceEquals(current, _genresVm);
         _favoritesVm.IsActive = ReferenceEquals(current, _favoritesVm);
         _inboxVm.IsActive = ReferenceEquals(current, _inboxVm);
     }
@@ -104,12 +189,15 @@ public partial class MainWindowViewModel : ViewModelBase
         else if (ReferenceEquals(current, _albumsVm)) _albumsVm.Refresh();
         else if (ReferenceEquals(current, _artistsVm)) _artistsVm.Refresh();
         else if (ReferenceEquals(current, _foldersVm)) _foldersVm.Refresh();
+        else if (ReferenceEquals(current, _genresVm)) _genresVm.Refresh();
         else if (ReferenceEquals(current, _favoritesVm)) _favoritesVm.Refresh();
         else if (ReferenceEquals(current, _inboxVm)) _inboxVm.Refresh();
     }
 
     // ── Scrobble tracking ──
     private readonly ScrobblePlayClock _scrobbleClock = new();
+    // The listen going on was scrobbled before the last quit (PlayerViewModel.CurrentListenScrobbled).
+    private bool _scrobbleListenCounted;
     private Track? _scrobbleTrack;
     private readonly SemaphoreSlim _dropImportLock = new(1, 1);
 
@@ -149,20 +237,19 @@ public partial class MainWindowViewModel : ViewModelBase
     public SettingsViewModel Settings { get; }
     public LyricsViewModel Lyrics => _lyricsVm;
 
-    private MiniPlayerViewModel? _miniPlayerVm;
+    /// <summary>The Lyrics Background pop-up's model (Discord 12-17): one for the app, so
+    /// Settings' Lyrics background row reads the current choice without the pop-up open.</summary>
+    public LyricsBackgroundViewModel LyricsBackground { get; }
 
     /// <summary>
-    /// The mini player's ViewModel (shares the always-alive player/lyrics/settings VMs
-    /// and the library for its search layer). A single cached instance: it subscribes
-    /// to the queue/lyrics collections, so per-open instances would pin themselves via
-    /// those handlers. Each open starts with the drawer layers closed.
+    /// A new mini player ViewModel per open (shares the always-alive player/lyrics/settings
+    /// VMs and the library for its search layer). MainWindow disposes it when the window
+    /// closes, which releases its handlers on those shared sources. A cached instance came
+    /// back disposed on the next open: deaf to Settings, so the "…" menu's design segment
+    /// lit up while the form stayed Classic (12-10). Each open starts with the drawers closed.
     /// </summary>
     public MiniPlayerViewModel CreateMiniPlayerViewModel()
-    {
-        _miniPlayerVm ??= new MiniPlayerViewModel(Player, _lyricsVm, Settings, _library);
-        _miniPlayerVm.Drawer = MiniDrawer.None;
-        return _miniPlayerVm;
-    }
+        => new(Player, _lyricsVm, Settings, _library);
 
     // ── Content area ──
 
@@ -184,7 +271,38 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public bool IsWindowTinted => WindowTintBrush != null;
 
+    partial void OnWindowTintBrushChanged(IBrush? value) => UpdateIslandBackdrop();
+
+    /// <summary>
+    /// The plain colour under the player island (PlaybackBarView.BackdropColor): a tinted
+    /// album page while its tint reaches the island, else the whole-window tint; null on the
+    /// theme's own page. The island's fill is translucent, so a light colour here turns the
+    /// pill light and its text and icons go dark (live 11-06, Lavender Haze / Lover).
+    /// </summary>
+    [ObservableProperty] private Color? _islandBackdropColor;
+
+    /// <summary>The island's backdrop for <paramref name="view"/> under <paramref name="windowTint"/>.
+    /// The lyrics page hides this island, bringing it back only over a full-size music video.
+    /// Internal for tests.</summary>
+    internal static Color? IslandBackdropFor(IBrush? windowTint, ViewModelBase? view) => view switch
+    {
+        LyricsViewModel => null,
+        // The Visualizer is a dark stage on every theme (the cover under a 65 % black scrim, or
+        // the dark base with no cover): on Light the island kept the white page's dark text and
+        // icons over it and could not be read (seen live 12-13).
+        VisualizerViewModel => VisualizerViewModel.StageColor,
+        AlbumDetailViewModel { HasTint: true, TintUnderPlayerBar: true, BackgroundBrush: ISolidColorBrush page } => page.Color,
+        _ => (windowTint as ISolidColorBrush)?.Color,
+    };
+
+    private void UpdateIslandBackdrop() => IslandBackdropColor = IslandBackdropFor(WindowTintBrush, CurrentView);
+
     private ViewModelBase? _tintSourcePage;
+
+    /// <summary>Settings ▸ Lyrics ▸ Upgrade lyrics' one-song lookup (GitHub #194): synced finds only;
+    /// GitHub #326: with "To word-synced" line-synced lyrics are looked up too. Internal for tests.</summary>
+    internal static Services.Lyrics.LyricsBulkOptions UpgradeOnOpenOptions(bool lineSynced) =>
+        new(Upgrade: lineSynced, SyncedOnly: true);
 
     /// <summary>The window tint for <paramref name="view"/>: its page colour when it is a
     /// tinted album page or the lyrics page (#142) and the option is on, else null.
@@ -211,13 +329,19 @@ public partial class MainWindowViewModel : ViewModelBase
             if (page != null) page.PropertyChanged += OnTintSourcePageChanged;
         }
         WindowTintBrush = WindowTintFor(WholeWindowTintOn, CurrentView);
+        UpdateIslandBackdrop();
     }
 
     private void OnTintSourcePageChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(AlbumDetailViewModel.BackgroundBrush) or nameof(AlbumDetailViewModel.HasTint)
             or nameof(LyricsViewModel.PageTintBrush))
+        {
             WindowTintBrush = WindowTintFor(WholeWindowTintOn, CurrentView);
+            UpdateIslandBackdrop();
+        }
+        else if (e.PropertyName == nameof(AlbumDetailViewModel.TintUnderPlayerBar))
+            UpdateIslandBackdrop();
     }
 
     /// <summary>Whether the playback island bar should be visible (has content and not in lyrics
@@ -255,24 +379,132 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private void ToggleSidebar() => IsSidebarHidden = !IsSidebarHidden;
 
+    /// <summary>Expanded ↔ icon rail (Ctrl/⌘+B, the command palette): flips "Keep sidebar
+    /// expanded". Nothing while the sidebar is hidden (fullscreen lyrics, auto-hide).</summary>
+    public bool ToggleSidebarPinned() =>
+        !IsSidebarHidden && Settings.TrySetSidebarPinned(!Settings.SidebarAlwaysExpanded);
+
     // ── Lyrics side panel ──
 
-    /// <summary>Whether the lyrics side panel overlay is open.</summary>
+    /// <summary>Whether the lyrics side panel is open: what the user last chose. With "Keep the
+    /// Lyrics Panel Open" off it floats over the page and closes on the album, artist and genre
+    /// pages, the lyrics page, the queue and when nothing is loaded. With it on (Discord 12-08) only
+    /// the user closes it, it is saved (<see cref="SettingsViewModel.LyricsPanelOpen"/>), and those
+    /// only hide it for a while: see <see cref="IsLyricsPanelShown"/>.</summary>
     [ObservableProperty] private bool _isLyricsPanelOpen;
+
+    /// <summary>The panel's width as laid out now: a drag of its edge changes it live,
+    /// <see cref="CommitLyricsPanelWidth"/> saves it (Settings › LyricsPanelWidth).</summary>
+    [ObservableProperty] private double _lyricsPanelWidth = LyricsPanelMetrics.Default;
+
+    /// <summary>Width of the content column beside the sidebar, set by MainWindow as the window
+    /// and the sidebar change; 0 until laid out.</summary>
+    [ObservableProperty] private double _lyricsPanelHostWidth;
+
+    /// <summary>Whether the panel is on screen. A kept-open panel steps aside while the lyrics
+    /// page shows the same lyrics, while the queue drawer takes its place and while nothing is
+    /// loaded, and comes back when that ends.</summary>
+    public bool IsLyricsPanelShown =>
+        IsLyricsPanelOpen && !IsLyricsViewActive
+        && !(Settings.LyricsPanelDocked && (Player.IsQueuePopupOpen || Player.CurrentTrack == null));
+
+    /// <summary>Whether the page makes room for the panel (kept open, and the window leaves the
+    /// page <see cref="LyricsPanelMetrics.MinPageWidth"/> beside it; a narrower window lays it
+    /// over the page). Room is kept while the queue drawer covers the panel, so the page does not
+    /// reflow twice for a look at the queue.</summary>
+    public bool IsLyricsPanelBesidePage =>
+        Settings.LyricsPanelDocked && IsLyricsPanelOpen && !IsLyricsViewActive && Player.CurrentTrack != null
+        && LyricsPanelMetrics.FitsBesidePage(LyricsPanelHostWidth, LyricsPanelWidth);
+
+    /// <summary>The room the page leaves at its right edge for the panel (0 when it floats).</summary>
+    public double LyricsPanelPageInset => IsLyricsPanelBesidePage ? LyricsPanelMetrics.Outer(LyricsPanelWidth) : 0;
+
+    partial void OnIsLyricsPanelOpenChanged(bool value)
+    {
+        if (Settings.LyricsPanelDocked) Settings.LyricsPanelOpen = value;
+        NotifyLyricsPanelState();
+    }
+
+    partial void OnLyricsPanelWidthChanged(double value) => NotifyLyricsPanelState();
+
+    partial void OnLyricsPanelHostWidthChanged(double value) => NotifyLyricsPanelState();
+
+    private void NotifyLyricsPanelState()
+    {
+        OnPropertyChanged(nameof(IsLyricsPanelShown));
+        OnPropertyChanged(nameof(IsLyricsPanelBesidePage));
+        OnPropertyChanged(nameof(LyricsPanelPageInset));
+        var shown = IsLyricsPanelShown;
+        if (shown && !_lyricsPanelWasShown) EnsurePanelLyricsSoon();
+        _lyricsPanelWasShown = shown;
+    }
+
+    /// <summary>What <see cref="IsLyricsPanelShown"/> was at the last <see cref="NotifyLyricsPanelState"/>.</summary>
+    private bool _lyricsPanelWasShown;
+
+    /// <summary>
+    /// The panel came on screen: make sure it has the current song's lyrics and line. The lyrics
+    /// load on TrackStarted, which a song restored paused at start never raises, so a kept-open
+    /// panel restored with it (or opened beside it by the setting, or back from the queue) stayed
+    /// empty until Play (lead 12-08). Every way the panel turns shown passes here, the island's item
+    /// included. Posted below TrackStarted's own load (Normal priority): a panel that turns shown
+    /// because a song just started then finds that song loaded, and EnsureLyricsForCurrentTrack only
+    /// re-syncs the line for a song it already has.
+    /// </summary>
+    private void EnsurePanelLyricsSoon() => Dispatcher.UIThread.Post(() =>
+    {
+        if (IsLyricsPanelShown) _lyricsVm.EnsureLyricsForCurrentTrack();
+    }, DispatcherPriority.Background);
+
+    /// <summary>Saves the width a drag of the panel's edge ended at (or the double-click's stock one).</summary>
+    public void CommitLyricsPanelWidth(double width)
+    {
+        LyricsPanelWidth = LyricsPanelMetrics.Clamp(width);
+        Settings.SetLyricsPanelWidth(LyricsPanelWidth);
+    }
+
+    /// <summary>A page change closes the floating panel; a kept-open one stays.</summary>
+    private void CloseFloatingLyricsPanel()
+    {
+        if (!Settings.LyricsPanelDocked) IsLyricsPanelOpen = false;
+    }
+
+    /// <summary>Settings › "Keep the Lyrics Panel Open" and the saved open state (the load, the
+    /// switch, a reset).</summary>
+    private void OnLyricsPanelSettingChanged(string? name)
+    {
+        switch (name)
+        {
+            case nameof(SettingsViewModel.LyricsPanelDocked):
+                if (Settings.LyricsPanelDocked)
+                    IsLyricsPanelOpen = Settings.LyricsPanelOpen;
+                else if (Player.IsQueuePopupOpen || Player.CurrentTrack == null || IsLyricsViewActive)
+                    // Back to floating: the floating panel is never open under those.
+                    IsLyricsPanelOpen = false;
+                NotifyLyricsPanelState();
+                break;
+            case nameof(SettingsViewModel.LyricsPanelOpen):
+                if (Settings.LyricsPanelDocked) IsLyricsPanelOpen = Settings.LyricsPanelOpen;
+                break;
+            case nameof(SettingsViewModel.LyricsPanelWidth):
+                LyricsPanelWidth = LyricsPanelMetrics.Clamp(Settings.LyricsPanelWidth);
+                break;
+        }
+    }
 
     [RelayCommand]
     private void ToggleLyricsPanel()
     {
         if (IsLyricsViewActive) return;
-        IsLyricsPanelOpen = !IsLyricsPanelOpen;
-        if (IsLyricsPanelOpen)
+        if (IsLyricsPanelShown)
         {
-            // The lyrics VM reloads on TrackStarted regardless of visibility, but the
-            // panel can open mid-track after a cold start — make sure lyrics exist and
-            // the active line is current before the panel slides in.
-            _lyricsVm.EnsureLyricsForCurrentTrack();
-            Player.IsQueuePopupOpen = false;
+            IsLyricsPanelOpen = false;
+            return;
         }
+        // Closed, or kept open but covered by the queue drawer: show it. Its lyrics are made
+        // current as it turns shown (EnsurePanelLyricsSoon).
+        IsLyricsPanelOpen = true;
+        Player.IsQueuePopupOpen = false;
     }
 
     private sealed class NavigationEntry
@@ -294,12 +526,19 @@ public partial class MainWindowViewModel : ViewModelBase
     // ── Cached content ViewModels (created once, reused) ──
 
     private readonly HomeViewModel _homeVm;
+
+    /// <summary>Home's view model: Settings › Home's "Yearly story card" row binds to its
+    /// <see cref="HomeViewModel.ShowStoryCard"/>.</summary>
+    public HomeViewModel HomeVm => _homeVm;
     private readonly LibrarySongsViewModel _songsVm;
     private readonly LibraryAlbumsViewModel _albumsVm;
     private readonly LibraryArtistsViewModel _artistsVm;
     private readonly LibraryPlaylistsViewModel _playlistsVm;
     private readonly FavoritesViewModel _favoritesVm;
     private readonly LibraryFoldersViewModel _foldersVm;
+    /// <summary>Genres page (GitHub #220); a genre opens on the Albums grid (<see cref="OpenGenre"/>).</summary>
+    private readonly GenresViewModel _genresVm;
+    private readonly GenreRuleActions _genreRuleActions;
     private readonly InboxViewModel _inboxVm;
     private readonly ServerViewModel _serverVm;
     private readonly AudioCdViewModel _audioCdVm;
@@ -312,6 +551,10 @@ public partial class MainWindowViewModel : ViewModelBase
     private readonly QueueViewModel _queueVm;
     private readonly LyricsViewModel _lyricsVm;
     private readonly StatisticsViewModel _statisticsVm;
+    /// <summary>Statistics was opened from Settings (View All Stats): its Back returns there,
+    /// also after a format list or an artist / album opened from it (12-06: that Back was set
+    /// once, on the way in, and lost on the way back). A section switch ends it.</summary>
+    private bool _statisticsBackToSettings;
     private readonly CoverFlowViewModel _coverFlowVm;
     /// <summary>True when the global Cover Flow overlay is active. Survives sidebar navigation between toggle-eligible sections; auto-exits when navigating to an ineligible section.</summary>
     private bool _isCoverFlowMode;
@@ -356,12 +599,29 @@ public partial class MainWindowViewModel : ViewModelBase
         _discord = discord;
         _lastFm = lastFm;
         _listenBrainz = listenBrainz;
+        _scrobbleQueue = new ScrobbleQueue(
+            Path.Combine(persistence.DataDirectory ?? string.Empty, "pending_scrobbles.json"),
+            service => service == ScrobbleService.LastFm
+                ? _lastFm.IsAuthenticated && Settings.LastFmScrobblingEnabled
+                : _listenBrainz.IsAuthenticated && Settings.ListenBrainzScrobblingEnabled,
+            (service, plays, ct) => service == ScrobbleService.LastFm
+                ? _lastFm.SendScrobblesAsync(plays, ct)
+                : _listenBrainz.SendListensAsync(plays, ct));
         _syncService = syncService;
         _artistImageService = artistImageService;
         _loon = loon;
 
         // Create long-lived ViewModels
         Player = new PlayerViewModel(audioPlayer, library, persistence, new AnimatedCoverService(persistence), metadata);
+        // Skip Silence measures with the same ffmpeg the converter and BPM analysis use, or
+        // with libVLC where there is none (Linux builds don't bundle ffmpeg).
+        Player.SilenceScanner = new Noctis.Services.AudioAnalysis.SilenceScanService(
+            () => App.Services?.GetService<IAudioConverterService>()?.GetFfmpegPath(),
+            Noctis.Services.AudioAnalysis.SilenceScanService.DecodeWithVlc);
+        // Discord #feedback 11-25: music videos streamed from YouTube behind the lyrics.
+        Player.MusicVideoStreams = App.Services?.GetService<Noctis.Services.YouTube.MusicVideoStreamService>();
+        PlayerViewModel.OpenMusicVideoPicker ??= MetadataHelper.OpenMusicVideoPicker;
+        PlayerViewModel.OpenMusicVideoSave ??= t => MetadataHelper.OpenMusicVideoPicker(t, startSaving: true);
         QueueToast.Attach(Player);
         if (App.Services?.GetService<PhoneHandoffInbox>() is { } handoffInbox)
         {
@@ -379,17 +639,45 @@ public partial class MainWindowViewModel : ViewModelBase
         Sidebar = new SidebarViewModel(persistence, library);
         TopBar = new TopBarViewModel();
         Sidebar.TopBar = TopBar;
+        // Add to Playlist's "Added to Gym" / "Added to 3 playlists", in the island's pill.
+        Sidebar.ToastRequested += (_, t) => QueueToast.Show(t.Headline, t.Detail);
         Settings = new SettingsViewModel(persistence, library, playHistory, mediaServer);
         Settings.SetAudioPlayer(audioPlayer);
         Settings.SetPlayer(Player);
+        Settings.AttachMusicVideoStreams(Player.MusicVideoStreams);
+        Settings.AttachMusicVideoSaver(App.Services?.GetService<Noctis.Services.YouTube.MusicVideoSaver>());
+        Player.AttachMusicVideoSaver(App.Services?.GetService<Noctis.Services.YouTube.MusicVideoSaver>());
         Player.SetSettingsViewModel(Settings);
+        // GitHub #186: the island's quick playlist pop-up with none set leads to their pickers.
+        Player.QuickPlaylistSettingsRequested += (_, _) =>
+        {
+            Settings.ShowSettingsTab(SettingsViewModel.TabPlayer, SettingsViewModel.SubPlayerButtons);
+            OpenSettings();
+        };
         Player.SetPlayHistory(playHistory);
         if (App.Services?.GetService<Services.Waveform.WaveformService>() is { } waveforms)
             Player.SetWaveformService(waveforms);
         Settings.SetDiscordPresence(discord);
         Settings.SetLoonClient(loon);
+        var coversForDiscord = new AnimatedCoverService(persistence);
+        _discordArtwork = new DiscordArtworkPicker(
+            () => Settings.DiscordAnimatedArtwork,
+            coversForDiscord.Resolve,
+            loon.GetArtworkUrl,
+            loon.GetMotionUrl,
+            App.Services?.GetService<DiscordMotionCovers>()
+                ?? new DiscordMotionCovers(Path.Combine(persistence.DataDirectory, "cache", "discord_covers"), () => null));
+        _discordArtwork.AnimatedReady += OnDiscordAnimatedCoverReady;
+        // A loop saved or fetched: its GIF is made now, so the first song played from that album
+        // has the moving cover from the start.
+        AnimatedCoverService.LoopStored += loop =>
+        {
+            if (Settings.DiscordRichPresenceEnabled) _discordArtwork.PrepareLoop(loop);
+        };
+        Settings.SetDiscordArtwork(_discordArtwork);
         Settings.SetLastFm(lastFm);
         Settings.SetListenBrainz(listenBrainz);
+        Settings.SetScrobbleQueue(_scrobbleQueue);
         Settings.SetTidal(App.Services!.GetRequiredService<ITidalAuthService>());
         Settings.SetUpdateService(App.Services!.GetRequiredService<UpdateService>());
         // Deferred tag writes skip the file that is playing; the player knows which one.
@@ -399,6 +687,8 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             // Loaded once by the Artists page; the reset deleted the file under it.
             _artistsVm.ClearFavoriteArtists();
+            // The lyrics background (artwork / colour) is read once by the lyrics page too.
+            _lyricsVm.ResetBackgroundToDefault();
             // Guarded: an unhandled throw from an async-void handler crashes the app.
             try { await Sidebar.LoadPlaylistsAsync(); }
             catch (Exception ex) { DebugLogger.Error(DebugLogger.Category.Error, "SettingsReset.ReloadPlaylists", ex.Message); }
@@ -439,7 +729,8 @@ public partial class MainWindowViewModel : ViewModelBase
         _audioCdVm = new AudioCdViewModel(audioCd, Player);
         _visualizerVm = new VisualizerViewModel(Player, Settings);
         _lyricsStudioPageVm = new LyricsStudioPageViewModel(library,
-            () => Settings.GetSettings().LyricsStudioWordTimings, MetadataHelper.CreateLyricsStudioViewModel);
+            () => Settings.GetSettings().LyricsStudioWordTimings, MetadataHelper.CreateLyricsStudioViewModel,
+            checkedDraftIds: () => MetadataHelper.LyricsStudioDrafts().ListCheckedTrackIds());
 
         // Plugins load once settings are read so the disabled list is honoured on the first pass.
         // Plugins see the bare version ("1.5.3"), which is also what plugin.json's minAppVersion is checked against.
@@ -450,7 +741,17 @@ public partial class MainWindowViewModel : ViewModelBase
         if (App.Services?.GetService<System.Net.Http.HttpClient>() is { } pluginHttp)
             Settings.PluginCatalogClient = new PluginCatalogClient(pluginHttp);
         TrackContextMenuBuilder.PluginCommandSource = () => Plugins.TrackCommands;
+        // API 1.7: plugin entries on the artist page's menu and the Songs page's top bar.
+        PluginLibraryMenu.Source = place => Plugins.LibraryCommands(place);
+        void SyncSongsPluginButtons() => Dispatcher.UIThread.Post(() =>
+        {
+            if (TopBar.HasPageActions) TopBar.PagePluginButtons = PluginLibraryMenu.SongsPageButtons();
+        });
+        Plugins.LibraryCommandsChanged += (_, _) => SyncSongsPluginButtons();
+        Plugins.VisualLayersChanged += (_, _) => SyncSongsPluginButtons();
         TrackContextMenuBuilder.CreateMixCommand = CreateMixFromSongCommand;
+        TrackContextMenuBuilder.OtherVersionsSource = song => SongVersions.FindOtherVersions(song, _library.Tracks);
+        TrackContextMenuBuilder.SwitchVersionCommand = SwitchToVersionCommand;
         // API 1.3: plugin views open in a window of their own; ShowAlbum opens the album page here.
         Plugins.ViewPresenter = Views.PluginViewWindow.Present;
         // The sidebar's Plugins section follows the running plugins' views (loads and unloads
@@ -466,18 +767,25 @@ public partial class MainWindowViewModel : ViewModelBase
         Plugins.PlaylistSource = () => Sidebar.Playlists.ToArray();
         // API 1.6: plugins decode songs with the ffmpeg the converter and the BPM/key analysis use.
         Plugins.FfmpegPathSource = () => App.Services?.GetService<IAudioConverterService>()?.GetFfmpegPath();
-        Plugins.AlbumOpener = albumId =>
-        {
-            if (_library.GetAlbumById(albumId) is not { } album) return false;
-            OpenAlbumDetail(album);
-            if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } window })
+        // API 1.9: plugins (Album Roulette) read and play the media servers' albums (GitHub #268).
+        Plugins.MediaServer = mediaServer;
+        Plugins.PlayHistorySource = () => _playHistory.Events;
+        // API 1.3 ShowAlbum / 1.10 ShowTrack: the album page, then Settings closes (a plugin's view
+        // is usually shown inside the sheet, which covered the page: Show did nothing, owner 11-27).
+        var pluginNavigator = new PluginLibraryNavigator(_library,
+            (album, revealTrackId) => OpenAlbumDetail(album, revealTrackId: revealTrackId),
+            () => { if (IsSettingsModalOpen) CloseSettings(); },
+            () =>
             {
-                if (window.WindowState == Avalonia.Controls.WindowState.Minimized) window.WindowState = Avalonia.Controls.WindowState.Normal;
-                if (!window.IsVisible) window.Show();
-                window.Activate();
-            }
-            return true;
-        };
+                if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } window })
+                {
+                    if (window.WindowState == Avalonia.Controls.WindowState.Minimized) window.WindowState = Avalonia.Controls.WindowState.Normal;
+                    if (!window.IsVisible) window.Show();
+                    window.Activate();
+                }
+            });
+        Plugins.AlbumOpener = pluginNavigator.ShowAlbum;
+        Plugins.TrackOpener = pluginNavigator.ShowTrack;
         TrackContextMenuBuilder.ArtistPhotoSource = name => HomeViewModel.CachedArtistPhoto(name, _library, _artistImageService);
         Plugins.NotificationRequested += (_, notice) =>
             TransientStatus.Show(nameof(PluginNotice), v => PluginNotice = v, $"{notice.PluginName}: {notice.Message}", TimeSpan.FromSeconds(4));
@@ -497,11 +805,52 @@ public partial class MainWindowViewModel : ViewModelBase
             }, DispatcherPriority.Background);
         if (Settings.IsSettingsLoaded) LoadPluginsWhenIdle();
         else Settings.SettingsLoaded += (_, _) => LoadPluginsWhenIdle();
+        // GitHub #230: the data folder was last saved by a newer Noctis (another computer
+        // sharing it). Said once per newer version, in the notice pill.
+        void ShowNewerVersionNotice() =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (Settings.TakeNewerVersionNotice() is { } text)
+                    TransientStatus.Show(nameof(PluginNotice), v => PluginNotice = v, text, TimeSpan.FromSeconds(8));
+            }, DispatcherPriority.Background);
+        if (Settings.IsSettingsLoaded) ShowNewerVersionNotice();
+        else Settings.SettingsLoaded += (_, _) => ShowNewerVersionNotice();
+        // GitHub #258: album card captions write the song count in the user's language; a
+        // language switch makes the counts again and re-raises the shown captions.
+        Album.SetSongCountFormat(n => Loc.Plural("Count.Songs", n));
+        // 11-30: the track count and the release kind ("Single · 2026") too.
+        Album.SetDisplayTextFormats(n => Loc.Plural("Count.Tracks", n), LocalizedReleaseKind);
+        // And the album lengths ("1h 10m", "55m 51s"); the lookup reads the current language,
+        // so the switch below only re-raises them (RefreshAlbumCardCaptions).
+        Album.SetDurationText(Loc.T);
+        // The quality badge ("Lossless", "Mixed") and its tooltip sentences.
+        Track.SetQualityText(Loc.T);
         Loc.Instance.CultureChanged += (_, _) =>
+        {
+            // The language can be switched off the UI thread (a test's clean-up did, with the
+            // window up): what follows feeds the window, so it runs on the window's thread.
+            if (Dispatcher.UIThread.CheckAccess()) OnCultureChanged();
+            else Dispatcher.UIThread.Post(OnCultureChanged);
+        };
+        void OnCultureChanged()
         {
             TopBar.RefreshLocalizedTitles();
             RefreshBackButton();
-        };
+            Album.SetSongCountFormat(n => Loc.Plural("Count.Songs", n));
+            Album.SetDisplayTextFormats(n => Loc.Plural("Count.Tracks", n), LocalizedReleaseKind);
+            Settings.RefreshAlbumCardCaptions();
+            Player.RefreshPlaySourceText();
+            _genresVm?.RefreshLanguage();
+            (CurrentView as GenreDetailViewModel)?.RefreshLanguage();
+            // The corner's Sort tooltips name the field in use. The top bar keeps that name as a
+            // string, pushed only when the sort changes: after a language switch (Settings is a
+            // sheet over the page) it stayed in the old language until then (12-18).
+            if (_albumsVm is { } albums) TopBar.AlbumSortLabel = albums.AlbumSortLabel;
+            if (_artistsVm is { } artists) TopBar.ArtistSortLabel = artists.SortLabel;
+            if (_genresVm is { } genres) TopBar.GenreSortLabel = genres.SortLabel;
+            if (_foldersVm is { } folders) TopBar.FoldersSortLabel = folders.SortLabel;
+            if (_playlistsVm is { } playlists) TopBar.PlaylistSortLabel = playlists.SortLabel;
+        }
         Sidebar.SetAudioCdSectionVisible(audioCd.HasDrive);
         audioCd.DriveStateChanged += (_, _) => Dispatcher.UIThread.Post(() =>
         {
@@ -511,7 +860,8 @@ public partial class MainWindowViewModel : ViewModelBase
         });
         audioCd.StartWatching();
         _homeVm = new HomeViewModel(Player, library, Sidebar, artistImageService, playHistory, Settings,
-            App.Services?.GetService<LastFmTasteService>());
+            App.Services?.GetService<LastFmTasteService>(), persistence);
+        _homeVm.ShowNotice = text => ShowNotice(text);
         _songsVm = new LibrarySongsViewModel(library, Player, Sidebar, persistence, Settings);
         _albumsVm = new LibraryAlbumsViewModel(library, Player, Sidebar, Settings);
         // Keep the top-bar dropdown labels in sync with the Albums grid filters/sort.
@@ -531,10 +881,14 @@ public partial class MainWindowViewModel : ViewModelBase
                 TopBar.QualityFilterLabel = _albumsVm.QualityFilterLabel;
             else if (e.PropertyName is nameof(LibraryAlbumsViewModel.AlbumViewMode) or nameof(LibraryAlbumsViewModel.IsCarouselView))
                 TopBar.IsAlbumCarouselView = _albumsVm.IsCarouselView;
+            else if (e.PropertyName == nameof(LibraryAlbumsViewModel.IsMasonryView))
+                TopBar.IsAlbumMasonry = Settings.AlbumGridMasonry;
+            else if (e.PropertyName == nameof(LibraryAlbumsViewModel.IsWideAlbumSpacing))
+                TopBar.IsAlbumWideSpacing = Settings.AlbumGridWideSpacing;
             else if (e.PropertyName == nameof(LibraryAlbumsViewModel.CarouselStyle))
                 TopBar.AlbumCarouselStyle = _albumsVm.CarouselStyle.ToString();
         };
-        _artistsVm = new LibraryArtistsViewModel(library);
+        _artistsVm = new LibraryArtistsViewModel(library, Player, Sidebar);
         _artistsVm.SetArtistImageService(artistImageService);
         // Artists sort: mirror the grid's sort state into the top-bar chip and persist
         // changes — same shape as the Albums sort. Settings load asynchronously, so the
@@ -574,10 +928,22 @@ public partial class MainWindowViewModel : ViewModelBase
         // Ignored leading words for the Artists name sort (GitHub #99): pushed now and on every
         // toggle/list change, including the settings load — same shape as the Cover Flow layout.
         _artistsVm.SetSortIgnoredWords(Settings.ActiveArtistSortIgnoredWords);
+        // Hide small artists (GitHub #233): Settings owns the value; the Artists page's filter
+        // menu flips the same setting, and its dot shows while it is on.
+        _artistsVm.SetMinSongs(Settings.ActiveArtistMinSongs);
+        TopBar.ArtistSmallThreshold = Settings.SmallArtistMinSongs;
+        TopBar.IsArtistSmallFilterActive = Settings.HideSmallArtists;
+        TopBar.ArtistSmallFilterCommand = new RelayCommand<string?>(p => Settings.HideSmallArtists = p == "small");
         Settings.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(SettingsViewModel.ActiveArtistSortIgnoredWords))
                 _artistsVm.SetSortIgnoredWords(Settings.ActiveArtistSortIgnoredWords);
+            else if (e.PropertyName == nameof(SettingsViewModel.ActiveArtistMinSongs))
+            {
+                _artistsVm.SetMinSongs(Settings.ActiveArtistMinSongs);
+                TopBar.ArtistSmallThreshold = Settings.SmallArtistMinSongs;
+                TopBar.IsArtistSmallFilterActive = Settings.HideSmallArtists;
+            }
         };
         _playlistsVm = new LibraryPlaylistsViewModel(Sidebar, Player, library, persistence);
         // Same mirroring as the Albums sort chip: the label lives on the grid view-model,
@@ -589,8 +955,60 @@ public partial class MainWindowViewModel : ViewModelBase
             else if (e.PropertyName == nameof(LibraryPlaylistsViewModel.SortMode))
                 TopBar.PlaylistSortMode = _playlistsVm.SortMode;
         };
+        // GitHub #285: the playlists' order (Playlists page, Add to Playlist, sidebar) is the
+        // sidebar's, saved like the Folders sort below and adopted once settings load.
+        var adoptingPlaylistsSort = false;
+        Sidebar.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SidebarViewModel.PlaylistsSortMode) && !adoptingPlaylistsSort)
+                Settings.PlaylistsSortMode = Sidebar.PlaylistsSortMode;
+        };
+        Settings.ViewStateLoaded += (_, _) =>
+        {
+            adoptingPlaylistsSort = true;
+            try { Sidebar.PlaylistsSortMode = Settings.PlaylistsSortMode; }
+            finally { adoptingPlaylistsSort = false; }
+        };
 
         _foldersVm = new LibraryFoldersViewModel(library, Player, persistence, Sidebar);
+        _genresVm = new GenresViewModel(library, Player);
+        _genresVm.GenreOpened += (_, genre) => OpenGenre(genre);
+        // Discord 12-17: Rename… / Merge Into… / Undo on a genre (rules in Settings, no tag write).
+        _genreRuleActions = new GenreRuleActions(Settings, library, Player) { ShowDialog = Noctis.Views.GenreRuleDialog.ShowAsync };
+        _genresVm.RuleActions = _genreRuleActions;
+        // Genres sort and layout (wall / list): mirrored into the top bar's corner icons and
+        // saved like the Artists page's; the saved choice is adopted once settings load.
+        var adoptingGenreView = false;
+        _genresVm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(GenresViewModel.SortMode))
+            {
+                TopBar.GenreSortMode = _genresVm.SortMode;
+                TopBar.GenreSortLabel = _genresVm.SortLabel;
+                if (!adoptingGenreView) Settings.GenreSortMode = _genresVm.SortMode;
+            }
+            else if (e.PropertyName == nameof(GenresViewModel.SortAscending))
+            {
+                TopBar.GenreSortAscending = _genresVm.SortAscending;
+                if (!adoptingGenreView) Settings.GenreSortAscending = _genresVm.SortAscending;
+            }
+            else if (e.PropertyName == nameof(GenresViewModel.ViewMode))
+            {
+                TopBar.IsGenreListView = _genresVm.IsListView;
+                if (!adoptingGenreView) Settings.GenreViewMode = _genresVm.ViewMode;
+            }
+        };
+        Settings.ViewStateLoaded += (_, _) =>
+        {
+            adoptingGenreView = true;
+            try
+            {
+                _genresVm.SortMode = Settings.GenreSortMode;
+                _genresVm.SortAscending = Settings.GenreSortAscending;
+                _genresVm.ViewMode = Settings.GenreViewMode;
+            }
+            finally { adoptingGenreView = false; }
+        };
         _inboxVm = new InboxViewModel(library, Player, Sidebar);
         // The Inbox entry follows Settings › Library › Inbox for New Music (and stays while
         // songs still wait in it). Leaving it shown on a page that no longer has an entry
@@ -618,6 +1036,7 @@ public partial class MainWindowViewModel : ViewModelBase
         void SyncVisualizerSection()
         {
             TopBar.AlbumCarouselAvailable = Settings.AlbumCarouselEnabled;
+            TopBar.ShowStarRatings = Settings.ShowStarRatings;
             Sidebar.SetVisualizerSectionVisible(Settings.VisualizerEnabled);
             if (ReferenceEquals(CurrentView, _visualizerVm) && !Settings.VisualizerEnabled)
                 Navigate("home");
@@ -630,9 +1049,36 @@ public partial class MainWindowViewModel : ViewModelBase
                 Dispatcher.UIThread.Post(SyncVisualizerSection);
             else if (e.PropertyName == nameof(SettingsViewModel.AlbumCarouselEnabled))
                 TopBar.AlbumCarouselAvailable = Settings.AlbumCarouselEnabled;
+            else if (e.PropertyName == nameof(SettingsViewModel.ShowStarRatings))
+                TopBar.ShowStarRatings = Settings.ShowStarRatings;
             else if (e.PropertyName == nameof(SettingsViewModel.PlaylistShowSideRail) && CurrentView is PlaylistViewModel openPlaylist)
                 openPlaylist.ShowSideRail = Settings.PlaylistShowSideRail;
         };
+        // Settings › General › Sidebar (Discord 11-24, sina): where new playlists and folders go,
+        // and whether a folder goes when its last playlist leaves. Plain flags the sidebar reads.
+        void SyncPlaylistFolderSettings()
+        {
+            Sidebar.NewPlaylistsAtTop = Settings.NewPlaylistsAtTop;
+            Sidebar.RemoveEmptyFolders = Settings.RemoveEmptyPlaylistFolders;
+        }
+        SyncPlaylistFolderSettings();
+        Settings.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(SettingsViewModel.NewPlaylistsAtTop) or nameof(SettingsViewModel.RemoveEmptyPlaylistFolders))
+                SyncPlaylistFolderSettings();
+        };
+        // Settings › General › Sidebar (GitHub #199): the pages the user hid and their order.
+        // A hidden page is only off the rail: Navigate still opens it from shortcuts and links.
+        void SyncSidebarLayout() => Sidebar.ApplyUserLayout(Settings.SidebarPageOrderKeys, Settings.SidebarHiddenPageKeys);
+        Settings.SidebarLayoutChanged += (_, _) =>
+        {
+            if (Dispatcher.UIThread.CheckAccess()) SyncSidebarLayout();
+            else Dispatcher.UIThread.Post(SyncSidebarLayout);
+        };
+        Sidebar.PageAvailabilityChanged += (key, present) => Settings.SetSidebarPageAvailable(key, present);
+        foreach (var pageKey in SidebarViewModel.DefaultPageOrder)
+            Settings.SetSidebarPageAvailable(pageKey, Sidebar.IsPagePresent(pageKey));
+        if (Settings.IsSettingsLoaded) SyncSidebarLayout();
         // Folders sort (GitHub #89): mirror into the top bar and persist, adopting the
         // saved choice once settings load — same shape as the Artists sort above.
         var adoptingFoldersSort = false;
@@ -670,7 +1116,7 @@ public partial class MainWindowViewModel : ViewModelBase
         _coveredRefreshTimer.Tick += (_, _) =>
         {
             _coveredRefreshTimer.Stop();
-            if (IsSettingsModalOpen) RefreshCoveredSection();
+            if (IsSettingsModalOpen) UiStallWatchdog.Time("CoveredRefresh", RefreshCoveredSection);
         };
         _library.LibraryUpdated += (_, _) => Dispatcher.UIThread.Post(() =>
         {
@@ -692,9 +1138,17 @@ public partial class MainWindowViewModel : ViewModelBase
             });
         };
         _favoritesVm = new FavoritesViewModel(Player, library, persistence, Sidebar, Settings);
+        // GitHub #318: the favorite artists show on Favorites too.
+        _favoritesVm.SetFavoriteArtists(_artistsVm, artistImageService);
         _queueVm = new QueueViewModel(Player);
         _lyricsVm = new LyricsViewModel(Player, lrcLib, netEase, metadata, persistence, library);
         _lyricsVm.PluginLyricsSources = () => Plugins.LyricsProviders;
+        LyricsBackground = new LyricsBackgroundViewModel(_lyricsVm, Player, Settings);
+        // GitHub #194: plain lyrics → the bulk lookup over the same sources, saving synced finds only.
+        // GitHub #326: "To word-synced" also looks up line-synced lyrics (Upgrade), saving only a richer find.
+        if (App.Services?.GetService<Services.Lyrics.ILyricsBulkService>() is { } lyricsBulk)
+            _lyricsVm.UpgradePlainLyrics = async (track, ct) =>
+                (await lyricsBulk.FetchAsync(new[] { track }, UpgradeOnOpenOptions(Player.LyricsUpgradeLineSynced), null, ct)).Synced > 0;
         // Musixmatch, lrc.red, Unison, Kugou and YouTube Music (issue #113): searched when switched
         // on in Settings, and always offered by the lyrics page's Choose Source dialog.
         if (App.Services?.GetService<IMusixmatchService>() is { } musixmatch
@@ -703,18 +1157,34 @@ public partial class MainWindowViewModel : ViewModelBase
             && App.Services.GetService<ILrcRedLyricsService>() is { } lrcRed
             && App.Services.GetService<IUnisonLyricsService>() is { } unison)
         {
-            _lyricsVm.ExtraLyricsSources = Services.Lyrics.OnlineLyricsSource.BuiltIns(musixmatch, kugou, youTubeMusic, lrcRed, unison);
+            _lyricsVm.ExtraLyricsSources = Services.Lyrics.OnlineLyricsSource.BuiltIns(musixmatch, kugou, youTubeMusic, lrcRed, unison,
+                App.Services.GetService<ILrcMuxLyricsService>(), App.Services.GetService<IGeniusLyricsService>());
             // "Word-sync with lrc.red's model" on the lyrics page and in Search Lyrics.
             _lyricsVm.LrcRed = lrcRed;
         }
         _lyricsVm.ShowLyricsSearchDialog = MetadataHelper.OpenLyricsSearchDialog;
+        // GitHub #212: Add Lyrics / Edit Lyrics, and the page shows the saved lyrics at once.
+        _lyricsVm.OpenLyricsEditor = track => MetadataHelper.OpenLyricsEditor(track, () => _lyricsVm.OnLyricsEdited(track));
+        _lyricsVm.OpenLyricsStudio = async track =>
+        {
+            await MetadataHelper.OpenLyricsStudio(new[] { track });
+            _lyricsVm.OnLyricsEdited(track); // what the Studio saved shows at once
+        };
+        Player.SetEditLyricsAction(() => _ = _lyricsVm.EditLyricsCommand.ExecuteAsync(null));
         // Lyrics saved inside audio files (GitHub #135) wait until the song is not playing.
         _lyricsVm.TagWriter = App.Services?.GetService<IDeferredTagWriter>();
         // Lyrics offset nudges (Ctrl+wheel, GitHub #102) confirm in the notice pill, which
         // shows over both the lyrics page and the side panel.
         _lyricsVm.ShowNotice = text => TransientStatus.Show(nameof(PluginNotice), v => PluginNotice = v, text);
-        _statisticsVm = new StatisticsViewModel(library, playHistory);
-        // Top Artists / Albums rows open their pages, as on Home.
+        _statisticsVm = new StatisticsViewModel(library, playHistory, settings: Settings,
+            lastFmStats: App.Services?.GetService<LastFmStatsService>());
+        // Top Playlists names and covers as they are now.
+        _statisticsVm.PlaylistSource = () => Sidebar.Playlists.ToArray();
+        // GitHub #222: with Last.fm as the source, rows the library has open their pages.
+        _statisticsVm.ArtistOpened += (_, name) => OpenArtistDiscography(name);
+        _statisticsVm.AlbumOpened += (_, album) => OpenAlbumDetail(album);
+        // GitHub #281: a Formats row or Lossy songs lists its songs.
+        _statisticsVm.SongListOpened += (_, e) => OpenFormatSongs(e.Scope, e.Count);
         _statisticsVm.BackRequested += (_, _) =>
         {
             // Restore the pre-stats view from history, then reopen the Settings modal
@@ -725,12 +1195,22 @@ public partial class MainWindowViewModel : ViewModelBase
             // dark backdrop covers it. History restore (not Navigate(_currentSectionKey))
             // brings back non-section views too: from the lyrics page, Navigate landed
             // on the underlying section instead.
+            _statisticsBackToSettings = false;
             if (_navigationHistory.Count > 0)
                 GoBackInHistory();
             else
                 Navigate(_currentSectionKey);
             SkipNextSettingsOpenAnimation = true;
             OpenSettings();
+        };
+        Settings.OpenRecapRequested += async (_, _) =>
+        {
+            // The story is its own pop-up: Settings goes first, then the story opens (this year).
+            // It waits for Settings to fade out: the story's blurred backdrop is a picture of the
+            // window, and opened at once it showed the Settings sheet behind it (seen live 12-19).
+            CloseSettings();
+            await Task.Delay(SettingsFadeBeforeStoryMs);
+            _statisticsVm.OpenRecapCommand.Execute(null);
         };
         Settings.OpenStatisticsRequested += (_, _) =>
         {
@@ -739,7 +1219,15 @@ public partial class MainWindowViewModel : ViewModelBase
             Navigate("statistics");
             // Repurpose the sidebar Back arrow to return to Settings. Using the standard
             // back-button path also hides the redundant "Statistics" page title.
-            TopBar.ShowBackButton("Back", _statisticsVm.GoBackCommand);
+            _statisticsBackToSettings = true;
+            RefreshBackButton();
+            CloseSettings();
+        };
+        // GitHub #281 from Settings › Statistics › Library: a Formats chip lists its songs, as the
+        // page's row does; the list comes in under the closing sheet.
+        Settings.OpenFormatSongsRequested += (_, e) =>
+        {
+            OpenFormatSongs(e.Scope, e.Count);
             CloseSettings();
         };
         _coverFlowVm = new CoverFlowViewModel(Player);
@@ -763,13 +1251,23 @@ public partial class MainWindowViewModel : ViewModelBase
         // Wire up playlist access for playback bar
         Player.SetSidebar(Sidebar);
 
+        // "Playing from …" link and the island title's "where it plays from" (Discord 11-24, sina)
+        Player.SetOpenPlaySourceAction(OpenPlaySource);
+
         // Wire up "View Artist" from lyrics view
         _lyricsVm.SetViewArtistAction(ViewArtistFromLyrics);
         _lyricsVm.SetViewAlbumAction(track => OnViewAlbumFromTrack(this, track));
+        _lyricsVm.SetOpenGenreAction(OpenGenre);
+        _lyricsVm.AutoReturnToCurrentLine = Settings.LyricsAutoReturnToLine;
 
         // Wire up search
         TopBar.SearchTextChanged += OnSearchTextChanged;
         TopBar.HomeSearchRedirectRequested += OnHomeSearchRedirectRequested;
+        TopBar.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(TopBarViewModel.LyricsSearchMode))
+                _songsVm.LyricsSearchMode = TopBar.LyricsSearchMode;
+        };
 
         // Wire up album detail navigation from albums view
         _albumsVm.AlbumOpened += OnAlbumOpened;
@@ -784,6 +1282,8 @@ public partial class MainWindowViewModel : ViewModelBase
 
         // Wire up album detail navigation from home view
         _homeVm.AlbumOpened += OnHomeAlbumOpened;
+        // Home's Favorites card (Home design E) opens the Favorites page.
+        _homeVm.FavoritesOpened += (_, _) => Navigate("favorites");
 
         // Wire up artist → album navigation
         _artistsVm.ArtistOpened += OnArtistOpened;
@@ -812,6 +1312,7 @@ public partial class MainWindowViewModel : ViewModelBase
         // Wire up View Artist action on ViewModels that display artist names
         _homeVm.SetViewArtistAction(ViewArtistByName);
         _songsVm.SetViewArtistAction(ViewArtistByName);
+        _songsVm.SetOpenGenreAction(OpenGenre);
         _favoritesVm.SetViewArtistAction(ViewArtistByName);
         _foldersVm.SetViewArtistAction(ViewArtistByName);
         Player.SetViewArtistAction(ViewArtistByName);
@@ -830,18 +1331,49 @@ public partial class MainWindowViewModel : ViewModelBase
             else if (e.PropertyName == nameof(CoverFlowViewModel.Layout))
             {
                 Settings.CoverFlowLayoutMode = _coverFlowVm.Layout;
-                TopBar.CoverFlowLayoutLabel = _coverFlowVm.LayoutLabel;
+                TopBar.CoverFlowLayoutName = _coverFlowVm.Layout.ToString();
             }
         };
-        TopBar.CoverFlowLayoutLabel = _coverFlowVm.LayoutLabel;
+        TopBar.CoverFlowLayoutName = _coverFlowVm.Layout.ToString();
+
+        // 12-17: Cover Flow shows the queue (Up Next) or the library's albums, two-way with the
+        // setting like the layout; the View menu's Show row writes it, the title says it.
+        _coverFlowVm.SetAlbumsProvider(() => !_albumsVm.IsPageFiltered && _albumsVm.CarouselAlbums.Count > 0
+            ? _albumsVm.CarouselAlbums
+            : _library.Albums);
+        _coverFlowVm.SetOpenAlbumAction(album => OpenAlbumDetail(album));
+        _coverFlowVm.Source = Settings.CoverFlowSourceMode;
+        TopBar.CoverFlowSourceName = _coverFlowVm.Source.ToString();
+        TopBar.SetCoverFlowSourceCommand = _coverFlowVm.SetSourceCommand;
+        _coverFlowVm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != nameof(CoverFlowViewModel.Source)) return;
+            Settings.CoverFlowSourceMode = _coverFlowVm.Source;
+            TopBar.CoverFlowSourceName = _coverFlowVm.Source.ToString();
+            if (_isCoverFlowMode) RefreshBackButton(); // the title names what it shows
+        };
+        _albumsVm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(LibraryAlbumsViewModel.CarouselAlbums))
+                _coverFlowVm.OnAlbumsChanged();
+        };
+
         Settings.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(SettingsViewModel.CoverFlowLayout))
                 _coverFlowVm.Layout = Settings.CoverFlowLayoutMode;
+            else if (e.PropertyName == nameof(SettingsViewModel.CoverFlowSource))
+                _coverFlowVm.Source = Settings.CoverFlowSourceMode;
+            else if (e.PropertyName == nameof(SettingsViewModel.LyricsAutoReturnToLine))
+                _lyricsVm.AutoReturnToCurrentLine = Settings.LyricsAutoReturnToLine;
             else if (e.PropertyName is nameof(SettingsViewModel.AlbumPageTintWholeWindow)
                      or nameof(SettingsViewModel.AlbumPageTintEnabled))
                 UpdateWindowTint();
+            else
+                OnLyricsPanelSettingChanged(e.PropertyName);
         };
+        LyricsPanelWidth = LyricsPanelMetrics.Clamp(Settings.LyricsPanelWidth);
+        if (Settings.LyricsPanelDocked) IsLyricsPanelOpen = Settings.LyricsPanelOpen;
 
         // Forward Player.HasContent changes to IsPlaybackBarVisible
         // and close lyrics panel when playback ends
@@ -856,17 +1388,22 @@ public partial class MainWindowViewModel : ViewModelBase
                 OnPropertyChanged(nameof(IsIdleIslandVisible));
             }
             if (e.PropertyName == nameof(PlayerViewModel.CurrentTrack) && Player.CurrentTrack == null)
-                IsLyricsPanelOpen = false;
+                CloseFloatingLyricsPanel();
+            // A kept-open panel steps aside for the queue drawer and while nothing is loaded.
+            if (e.PropertyName is nameof(PlayerViewModel.CurrentTrack) or nameof(PlayerViewModel.IsQueuePopupOpen))
+                NotifyLyricsPanelState();
         };
 
         // Wire up Discord RPC and Last.fm integrations
         Player.TrackStarted += OnTrackStartedForIntegrations;
+        Player.TrackRestarted += OnTrackRestartedForIntegrations;
         Player.PropertyChanged += OnPlayerPropertyChangedForIntegrations;
         Player.Seeked += OnPlayerSeekedForIntegrations;
 
         // A loon reconnect rotates the clientId and invalidates the artwork URL Discord
         // is currently holding, so re-publish the presence with a fresh, valid URL.
         _loon.Reconnected += OnLoonReconnected;
+        _discord.Connected += OnDiscordConnected;
 
         // And on the way down, drop the cached key: it belongs to a clientId that is gone,
         // so re-publishing it would point Discord at a URL that now 404s.
@@ -882,6 +1419,11 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         // Load settings
         await Settings.LoadAsync();
+        // GitHub #279: the Wishlist's sidebar entry shows while it holds a release; its small
+        // file is read off the UI thread while the library loads.
+        var wishlistLoad = Task.Run(() => App.Services?.GetService<WishlistService>());
+        // GitHub #197: plays left waiting last time (offline, signed out) go out once loading settles.
+        _scrobbleQueue.FlushSoon(TimeSpan.FromSeconds(15));
 
         // Warm the play-history log off the UI thread. Every consumer (Home, Statistics,
         // Settings, Wrap) reads it from the UI thread, and the first read otherwise
@@ -891,6 +1433,18 @@ public partial class MainWindowViewModel : ViewModelBase
         // Load persisted library
         await _library.LoadAsync();
         Services.StartupTrace.Mark("library-loaded");
+        // Songs of a whole drive stored without its root got their full path and id (the library
+        // moved its playlists, queue and links): the play log follows, saved, before the note goes.
+        if (_library.HealedTrackIds is { Count: > 0 } healed)
+        {
+            try
+            {
+                _playHistory.RemapTrackIds(healed);
+                await _playHistory.FlushAsync();
+                await _library.ForgetHealedTrackIdsAsync();
+            }
+            catch (Exception ex) { DebugLog.Write("Library", $"drive root heal: play log not moved: {ex.Message}"); }
+        }
 
         // Don't refresh every content ViewModel up front — Navigate() below
         // refreshes the destination page on its own, and the rest can warm
@@ -945,6 +1499,7 @@ public partial class MainWindowViewModel : ViewModelBase
         // Begin continuous folder watching now that settings + library are loaded.
         try { App.Services?.GetService<ILibraryWatcherService>()?.Refresh(); }
         catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Watcher start failed: {ex.Message}"); }
+        StartDriveCheck();
 
         // Freeze finished years now rather than waiting for someone to open Wrap. The
         // play log caps at 10,000 events; a user who opens Wrap for the first time months
@@ -964,6 +1519,37 @@ public partial class MainWindowViewModel : ViewModelBase
                 Debug.WriteLine($"[MainWindowVM] Wrap archive failed: {ex.Message}");
             }
         });
+        // Once: counts a sync with another computer left below the plays in the log (a song played
+        // on both computers between two syncs counted one play before 12-13) are raised to them.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await PlayCountRepair.RunOnceAsync(_library, _playHistory, _persistence,
+                    action => Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action).GetTask());
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write("PlayCountRepair", $"failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
+        // Plays removed in Statistics › Play History, or removed / added by a sync with another
+        // computer, change the saved Wrap of a finished year: rebuild what they touch from the log.
+        _playHistory.PlaysChanged -= OnPlaysChangedForWrap;
+        _playHistory.PlaysChanged += OnPlaysChangedForWrap;
+        // ...and a saved day (one the capped log had trimmed part of) takes the removed plays out.
+        _playHistory.PlaysLeft -= OnPlaysLeftForWrap;
+        _playHistory.PlaysLeft += OnPlaysLeftForWrap;
+        // The capped log trimming its oldest plays: their days are saved first, so the weeks
+        // (and every other period) the log no longer holds still open in Wrap.
+        _playHistory.PlaysTrimmed -= OnPlaysTrimmedForWrap;
+        _playHistory.PlaysTrimmed += OnPlaysTrimmedForWrap;
+
+        // GitHub #160/#182: "Keep play counts in sync" — every startup, after a short delay.
+        _ = Settings.SyncPlayCountsOnStartupAsync();
+
+        // GitHub #323: automatic backups, a while after start-up and then hourly, at low priority.
+        _ = Settings.RunAutomaticBackupsAsync();
 
         // What an auto-update did at launch ("Updated to X.") and a queued install's Ready state.
         Settings.RestoreAutoUpdateState();
@@ -1004,6 +1590,8 @@ public partial class MainWindowViewModel : ViewModelBase
         // here — SettingsViewModel connects/disconnects it with the Discord
         // presence toggle, so the remote channel only exists while it's needed.
 
+        if (await wishlistLoad is { } wishlist) Sidebar.AttachWishlist(wishlist);
+
         // Navigate to the user's preferred default page
         var defaultKey = Settings.GetDefaultPageKey();
         Navigate(defaultKey);
@@ -1041,7 +1629,52 @@ public partial class MainWindowViewModel : ViewModelBase
         // hand them back once everything has gone quiet (see MemoryTrim). While music
         // plays the trim must not block: a forced compacting GC stalls the render thread.
         Services.MemoryTrim.IsAudioPlaying = () => Player.IsPlaying;
+        // GC latency follows playback (background-only gen2 while music plays), and a
+        // compacting trim skipped while playing runs once it stops (see SetAudioPlaying).
+        Services.MemoryTrim.SetAudioPlaying(Player.IsPlaying);
+        Player.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(PlayerViewModel.State))
+                Services.MemoryTrim.SetAudioPlaying(Player.IsPlaying);
+        };
+        // One session-log line per gen2 collection while music plays (reason, memory load,
+        // fragmentation before, pause): what sets off the blocking gen2s behind audio cut-offs.
+        Services.GcWatch.SetPlaying(Player.IsPlaying);
+        Player.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(PlayerViewModel.State))
+                Services.GcWatch.SetPlaying(Player.IsPlaying);
+        };
         Services.MemoryTrim.RequestAfterIdle("startup");
+
+        // Per-song covers stored once per picture: songs sharing a picture share its file
+        // (SharedTrackCovers), and so do albums with the same cover (12-13). Two minutes in, at
+        // background priority, a pause between files, one folder after the other.
+        var trackCovers = Path.GetDirectoryName(_persistence.GetTrackArtworkPath(Guid.Empty));
+        var albumCovers = Path.GetDirectoryName(_persistence.GetArtworkPath(Guid.Empty));
+        if (!string.IsNullOrEmpty(trackCovers) && !string.IsNullOrEmpty(albumCovers))
+        {
+            var coverFolders = new[] { trackCovers, albumCovers };
+            void ShareCovers() =>
+                Services.SharedTrackCovers.StartInBackground(coverFolders, TimeSpan.Zero, TimeSpan.FromMilliseconds(15),
+                    (folder, result, error) => Services.DebugLog.Write("Artwork", error != null
+                        ? $"shared covers: stopped ({error.Message})"
+                        : $"shared covers: {result!.Relinked} of {result.Files} {(folder == trackCovers ? "song" : "album")} covers now share a file, " +
+                          $"{result.BytesFreed / 1048576} MB freed, {result.Skipped} left as they were, " +
+                          $"{result.LeftoversRemoved} unfinished links removed, {result.Elapsed.TotalSeconds:F1} s"));
+            // First, once per cache: covers written before the cache kept them as JPEG
+            // (CoverCacheMigration); the sharing pass then sees the files as they stay.
+            Services.CoverCacheMigration.StartInBackground(coverFolders, TimeSpan.FromMinutes(2), TimeSpan.FromMilliseconds(15),
+                (folder, result, error) =>
+                {
+                    if (error != null) Services.DebugLog.Write("Artwork", $"cover cache: stopped ({error.Message})");
+                    else if (result is { AlreadyComplete: false, Files: > 0 })
+                        Services.DebugLog.Write("Artwork",
+                            $"cover cache: {result.Converted + result.Linked} of {result.Files} {(folder == trackCovers ? "song" : "album")} covers now kept as JPEG " +
+                            $"({result.BytesBefore / 1048576} MB -> {result.BytesAfter / 1048576} MB), {result.KeptAsCame} kept as they came, {result.Elapsed.TotalSeconds:F1} s");
+                },
+                ShareCovers);
+        }
 
         // Refresh non-visible content VMs so their data is ready when navigated to.
         // These are data-only refreshes (no visual tree work), so they're cheap.
@@ -1056,8 +1689,10 @@ public partial class MainWindowViewModel : ViewModelBase
         var allNavItems = Sidebar.NavItems
             .Concat(Sidebar.FavoritesItems)
             .Concat(Sidebar.PlaylistItems);
-        Sidebar.SelectedNavItem = allNavItems.FirstOrDefault(n => n.Key == defaultKey)
-                                  ?? Sidebar.NavItems[0];
+        // A start page without a sidebar row (hidden, GitHub #199) keeps the rail unselected:
+        // falling back to the first row would navigate away from the page just opened.
+        if (allNavItems.FirstOrDefault(n => n.Key == defaultKey) is { } startItem)
+            Sidebar.SelectedNavItem = startItem;
 
         // Play any files this launch was asked to open ("Open with Noctis"),
         // now that the window and player are up. Background priority so first
@@ -1109,7 +1744,7 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             var tracks = await ResolveExternalTracksAsync(paths);
             if (tracks.Count == 0) return;
-            Player.ReplaceQueueAndPlay(tracks, 0);
+            Player.PlayAll(tracks);
         }
         catch (Exception ex)
         {
@@ -1121,18 +1756,25 @@ public partial class MainWindowViewModel : ViewModelBase
     /// GitHub #71: with Settings → Library → "Import dropped files" off, a drop plays or
     /// queues the files from where they are — nothing is moved into Noctis Imports and
     /// the library is left alone. Folders expand to their audio files in name order.
-    /// Empty player: the drop replaces the queue and starts; otherwise it appends.
+    /// Empty player: the drop replaces the queue and starts; otherwise it appends, or with
+    /// <paramref name="insertAt"/> (GitHub #189: dropped onto the queue list) goes into Up Next
+    /// there, with no toast: the open list shows where they went.
     /// </summary>
-    public async Task QueueExternalMediaAsync(IReadOnlyList<string> paths)
+    public async Task QueueExternalMediaAsync(IReadOnlyList<string> paths, int? insertAt = null)
     {
         try
         {
+            // Reading the files takes a moment, and a song may start (leaving Up Next) or the
+            // queue change meanwhile: insert before the song the drop was above, not at an index.
+            var before = insertAt is { } at && at >= 0 && at < Player.UpNext.Count ? Player.UpNext[at] : null;
             var files = await Task.Run(() => DroppedFilesService.ExpandAudioFiles(paths));
             if (files.Count == 0) return;
             var tracks = await ResolveExternalTracksAsync(files);
             if (tracks.Count == 0) return;
             if (DropStartsPlayback)
-                Player.ReplaceQueueAndPlay(tracks, 0);
+                Player.PlayAll(tracks);
+            else if (insertAt is { } requested)
+                Player.InsertIntoQueue(QueueDropIndex(Player.UpNext, before, requested), tracks, announce: false);
             else
                 Player.AddRangeToQueue(tracks);
         }
@@ -1140,6 +1782,25 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             Debug.WriteLine($"[MainWindowVM] QueueExternalMedia failed: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// GitHub #189: where a queue drop lands once its files are read: before the song it was
+    /// dropped above (<paramref name="before"/>, null for the end), wherever that song is now;
+    /// <paramref name="requested"/> (clamped) when it has left Up Next. A song queued twice
+    /// is the copy nearest the requested row.
+    /// </summary>
+    internal static int QueueDropIndex(IList<Track> upNext, Track? before, int requested)
+    {
+        if (before == null) return requested <= 0 ? 0 : upNext.Count;
+        var found = -1;
+        for (var i = 0; i < upNext.Count; i++)
+        {
+            if (ReferenceEquals(upNext[i], before)
+                && (found < 0 || Math.Abs(i - requested) < Math.Abs(found - requested)))
+                found = i;
+        }
+        return found >= 0 ? found : Math.Clamp(requested, 0, upNext.Count);
     }
 
     /// <summary>Library entries by path where known (play counts / ratings attach), else a
@@ -1177,13 +1838,65 @@ public partial class MainWindowViewModel : ViewModelBase
     /// <summary>
     /// Saves all application state before shutdown.
     /// </summary>
+    /// <summary>
+    /// Starts the exit pause (with the user's play/pause fade) at once. GitHub #243: the exit
+    /// paths call this before any slow work (the window teardown, the background-work stops in
+    /// App's shutdown handler, the saves below), which used to run first while the music played
+    /// on for seconds. Safe to call more than once: a paused player is left alone.
+    /// </summary>
+    public void SilencePlaybackForExit()
+    {
+        try { Player.PauseForShutdown(); }
+        catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Shutdown pause failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Discord (jfoifs): music folders on an SD card, USB drive or share that come and go. With
+    /// Hide Songs on Disconnected Drives on, their songs leave the lists while away; with it or
+    /// Watch Folders on, a folder back is watched again and scanned on its own.
+    /// </summary>
+    private void StartDriveCheck()
+    {
+        try
+        {
+            var watcher = App.Services?.GetService<ILibraryWatcherService>();
+            _offlineFolders = new OfflineFoldersCoordinator(_library, () => Settings.GetSettings(),
+                () => watcher?.Refresh(),
+                (lost, returned) => Dispatcher.UIThread.Post(() => Player.MarkFolderAvailability(lost, returned)));
+            if (watcher != null) watcher.WatchFailed += (_, _) => _offlineFolders?.Nudge();
+            Settings.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName is nameof(SettingsViewModel.HideSongsOnDisconnectedDrives)
+                    or nameof(SettingsViewModel.WatchFoldersEnabled))
+                    _ = _offlineFolders?.SettingsChangedAsync();
+            };
+            Settings.MusicFoldersChanged += (_, _) => _ = _offlineFolders?.SettingsChangedAsync();
+            _ = _offlineFolders.StartAsync();
+        }
+        catch (Exception ex) { DebugLog.Write("Drives", $"drive check start failed: {ex.Message}"); }
+    }
+
+    /// <summary>Windows told of volumes arriving or leaving (their drive roots, e.g. "E:\").</summary>
+    public void NotifyVolumesChanged(IReadOnlyCollection<string> volumes) => _offlineFolders?.Nudge(volumes);
+
     public async Task ShutdownAsync()
     {
+        try { _offlineFolders?.Dispose(); } catch { /* best-effort */ }
         // Silence playback first. The saves below run for seconds after the window
         // is already gone, and nothing else stops the audio engine before process
         // exit — so the track audibly kept playing after the app "closed".
-        try { Player.PauseForShutdown(); }
-        catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Shutdown pause failed: {ex.Message}"); }
+        SilencePlaybackForExit();
+
+        // The playing song's scrobble before anything else: TryScrobblePreviousTrack writes the
+        // play to pending_scrobbles.json at once (ScrobbleQueue.Add), before its send starts, so
+        // a send or a step below cut off by App's 4 s exit deadline still leaves it for the next
+        // start. It used to wait behind the server stop and the scan checkpoint (2 + 5 s), and
+        // behind Plugins.UnloadAll, so plugins' OnTrackScrobbled never heard the last song.
+        // FlushPendingScrobblesAsync below still waits for the send. A counted listen is marked
+        // in the queue snapshot below, so resuming the song at the next start doesn't count it again.
+        var listening = _scrobbleTrack;
+        if (TryScrobblePreviousTrack() && listening != null && listening.Id == Player.CurrentTrack?.Id)
+            Player.CurrentListenScrobbled = true;
 
         // The small user-state saves go first. App abandons this method after
         // ShutdownSaveDeadline (4 s), and the server stop, scan checkpoint and scrobble
@@ -1219,11 +1932,15 @@ public partial class MainWindowViewModel : ViewModelBase
         try { await _library.PauseActiveScanForShutdownAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Scan checkpoint failed: {ex.Message}"); }
 
-        // Scrobble the currently playing track before shutdown, and actually wait for it
-        // to leave the machine — the posts are started fire-and-forget, so without the
-        // flush below they were killed with the process every single time.
-        TryScrobblePreviousTrack();
+        // Wait for the last song's scrobble (queued at the top) to leave the machine: the
+        // posts are started fire-and-forget, so without this they were killed with the
+        // process every single time.
         await FlushPendingScrobblesAsync();
+
+        // Edit Info saves still writing behind their closed windows finish first (the
+        // library save at their end included).
+        try { await MetadataSaveQueue.WhenAllSavedAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Edit Info save flush failed: {ex.Message}"); }
 
         // Ratings/lyrics waiting for the quiet period (or for the playing file) go to disk now.
         try
@@ -1247,6 +1964,11 @@ public partial class MainWindowViewModel : ViewModelBase
         catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Discord disconnect failed: {ex.Message}"); }
         _loon.Dispose();
     }
+
+    /// <summary>Shows <paramref name="text"/> in the notice pill (as plugin notices and the
+    /// missing-songs notice), clearing itself after <paramref name="duration"/>.</summary>
+    internal void ShowNotice(string text, TimeSpan? duration = null) =>
+        TransientStatus.Show(nameof(PluginNotice), v => PluginNotice = v, text, duration ?? TimeSpan.FromSeconds(4));
 
     /// <summary>
     /// Imports files/folders dropped onto the app window.
@@ -1282,6 +2004,7 @@ public partial class MainWindowViewModel : ViewModelBase
             // Maps each original file path to its final imported path (managed-root copy
             // or as-is), so we can resolve a folder's tracks after import.
             var originalToFinal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            IReadOnlyDictionary<string, string> skippedKnown = new Dictionary<string, string>();
 
             foreach (var rawPath in input)
             {
@@ -1387,10 +2110,14 @@ public partial class MainWindowViewModel : ViewModelBase
                 var importTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var beforeCount = _library.Tracks.Count;
                 var copyProcessed = 0;
+                // Skip songs you already have: decided before anything is moved, so a file left
+                // out stays where it was.
+                skippedKnown = await _library.FindSongsYouHaveAsync(files.ToList(), ct);
                 foreach (var file in files)
                 {
                     ct.ThrowIfCancellationRequested();
                     DropImportStatus = Loc.T("Main.DropImportingFiles", ++copyProcessed, files.Count);
+                    if (skippedKnown.ContainsKey(file)) continue;
 
                     // Files already inside configured library roots can be imported as-is.
                     if (libraryRoots.Any(root => IsPathUnderRoot(file, root)))
@@ -1444,6 +2171,9 @@ public partial class MainWindowViewModel : ViewModelBase
             // the album grid keeps its placeholder until the next launch.
             if (await BackfillDroppedFolderArtAsync(originalToFinal, ct))
                 _library.NotifyMetadataChanged();
+            // A file Skip songs you already have left out stands for the copy it stayed out for:
+            // a playlist (or a folder's playlist) gets that copy at the file's place.
+            MapSkippedToKeptCopies(originalToFinal, skippedKnown);
 
             RefreshViewsAfterDropImport();
 
@@ -1460,7 +2190,12 @@ public partial class MainWindowViewModel : ViewModelBase
                 var destFolder = Path.GetFileName(Path.GetDirectoryName(moved[0].Value));
                 DropImportStatus = moved.Count == 1
                     ? Loc.T("Main.DropMovedOne", destFolder ?? string.Empty)
-                    : Loc.T("Main.DropMovedMany", moved.Count, destFolder ?? string.Empty);
+                    : Loc.Plural("Main.DropMovedMany", moved.Count, destFolder ?? string.Empty);
+                try { await Task.Delay(2500, ct); } catch (OperationCanceledException) { }
+            }
+            if (skippedKnown.Count > 0)
+            {
+                DropImportStatus = SettingsViewModel.SkippedKnownSongsText(skippedKnown.Count);
                 try { await Task.Delay(2500, ct); } catch (OperationCanceledException) { }
             }
 
@@ -1581,6 +2316,24 @@ public partial class MainWindowViewModel : ViewModelBase
             : Loc.T("Main.DropAddedToPlaylistMany", r.Added, name);
     }
 
+    /// <summary>Points each file Skip songs you already have left out at the copy it stayed out for,
+    /// at that copy's final place when it came in with the same drop (moved into Imports).</summary>
+    internal static void MapSkippedToKeptCopies(IDictionary<string, string> originalToFinal,
+        IReadOnlyDictionary<string, string> skipped)
+    {
+        foreach (var (file, kept) in skipped)
+            originalToFinal[file] = originalToFinal.TryGetValue(kept, out var final) ? final : kept;
+    }
+
+    /// <summary>What the pill says after an in-place drop: what happened, then how many files Skip
+    /// songs you already have left out.</summary>
+    internal static string DropOutcome(DroppedFilesService.Result result, Func<DroppedFilesService.Result, string> describe)
+    {
+        var skipped = result.Skipped > 0 ? SettingsViewModel.SkippedKnownSongsText(result.Skipped) : null;
+        if (result.Tracks.Count == 0) return skipped ?? Loc.T("Main.DropNoAudio");
+        return skipped == null ? describe(result) : describe(result) + " " + skipped;
+    }
+
     /// <summary>One in-place drop under the drop-import pill: progress while the files are
     /// read, then what happened (<paramref name="describe"/>, or "no audio found").</summary>
     private async Task RunInPlaceDropAsync(
@@ -1602,7 +2355,7 @@ public partial class MainWindowViewModel : ViewModelBase
             });
             var result = await run(progress);
             RefreshViewsAfterDropImport();
-            outcome = result.Tracks.Count == 0 ? Loc.T("Main.DropNoAudio") : describe(result);
+            outcome = DropOutcome(result, describe);
         }
         catch (Exception ex)
         {
@@ -1748,19 +2501,70 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
+    /// <summary>The selection bar of the page on screen (Songs, album, playlist) is up. The
+    /// "Playing Next" pill shares its lane above the island, so MainWindow lifts the pill over
+    /// the bar while this holds (12-13: the bar sat under the pill for its 2 s).</summary>
+    public bool IsSelectionBarUp => _watchedSelection?.IsBarShown == true;
+
+    private TrackSelectionState? _watchedSelection;
+
+    private void WatchSelection(ViewModelBase? page)
+    {
+        var next = (page as ITrackSelectionActions)?.Selection;
+        if (ReferenceEquals(next, _watchedSelection)) return;
+        if (_watchedSelection != null) _watchedSelection.PropertyChanged -= OnWatchedSelectionChanged;
+        _watchedSelection = next;
+        if (next != null) next.PropertyChanged += OnWatchedSelectionChanged;
+        OnPropertyChanged(nameof(IsSelectionBarUp));
+    }
+
+    private void OnWatchedSelectionChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(TrackSelectionState.IsBarShown)) OnPropertyChanged(nameof(IsSelectionBarUp));
+    }
+
     partial void OnCurrentViewChanged(ViewModelBase? oldValue, ViewModelBase newValue)
     {
+        WatchSelection(newValue);
         UpdateSectionActiveFlags();
         UpdateWindowTint();
         // Artist pages kept in history stay subscribed to LibraryUpdated; only the shown
         // one rebuilds, the rest catch up when navigated back to.
         if (oldValue is ArtistDetailViewModel leftArtistPage) leftArtistPage.IsActive = false;
+        // A Statistics format list (GitHub #281) rebuilds on library changes only while shown;
+        // Back from it recounts the rows, so they match the list after a library change.
+        if (oldValue is FormatSongsViewModel leftFormatList && !ReferenceEquals(oldValue, newValue))
+        {
+            leftFormatList.IsActive = false;
+            if (ReferenceEquals(newValue, _statisticsVm)) _statisticsVm.Refresh();
+        }
+        if (newValue is FormatSongsViewModel formatList) formatList.IsActive = true;
+        // Statistics left: a Last.fm read still running for it stops (GitHub #222).
+        if (ReferenceEquals(oldValue, _statisticsVm) && !ReferenceEquals(newValue, _statisticsVm)) _statisticsVm.OnPageLeft();
         // Settings left: its Connect a phone panel folds, so no sign-in QR stays live off screen.
         if (ReferenceEquals(oldValue, Settings) && !ReferenceEquals(newValue, Settings)) Settings.OnSettingsLeft();
-        if (newValue is ArtistDetailViewModel artistPage) artistPage.IsActive = true;
+        // Leaving the page leaves no About pop-up behind.
+        if (ArtistAboutPage != null && !ReferenceEquals(ArtistAboutPage, newValue)) ArtistAboutPage = null;
+        if (oldValue is ArtistDetailViewModel uncoveredArtist) uncoveredArtist.IsCovered = false;
+        if (newValue is ArtistDetailViewModel artistPage)
+        {
+            UpdateArtistPageCovered();
+            artistPage.IsActive = true;
+        }
         // GitHub #167: an album page fetches its animated cover only while it is on screen.
-        if (oldValue is AlbumDetailViewModel leftAlbumPage && !ReferenceEquals(oldValue, newValue)) leftAlbumPage.StopAutoFetch();
-        if (newValue is AlbumDetailViewModel albumPage) albumPage.StartAutoFetch();
+        if (oldValue is AlbumDetailViewModel leftAlbumPage && !ReferenceEquals(oldValue, newValue))
+        {
+            leftAlbumPage.StopAutoFetch();
+            // Kept in history: library changes wait until it is shown again.
+            leftAlbumPage.IsActive = false;
+        }
+        if (newValue is AlbumDetailViewModel albumPage)
+        {
+            albumPage.IsActive = true;
+            albumPage.StartAutoFetch();
+        }
+        // The pill text a page that can't filter was shown with (see OnSearchTextChanged).
+        if (newValue is not ISearchable) _unsearchablePageSearchText = TopBar?.SearchText ?? string.Empty;
 
         var enteringLyrics = ReferenceEquals(newValue, _lyricsVm);
         var leavingLyrics = ReferenceEquals(oldValue, _lyricsVm) && !enteringLyrics;
@@ -1768,7 +2572,7 @@ public partial class MainWindowViewModel : ViewModelBase
         if (enteringLyrics)
         {
             // The full-page lyrics view supersedes the side panel.
-            IsLyricsPanelOpen = false;
+            CloseFloatingLyricsPanel();
             NotifyPlaybackBarPresentationChanged();
             WireLyricsPageToPlayer();
         }
@@ -1803,6 +2607,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private void NotifyPlaybackBarPresentationChanged()
     {
         OnPropertyChanged(nameof(IsLyricsViewActive));
+        // A kept-open lyrics panel steps aside for the lyrics page and comes back after it.
+        NotifyLyricsPanelState();
         OnPropertyChanged(nameof(IsPlaybackBarVisible));
         OnPropertyChanged(nameof(IsPlaybackBarMounted));
         OnPropertyChanged(nameof(PlaybackBarOpacity));
@@ -1817,6 +2623,10 @@ public partial class MainWindowViewModel : ViewModelBase
             PlaylistFeaturedArtistsViewModel => Loc.T("TopBar.SearchIn", Loc.T("TopBar.FeaturedArtists")),
             MoreByArtistViewModel => Loc.T("TopBar.SearchIn", Loc.T("Nav.Albums")),
             ArtistDetailViewModel artistPage => Loc.T("TopBar.SearchIn", artistPage.ArtistName),
+            FormatSongsViewModel formatSongs => Loc.T("TopBar.SearchIn", formatSongs.ScopeName),
+            // Statistics, Queue, Audio CD: a search there lands on Songs, so say so.
+            not ISearchable when TopBar.CurrentTabName != "Songs" && UnsearchablePageSearchTarget() == "songs"
+                => Loc.T("TopBar.SearchIn", Loc.T("Nav.Songs")),
             _ => Loc.T("TopBar.SearchIn", TopBar.CurrentTabTitle)
         };
 
@@ -1831,7 +2641,14 @@ public partial class MainWindowViewModel : ViewModelBase
         // exit used to be the "Library" segment in the top bar, which read as a trap).
         if (_isCoverFlowMode && ReferenceEquals(CurrentView, _coverFlowVm))
         {
-            TopBar.ShowBackButton("Back", new RelayCommand(ExitCoverFlowMode));
+            // The title beside it names what Cover Flow shows: Up Next or Albums (12-17).
+            TopBar.ShowBackButton("Back", new RelayCommand(ExitCoverFlowMode), TopBar.CoverFlowTitle);
+            return;
+        }
+
+        if (_statisticsBackToSettings && ReferenceEquals(CurrentView, _statisticsVm))
+        {
+            TopBar.ShowBackButton("Back", _statisticsVm.GoBackCommand);
             return;
         }
 
@@ -1841,10 +2658,16 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
 
-        if (CurrentView is ArtistDetailViewModel)
+        if (CurrentView is ArtistDetailViewModel or GenreDetailViewModel)
         {
-            // No context title: the hero already carries the artist's name.
+            // No context title: the hero already carries the artist's (genre's) name.
             TopBar.ShowBackButton("Back", GoBackInHistoryCommand);
+            return;
+        }
+
+        if (CurrentView is FormatSongsViewModel formatList)
+        {
+            TopBar.ShowBackButton("Back", GoBackInHistoryCommand, formatList.HeaderText);
             return;
         }
 
@@ -1860,7 +2683,7 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
 
-        if (ReferenceEquals(CurrentView, _albumsVm) && _albumsVm.IsArtistFiltered)
+        if (ReferenceEquals(CurrentView, _albumsVm) && _albumsVm.IsPageFiltered)
         {
             TopBar.ShowBackButton("Back", GoBackInHistoryCommand, _albumsVm.HeaderText);
             return;
@@ -1898,7 +2721,7 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         return view is AlbumDetailViewModel
 
-               || (ReferenceEquals(view, _albumsVm) && _albumsVm.IsArtistFiltered)
+               || (ReferenceEquals(view, _albumsVm) && _albumsVm.IsPageFiltered)
                || (_navigationHistory.Count > 0 && view is ISearchable && !string.IsNullOrWhiteSpace(TopBar.SearchText));
     }
 
@@ -1952,13 +2775,6 @@ public partial class MainWindowViewModel : ViewModelBase
         };
     }
 
-    private bool IsAlbumsRootSnapshot()
-    {
-        return (ReferenceEquals(CurrentView, _albumsVm) || ReferenceEquals(CurrentView, _coverFlowVm))
-               && !_albumsVm.IsArtistFiltered
-               && string.IsNullOrWhiteSpace(TopBar.SearchText);
-    }
-
     private Action CaptureRestoreState(ViewModelBase view)
     {
         if (ReferenceEquals(view, _coverFlowVm))
@@ -1982,19 +2798,29 @@ public partial class MainWindowViewModel : ViewModelBase
         if (ReferenceEquals(view, _albumsVm))
         {
             var artistFilterName = _albumsVm.ArtistFilterName;
+            var genreFilterName = _albumsVm.GenreFilterName;
             var searchQuery = TopBar.SearchText;
             // Read lazily because the view saves its physical scroll offset after
             // this entry is pushed, when it detaches from the visual tree.
 
             return () =>
             {
-                var scrollOffset = string.IsNullOrWhiteSpace(artistFilterName)
+                var scrollOffset = string.IsNullOrWhiteSpace(artistFilterName) && string.IsNullOrWhiteSpace(genreFilterName)
                     ? (_albumsVm.SavedUnfilteredScrollOffset > 0
                         ? _albumsVm.SavedUnfilteredScrollOffset
                         : _albumsVm.SavedScrollOffset)
                     : _albumsVm.SavedScrollOffset;
 
-                if (string.IsNullOrWhiteSpace(artistFilterName))
+                if (!string.IsNullOrWhiteSpace(genreFilterName))
+                {
+                    _albumsVm.SetGenreFilter(genreFilterName);
+                    if (!string.IsNullOrWhiteSpace(searchQuery))
+                        _albumsVm.ApplyFilterImmediate(searchQuery);
+                    TopBar.ShowArtistActions(
+                        _albumsVm.ShuffleAllArtistTracksCommand,
+                        _albumsVm.PlayAllArtistTracksCommand);
+                }
+                else if (string.IsNullOrWhiteSpace(artistFilterName))
                 {
                     _albumsVm.ClearArtistFilter();
                     _albumsVm.ApplyFilterImmediate(searchQuery ?? string.Empty);
@@ -2046,6 +2872,8 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private void GoBackInHistory()
     {
+        // The About pop-up is the page on top: Back (keys, mouse button) closes it first.
+        if (ArtistAboutPage != null) { ArtistAboutPage = null; return; }
         if (_navigationHistory.Count == 0)
             return;
 
@@ -2057,6 +2885,7 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private void GoForwardInHistory()
     {
+        if (ArtistAboutPage != null) { ArtistAboutPage = null; return; }
         if (_forwardHistory.Count == 0)
             return;
 
@@ -2069,12 +2898,12 @@ public partial class MainWindowViewModel : ViewModelBase
         RestoreNavigationEntry(_forwardHistory.Pop());
     }
 
-    private void RestoreNavigationEntry(NavigationEntry target)
+    private void RestoreNavigationEntry(NavigationEntry target, string? searchText = null)
     {
         ClearAllTopBarActions();
         target.RestoreState();
         TopBar.CurrentTabName = target.TabName;
-        TopBar.SearchText = target.SearchText;
+        TopBar.SearchText = searchText ?? target.SearchText;
         _currentSectionKey = target.SectionKey;
         _albumDetailBackButtonText = target.View is AlbumDetailViewModel
             ? NormalizeAlbumDetailBackButtonText(target.BackButtonText)
@@ -2101,7 +2930,11 @@ public partial class MainWindowViewModel : ViewModelBase
             PlaylistViewModel playlistView => Sidebar.PlaylistItems.FirstOrDefault(n => n.PlaylistId == playlistView.PlaylistId),
             AlbumDetailViewModel => Sidebar.NavItems.FirstOrDefault(n => n.Key == "albums"),
             MoreByArtistViewModel => Sidebar.NavItems.FirstOrDefault(n => n.Key == "artists"),
-            _ when ReferenceEquals(target.View, _albumsVm) => Sidebar.NavItems.FirstOrDefault(n => n.Key == "albums"),
+            // The artist page opens under Artists (OpenArtistDiscography); Back to it used to
+            // highlight the section it was opened from (Home) instead.
+            ArtistDetailViewModel => Sidebar.NavItems.FirstOrDefault(n => n.Key == "artists"),
+            GenreDetailViewModel => Sidebar.NavItems.FirstOrDefault(n => n.Key == "genres"),
+            _ when ReferenceEquals(target.View, _albumsVm) => Sidebar.NavItems.FirstOrDefault(n => n.Key == (_albumsVm.IsGenreFiltered ? "genres" : "albums")),
             _ => Sidebar.NavItems.FirstOrDefault(n => n.Key == target.SectionKey)
                  ?? Sidebar.FavoritesItems.FirstOrDefault(n => n.Key == target.SectionKey)
         };
@@ -2128,13 +2961,15 @@ public partial class MainWindowViewModel : ViewModelBase
         if (ReferenceEquals(view, _homeVm))
             return GetSectionBackButtonText("home");
         if (ReferenceEquals(view, _albumsVm) || ReferenceEquals(view, _coverFlowVm))
-            return _albumsVm.IsArtistFiltered ? "Back" : GetSectionBackButtonText("albums");
+            return _albumsVm.IsPageFiltered ? "Back" : GetSectionBackButtonText("albums");
         if (ReferenceEquals(view, _songsVm))
             return GetSectionBackButtonText("songs");
         if (ReferenceEquals(view, _artistsVm))
             return GetSectionBackButtonText("artists");
         if (ReferenceEquals(view, _foldersVm))
             return GetSectionBackButtonText("folders");
+        if (ReferenceEquals(view, _genresVm))
+            return GetSectionBackButtonText("genres");
         if (ReferenceEquals(view, _playlistsVm))
             return GetSectionBackButtonText("playlists");
         if (ReferenceEquals(view, _favoritesVm))
@@ -2193,12 +3028,21 @@ public partial class MainWindowViewModel : ViewModelBase
             return "home";
         if (ReferenceEquals(view, _songsVm))
             return "songs";
-        if (ReferenceEquals(view, _albumsVm) || ReferenceEquals(view, _coverFlowVm))
+        if (ReferenceEquals(view, _albumsVm) && _albumsVm.IsGenreFiltered)
+            return "genres";
+        // Cover Flow is a mode of the section it was opened over (the View menu, 12-17), not a
+        // page of Albums: its history entry keeps that section, so Back to it and then out of
+        // it lands where it was opened, with that section's sidebar row lit.
+        if (ReferenceEquals(view, _coverFlowVm))
+            return _currentSectionKey;
+        if (ReferenceEquals(view, _albumsVm))
             return "albums";
         if (ReferenceEquals(view, _artistsVm))
             return "artists";
         if (ReferenceEquals(view, _foldersVm))
             return "folders";
+        if (ReferenceEquals(view, _genresVm))
+            return "genres";
         if (ReferenceEquals(view, _playlistsVm))
             return "playlists";
         if (ReferenceEquals(view, _favoritesVm))
@@ -2221,6 +3065,8 @@ public partial class MainWindowViewModel : ViewModelBase
             return "lyricsstudio";
         if (ReferenceEquals(view, Settings))
             return "settings";
+        if (view is WishlistViewModel)
+            return "wishlist";
 
         return _currentSectionKey;
     }
@@ -2266,6 +3112,7 @@ public partial class MainWindowViewModel : ViewModelBase
                || ReferenceEquals(view, _albumsVm)
                || ReferenceEquals(view, _artistsVm)
                || ReferenceEquals(view, _foldersVm)
+               || ReferenceEquals(view, _genresVm)
                || ReferenceEquals(view, _playlistsVm)
                || ReferenceEquals(view, _favoritesVm)
                || ReferenceEquals(view, _inboxVm)
@@ -2312,6 +3159,15 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private void Navigate(string key)
     {
+        // Settings is the sheet, from everywhere (Ctrl+K's "Go to Settings" came here and showed it
+        // as a page: a second Settings view, built and styled next to the sheet's).
+        if (key == "settings")
+        {
+            OpenSettings();
+            return;
+        }
+        // A section chosen: Statistics, shown from here on, is no longer Settings' page.
+        _statisticsBackToSettings = false;
         // Audio Visualizer switched off (Built-in Features): its page is gone with its entry.
         if (key == "visualizer" && !Settings.VisualizerEnabled) key = "home";
         var navigateStart = Stopwatch.GetTimestamp();
@@ -2343,14 +3199,16 @@ public partial class MainWindowViewModel : ViewModelBase
 
         // Resolve the destination view (Cover Flow was left above, so this always shows
         // the section itself).
+        ViewModelBase destination;
         {
-            CurrentView = key switch
+            destination = key switch
             {
                 "home" => RefreshAndReturn(_homeVm),
                 "songs" => RefreshAndReturnSongs(_songsVm),
                 "albums" => ResetFilterAndReturnAlbums(),
                 "artists" => ResetAndReturnArtists(),
                 "folders" => RefreshAndReturnFolders(_foldersVm),
+                "genres" => RefreshAndReturnGenres(),
                 "playlists" => RefreshAndReturnPlaylists(_playlistsVm),
                 "favorites" => RefreshAndReturnFavorites(_favoritesVm),
                 "statistics" => RefreshAndReturnStatistics(_statisticsVm),
@@ -2359,6 +3217,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 "server" => RefreshAndReturnServer(_serverVm),
                 "cd" => RefreshAndReturnAudioCd(_audioCdVm),
                 "inbox" => RefreshAndReturnInbox(),
+                "wishlist" => CreateWishlistView(),
                 "visualizer" => _visualizerVm,
                 "lyricsstudio" => RefreshAndReturnLyricsStudio(),
                 "settings" => RefreshAndReturnSettings(),
@@ -2367,28 +3226,39 @@ public partial class MainWindowViewModel : ViewModelBase
             };
         }
 
+        // Into history BEFORE the switch: assigning CurrentView disposes the view it replaces
+        // unless history holds it (DisposeViewIfTransient). Pushed after, an album, artist or
+        // playlist page left through the sidebar was disposed and then kept for Back anyway:
+        // restored with its player/library subscriptions gone, and disposed a second time when
+        // it aged out of history, where an artist page threw ObjectDisposedException
+        // (CancellationTokenSource.Cancel) out of Navigate.
+        if (previousEntry != null && !ReferenceEquals(destination, previousEntry.View))
+        {
+            PushHistoryEntry(previousEntry);
+            ClearForwardHistory();
+        }
+        CurrentView = destination;
+
         // Shortcuts (Ctrl/⌘+1…4) and the command palette navigate here without touching the
         // sidebar, which kept highlighting the section you came from. Sidebar clicks already
         // selected this item; keys without a sidebar row leave the highlight alone.
         HighlightSidebarSection(key);
 
-        if (previousEntry != null && !ReferenceEquals(CurrentView, previousEntry.View))
-        {
-            PushHistoryEntry(previousEntry);
-            ClearForwardHistory();
-        }
-
         // Clear search when switching views — including the pill itself: a section
         // switch is a fresh context, so an open (now empty) search box shouldn't
         // follow the user to the new page. Queue popup stays open across navigation —
         // it's only dismissed by toggling the Queue button itself or by Escape.
-        TopBar.IsSearchOpen = false;
-        TopBar.SearchText = string.Empty;
-        // Assigning SearchText only dispatches ApplyFilter when the box value actually
-        // changes (and via a debounce). If the box was already empty from a prior visit,
-        // the destination view keeps whatever filter it was last given — so it can show
-        // nothing even though the search box looks empty. Clear it directly here.
-        ClearStaleSearch(CurrentView);
+        // (A query carried here from a page that can't filter keeps the pill as it is.)
+        if (!_keepSearchOnNavigate)
+        {
+            TopBar.IsSearchOpen = false;
+            TopBar.SearchText = string.Empty;
+            // Assigning SearchText only dispatches ApplyFilter when the box value actually
+            // changes (and via a debounce). If the box was already empty from a prior visit,
+            // the destination view keeps whatever filter it was last given — so it can show
+            // nothing even though the search box looks empty. Clear it directly here.
+            ClearStaleSearch(CurrentView);
+        }
 
         TopBar.CurrentTabName = key switch
         {
@@ -2397,6 +3267,7 @@ public partial class MainWindowViewModel : ViewModelBase
             "albums" => "Albums",
             "artists" => "Artists",
             "folders" => "Folders",
+            "genres" => "Genres",
             "playlists" => "Playlists",
             "favorites" => "Favorites",
             "statistics" => "Statistics",
@@ -2405,6 +3276,7 @@ public partial class MainWindowViewModel : ViewModelBase
             "server" => "Server",
             "cd" => "Audio CD",
             "inbox" => "Inbox",
+            "wishlist" => "Wishlist",
             "visualizer" => "Visualizer",
             "lyricsstudio" => "Lyrics Studio",
             "settings" => "Settings",
@@ -2430,6 +3302,8 @@ public partial class MainWindowViewModel : ViewModelBase
         else if (key == "artists")
             TopBar.ShowArtistSort(_artistsVm.SetSortCommand, _artistsVm.SortLabel, _artistsVm.SortMode, _artistsVm.SortAscending,
                 _artistsVm.ToggleViewModeCommand, _artistsVm.IsListView);
+        else if (key == "genres")
+            ShowGenresTopBar();
 
         RefreshBackButton();
         UiStallWatchdog.ReportIfSlow("Navigate", navigateStart, $"key={key}");
@@ -2488,6 +3362,12 @@ public partial class MainWindowViewModel : ViewModelBase
         return vm;
     }
 
+    private GenresViewModel RefreshAndReturnGenres()
+    {
+        _genresVm.Refresh();
+        return _genresVm;
+    }
+
     private ServerViewModel RefreshAndReturnServer(ServerViewModel vm)
     {
         vm.OnNavigatedTo();
@@ -2525,6 +3405,17 @@ public partial class MainWindowViewModel : ViewModelBase
         return _inboxVm;
     }
 
+    /// <summary>GitHub #279: the Wishlist page, built per visit (a click on its row while it is
+    /// shown keeps it) and disposed once it leaves the history (DisposeViewIfTransient).</summary>
+    private ViewModelBase CreateWishlistView()
+    {
+        if (CurrentView is WishlistViewModel shown) return shown;
+        if (App.Services?.GetService<WishlistService>() is not { } wishlist) return _homeVm;
+        var page = new WishlistViewModel(wishlist, _library, App.Services.GetService<WishlistCoverCache>());
+        page.ArtistOpened += (_, name) => OpenArtistDiscography(name);
+        return page;
+    }
+
     private StatisticsViewModel RefreshAndReturnStatistics(StatisticsViewModel vm)
     {
         vm.Refresh();
@@ -2544,6 +3435,8 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         var vm = new CommandPaletteViewModel(this, _library);
         await Views.CommandPaletteDialog.ShowAsync(vm);
+        // The picked row runs once the palette has closed (it may open a pop-up of its own).
+        vm.RunChosen();
     }
 
     private void OnAlbumOpened(object? sender, Album album)
@@ -2588,6 +3481,15 @@ public partial class MainWindowViewModel : ViewModelBase
         return CreatePlaylistAndOpenAsync(seed.PlaylistName, MixPlaylistBuilder.Build(seed, _library.Tracks));
     }
 
+    /// <summary>Song menu ▸ Other Versions ▸ a version (Discord, Cosmo 11-08): see
+    /// <see cref="PlayerViewModel.SwitchToVersion"/>.</summary>
+    [RelayCommand]
+    private void SwitchToVersion(VersionSwitchRequest? request)
+    {
+        if (request is null) return;
+        Player.SwitchToVersion(request.From, request.To);
+    }
+
     private void OnPlaylistOpened(object? sender, Playlist playlist)
     {
         PushCurrentViewToHistory();
@@ -2622,21 +3524,74 @@ public partial class MainWindowViewModel : ViewModelBase
         var album = _library.Albums.FirstOrDefault(a => a.Id == track.AlbumId);
         if (album == null) return;
 
-        OpenAlbumDetail(album);
+        // The album page scrolls to this song and washes it once (11-23 feedback: the
+        // island title opened the album at its top, the playing song out of sight).
+        OpenAlbumDetail(album, revealTrackId: track.Id);
     }
 
-    public void OpenAlbumDetail(Album album, bool pushHistory = true, string? backButtonText = null)
+    /// <summary>
+    /// The "Playing from …" link (Discord 11-24, sina 4.3.7 / 4.3.4): opens the page the queue was
+    /// started from. Album, Songs and playlist pages glide to <paramref name="track"/> and wash it;
+    /// the Folders page selects it when its folder is still the selected one; the others open at
+    /// their top. A source that is gone (album or playlist deleted) falls back to the song's album.
+    /// </summary>
+    private void OpenPlaySource(PlaySource source, Track track)
+    {
+        switch (source.Kind)
+        {
+            case PlaySourceKind.Album:
+                var album = Guid.TryParse(source.Id, out var albumId)
+                    ? _library.Albums.FirstOrDefault(a => a.Id == albumId)
+                    : null;
+                if (album == null) break;
+                OpenAlbumDetail(album, revealTrackId: track.Id);
+                TopBar.IsPageTitleVisible = false; // as the island title's View Album
+                return;
+            case PlaySourceKind.Playlist:
+                if (!Guid.TryParse(source.Id, out var playlistId) || Sidebar.GetPlaylist(playlistId) == null) break;
+                Navigate($"playlist:{playlistId}");
+                if (CurrentView is PlaylistViewModel playlistVm) playlistVm.RevealTrackId = track.Id;
+                return;
+            case PlaySourceKind.Artist when !string.IsNullOrWhiteSpace(source.Id):
+                OpenArtistDiscography(source.Id);
+                return;
+            case PlaySourceKind.Genre when !string.IsNullOrWhiteSpace(source.Id):
+                OpenGenre(source.Id);
+                return;
+            case PlaySourceKind.Songs:
+                Navigate("songs");
+                _songsVm.RevealTrackId = track.Id;
+                return;
+            case PlaySourceKind.Folder:
+                Navigate("folders");
+                // After the page is shown, so its view hears the scroll request.
+                Dispatcher.UIThread.Post(() => _foldersVm.RevealTrack(track, source.Id), DispatcherPriority.Background);
+                return;
+            case PlaySourceKind.Albums: Navigate("albums"); return;
+            case PlaySourceKind.Favorites: Navigate("favorites"); return;
+            case PlaySourceKind.Inbox: Navigate("inbox"); return;
+            case PlaySourceKind.AudioCd: Navigate("cd"); return;
+            case PlaySourceKind.Server: Navigate("server"); return;
+            case PlaySourceKind.Home: Navigate("home"); return;
+        }
+        OnViewAlbumFromTrack(this, track);
+    }
+
+    public void OpenAlbumDetail(Album album, bool pushHistory = true, string? backButtonText = null, Guid? revealTrackId = null)
     {
         if (pushHistory)
             PushCurrentViewToHistory();
         _albumDetailBackButtonText = NormalizeAlbumDetailBackButtonText(backButtonText ?? GetAlbumDetailBackButtonText());
         ClearAllTopBarActions();
-        IsLyricsPanelOpen = false;
+        CloseFloatingLyricsPanel();
         _isCoverFlowMode = false;
         TopBar.IsCoverFlowMode = false;
         _preCoverFlowView = null;
 
-        var detail = new AlbumDetailViewModel(album, Player, _persistence, _library, Sidebar, _lastFm, Settings);
+        var detail = new AlbumDetailViewModel(album, Player, _persistence, _library, Sidebar, _lastFm, Settings)
+        {
+            RevealTrackId = revealTrackId,
+        };
         // Only the page the user is actually looking at may navigate. Album-detail
         // view-models kept for back-navigation are deliberately left undisposed
         // (DisposeViewIfTransient skips anything still in history), so they stay
@@ -2650,9 +3605,16 @@ public partial class MainWindowViewModel : ViewModelBase
                 GoBackInHistory();
         };
         detail.ViewAlbumRequested += OnViewAlbumFromTrack;
+        detail.AlbumOpenRequested += (_, related) => OpenAlbumDetail(related);
         detail.SetViewArtistAction(ViewArtistFromAlbumDetail);
+        detail.SetOpenGenreAction(OpenGenre);
         detail.SetSearchLyricsAction(SearchLyricsForTrack);
         detail.SetOpenMoreByArtistAction(OpenMoreByArtistPage);
+        // Discord 12-15: the album's songs the library lacks, looked up once the page shows.
+        detail.AttachMissingSongs(
+            App.Services?.GetService(typeof(AlbumTracklistService)) as AlbumTracklistService,
+            App.Services?.GetService(typeof(WishlistService)) as WishlistService,
+            id => _artistImageService?.GetPinnedDeezerId(id));
         CurrentView = detail;
         HighlightSidebarSection("albums");
         TopBar.ShowAlbumDetailBackButton(GetCurrentAlbumDetailBackButtonText(), GoBackInHistoryCommand);
@@ -2675,6 +3637,70 @@ public partial class MainWindowViewModel : ViewModelBase
         RefreshBackButton();
     }
 
+    /// <summary>
+    /// A genre's page (GitHub #220; owner's design C, 12-16): <see cref="GenreDetailViewModel"/>,
+    /// built like the artist page (header of covers, Play / Shuffle / "…", Overview | Albums |
+    /// Artists | Songs). Every genre link leads here: the Genres page, the genre labels on album,
+    /// artist, song and lyrics pages, the Statistics format lists and "go to the playing source".
+    /// It replaced the Albums grid narrowed to the genre. Back returns to where it was opened;
+    /// Back to it lands on its tab and scroll position (the page stays in history).
+    /// </summary>
+    public void OpenGenre(string genre)
+    {
+        if (string.IsNullOrWhiteSpace(genre)) return;
+        PushCurrentViewToHistory();
+        ClearAllTopBarActions();
+        CloseFloatingLyricsPanel();
+        _isCoverFlowMode = false;
+        TopBar.IsCoverFlowMode = false;
+        _preCoverFlowView = null;
+        // The originating page's query is captured in history for back-restore.
+        TopBar.SearchText = string.Empty;
+        TopBar.CurrentTabName = "Genres";
+
+        var page = new GenreDetailViewModel(genre, _library, Player, _albumsVm, Settings,
+            _artistImageService.FetchAndCacheAsync) { RuleActions = _genreRuleActions };
+        page.BackRequested += (_, _) =>
+        {
+            if (ReferenceEquals(CurrentView, page))
+                GoBackInHistory();
+        };
+        page.AlbumOpened += (_, album) => OpenAlbumDetail(album, backButtonText: page.DisplayName);
+        page.ArtistOpened += (_, name) => OpenArtistDiscography(name);
+        page.SearchLyricsRequested += (_, track) => SearchLyricsForTrack(track);
+        CurrentView = page;
+        HighlightSidebarSection("genres");
+        // No top-bar Play / Shuffle pills: the page's own header carries them (as the artist page).
+        RefreshBackButton();
+    }
+
+    /// <summary>
+    /// GitHub #281: the songs of a Statistics Formats row, or every lossy song. The Songs list
+    /// narrowed to them, Play/Shuffle in the top bar; Back returns to Statistics.
+    /// </summary>
+    private void OpenFormatSongs(FormatSongsScope scope, int expectedCount)
+    {
+        PushCurrentViewToHistory();
+        ClearAllTopBarActions();
+        // The originating page's query is captured in history for back-restore.
+        TopBar.SearchText = string.Empty;
+
+        var page = new FormatSongsViewModel(scope, _library, Player, Sidebar, _persistence, expectedCount);
+        page.ViewAlbumRequested += OnViewAlbumFromTrack;
+        page.SetSearchLyricsAction(SearchLyricsForTrack);
+        page.SetViewArtistAction(ViewArtistByName);
+        page.SetOpenGenreAction(OpenGenre);
+        // The title's count follows the list (a library change while it is shown).
+        page.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(FormatSongsViewModel.HeaderText) && ReferenceEquals(CurrentView, page))
+                TopBar.BackContextTitle = page.HeaderText;
+        };
+        CurrentView = page;
+        TopBar.ShowArtistActions(page.ShuffleAllCommand, page.PlayAllCommand);
+        RefreshBackButton();
+    }
+
     private void OpenArtistDiscography(string artistName)
     {
         // Dedicated artist page (hero, Popular, Releases, Appears On) — replaces the
@@ -2682,7 +3708,7 @@ public partial class MainWindowViewModel : ViewModelBase
         // history (DisposeViewIfTransient).
         PushCurrentViewToHistory();
         ClearAllTopBarActions();
-        IsLyricsPanelOpen = false;
+        CloseFloatingLyricsPanel();
         _isCoverFlowMode = false;
         TopBar.IsCoverFlowMode = false;
         _preCoverFlowView = null;
@@ -2693,7 +3719,9 @@ public partial class MainWindowViewModel : ViewModelBase
         // long-lived shell constructor doesn't grow another parameter.
         var artistInfo = App.Services?.GetService(typeof(ArtistInfoService)) as ArtistInfoService;
         var similarArtists = App.Services?.GetService(typeof(SimilarArtistsService)) as SimilarArtistsService;
-        var page = new ArtistDetailViewModel(artistName, _library, Player, _albumsVm, _artistsVm, _artistImageService, Sidebar, artistInfo, similarArtists, Settings);
+        var page = new ArtistDetailViewModel(artistName, _library, Player, _albumsVm, _artistsVm, _artistImageService, Sidebar, artistInfo, similarArtists, Settings,
+            App.Services?.GetService(typeof(ArtistDiscographyService)) as ArtistDiscographyService,
+            App.Services?.GetService(typeof(WishlistService)) as WishlistService);
         page.BackRequested += (_, _) =>
         {
             if (ReferenceEquals(CurrentView, page))
@@ -2702,6 +3730,8 @@ public partial class MainWindowViewModel : ViewModelBase
         page.AlbumOpened += (_, album) => OpenAlbumDetail(album, backButtonText: page.ArtistName);
         // Similar Artists tile for an artist in the library: their page, this one in history.
         page.ArtistOpened += (_, name) => OpenArtistDiscography(name);
+        page.GenreOpened += (_, genre) => OpenGenre(genre);
+        page.AboutRequested += (_, _) => OpenArtistAbout(page);
         page.SearchLyricsRequested += (_, track) => SearchLyricsForTrack(track);
         CurrentView = page;
         HighlightSidebarSection("artists");
@@ -2754,6 +3784,68 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             searchable.ApplyFilter(query);
         }
+        else if (TopBar.IsSearchVisible && !_isCoverFlowMode
+                 && !string.IsNullOrWhiteSpace(TopBar.SearchText)
+                 && query != _unsearchablePageSearchText)
+        {
+            SearchFromUnsearchablePage();
+        }
+    }
+
+    /// <summary>Text the pill held when the current non-searchable page was shown. Only a
+    /// query typed after that is a new search: the text an album page was opened with, or
+    /// restored with on Back, is not.</summary>
+    private string _unsearchablePageSearchText = string.Empty;
+
+    /// <summary>Navigate keeps the pill open with its text (a search carried to a list).</summary>
+    private bool _keepSearchOnNavigate;
+
+    /// <summary>
+    /// The pill stays up on pages that can't filter (an album page keeps its section's tab),
+    /// so a new query typed there was dropped (11-25). It goes to the list the page belongs to:
+    /// Back to that list when it sits right behind the page (Forward returns to the page),
+    /// else the tab's section, with the album page kept in history. The pill stays open with
+    /// the typed text untouched (no caret jump, no lost keys); later keystrokes only filter.
+    /// </summary>
+    /// <summary>The list a search typed on a page that can't filter lands on: the tab's own
+    /// list, or Songs for a page with no list behind it (Statistics, Queue, Audio CD).</summary>
+    private string UnsearchablePageSearchTarget() => TopBar.CurrentTabName switch
+    {
+        "Albums" => "albums",
+        "Artists" => "artists",
+        "Folders" => "folders",
+        "Genres" => "genres",
+        "Playlists" or "Playlist" => "playlists",
+        "Favorites" => "favorites",
+        "Server" => "server",
+        "Inbox" => "inbox",
+        _ => "songs",
+    };
+
+    private void SearchFromUnsearchablePage()
+    {
+        var typed = TopBar.SearchText;
+        if (_navigationHistory.TryPeek(out var previous)
+            && previous.View is ISearchable
+            && previous.View is not (ArtistDetailViewModel or MoreByArtistViewModel or PlaylistFeaturedArtistsViewModel)
+            && previous.TabName == TopBar.CurrentTabName)
+        {
+            _forwardHistory.Push(CaptureCurrentNavigationEntry());
+            RestoreNavigationEntry(_navigationHistory.Pop(), typed);
+        }
+        else
+        {
+            var key = UnsearchablePageSearchTarget();
+            _keepSearchOnNavigate = true;
+            try { Navigate(key); }
+            finally { _keepSearchOnNavigate = false; }
+        }
+
+        if (CurrentView is ISearchable searchable)
+            searchable.ApplyFilter(typed);
+        // Keeps the box focused (a no-op re-focus when it already is).
+        if (TopBar.IsSearchVisible)
+            TopBar.OpenSearchCommand.Execute(null);
     }
 
     private void OnHomeSearchRedirectRequested(object? sender, EventArgs e)
@@ -2764,8 +3856,9 @@ public partial class MainWindowViewModel : ViewModelBase
         // navigation. Navigate closes and clears the search pill as part of the
         // section switch, so it may only be reopened once navigation is done.
         var songs = Sidebar.NavItems.FirstOrDefault(n => n.Key == "songs");
-        if (songs == null) return;
-        Sidebar.SelectedNavItem = songs;
+        // Songs hidden from the sidebar (GitHub #199): there is no row to select, go there directly.
+        if (songs == null) Navigate("songs");
+        else Sidebar.SelectedNavItem = songs;
         if (TopBar.IsSearchVisible)
             TopBar.OpenSearchCommand.Execute(null);
     }
@@ -2800,6 +3893,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 }
             }));
         TopBar.ShowSongsFilters(_songsVm.SummaryText, _songsVm.QualityFilter, _songsVm.SetQualityFilterCommand);
+        TopBar.PagePluginButtons = PluginLibraryMenu.SongsPageButtons();
         _songsVmTopBarHandler = (_, e) =>
         {
             if (e.PropertyName == nameof(LibrarySongsViewModel.ShowOnlyFavorites))
@@ -2837,8 +3931,14 @@ public partial class MainWindowViewModel : ViewModelBase
         TopBar.HideFavoritesActions();
         TopBar.HideFoldersActions();
         TopBar.HideArtistSort();
+        TopBar.HideGenreSort();
         TopBar.HideViewModeToggle();
     }
+
+    /// <summary>The Genres page's corner icons: sort and the View menu (wall / list).</summary>
+    private void ShowGenresTopBar() =>
+        TopBar.ShowGenreSort(_genresVm.SetSortCommand, _genresVm.SortLabel, _genresVm.SortMode, _genresVm.SortAscending,
+            _genresVm.ToggleViewModeCommand, _genresVm.IsListView);
 
     private void WireLyricsPageToPlayer()
     {
@@ -2865,11 +3965,14 @@ public partial class MainWindowViewModel : ViewModelBase
 
         _lyricsVm.PropertyChanged -= OnLyricsVmPropertyChanged;
         _lyricsVm.PropertyChanged += OnLyricsVmPropertyChanged;
+        _lyricsVm.LyricsSaveStepChanged -= Player.OnLyricsSaveStep;
+        _lyricsVm.LyricsSaveStepChanged += Player.OnLyricsSaveStep;
     }
 
     private void UnwireLyricsPageFromPlayer()
     {
         _lyricsVm.PropertyChanged -= OnLyricsVmPropertyChanged;
+        _lyricsVm.LyricsSaveStepChanged -= Player.OnLyricsSaveStep;
         Player.ClearLyricsPageActions();
     }
 
@@ -2900,6 +4003,8 @@ public partial class MainWindowViewModel : ViewModelBase
     /// </summary>
     private void SetupGlobalViewModeToggle()
     {
+        // The View menu offers this section's own views beside Cover Flow (12-17).
+        TopBar.ViewSection = _currentSectionKey;
         TopBar.ShowViewModeToggle(
             new RelayCommand(ExitCoverFlowMode),
             new RelayCommand(EnterCoverFlowMode),
@@ -2907,7 +4012,7 @@ public partial class MainWindowViewModel : ViewModelBase
             _coverFlowVm.ToggleCollageModeCommand,
             _coverFlowVm.IsCollageMode,
             _coverFlowVm.SetLayoutCommand,
-            _coverFlowVm.LayoutLabel);
+            _coverFlowVm.Layout.ToString());
 
         // Home and Cover Flow do not use the top-bar search field.
         if (_isCoverFlowMode || _currentSectionKey == "home")
@@ -2938,6 +4043,10 @@ public partial class MainWindowViewModel : ViewModelBase
             TopBar.AlbumViewToggleCommand = _albumsVm.ToggleAlbumViewCommand;
             TopBar.IsAlbumCarouselView = _albumsVm.IsCarouselView;
             TopBar.AlbumCarouselStyle = _albumsVm.CarouselStyle.ToString();
+            TopBar.AlbumMasonryCommand = _albumsVm.ToggleMasonryCommand;
+            TopBar.IsAlbumMasonry = Settings.AlbumGridMasonry;
+            TopBar.AlbumWideSpacingCommand = _albumsVm.ToggleWideAlbumSpacingCommand;
+            TopBar.IsAlbumWideSpacing = Settings.AlbumGridWideSpacing;
         }
         else
         {
@@ -3021,9 +4130,13 @@ public partial class MainWindowViewModel : ViewModelBase
             WireLyricsPageToPlayer();
         else if (ReferenceEquals(view, _foldersVm))
             TopBar.ShowFoldersActions(_foldersVm.PlayFolderCommand, _foldersVm.ShuffleFolderCommand, _foldersVm.OpenMediaFolderSettingsCommand, _foldersVm.SetSortCommand);
+        else if (view is FormatSongsViewModel formatList)
+            TopBar.ShowArtistActions(formatList.ShuffleAllCommand, formatList.PlayAllCommand);
         else if (ReferenceEquals(view, _artistsVm))
             TopBar.ShowArtistSort(_artistsVm.SetSortCommand, _artistsVm.SortLabel, _artistsVm.SortMode, _artistsVm.SortAscending,
                 _artistsVm.ToggleViewModeCommand, _artistsVm.IsListView);
+        else if (ReferenceEquals(view, _genresVm))
+            ShowGenresTopBar();
         // Artist actions for _albumsVm are restored in CaptureRestoreState's lambda
     }
 
@@ -3031,9 +4144,15 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         if (CurrentView == _homeVm) return "home";
         if (CurrentView == _songsVm) return "songs";
-        if (CurrentView == _albumsVm || CurrentView == _coverFlowVm) return "albums";
+        if (CurrentView == _albumsVm && _albumsVm.IsGenreFiltered) return "genres";
+        // Cover Flow names what it was opened over. It answered "albums" from every page, so
+        // opening Settings over Home's Cover Flow moved the sidebar highlight to Albums, where
+        // it stayed after the View menu went back to Home (live dev app, 12-18).
+        if (CurrentView == _coverFlowVm) return _preCoverFlowView is PlaylistViewModel ? "playlists" : _currentSectionKey;
+        if (CurrentView == _albumsVm) return "albums";
         if (CurrentView == _artistsVm) return "artists";
         if (CurrentView == _foldersVm) return "folders";
+        if (CurrentView == _genresVm) return "genres";
 
         if (CurrentView == _playlistsVm) return "playlists";
         if (CurrentView == _favoritesVm) return "favorites";
@@ -3046,9 +4165,16 @@ public partial class MainWindowViewModel : ViewModelBase
         if (CurrentView == _visualizerVm) return "visualizer";
         if (CurrentView == _lyricsStudioPageVm) return "lyricsstudio";
         if (CurrentView == Settings) return "settings";
+        if (CurrentView is WishlistViewModel) return "wishlist";
         if (CurrentView is AlbumDetailViewModel) return "albums";
         if (CurrentView is MoreByArtistViewModel) return "artists";
+        // The artist page lives under Artists (SyncSidebarSelectionToHistoryEntry): without this
+        // it fell through to "home", so opening Settings over it highlighted Home (11-30).
+        if (CurrentView is ArtistDetailViewModel) return "artists";
+        if (CurrentView is GenreDetailViewModel) return "genres";
         if (CurrentView is PlaylistViewModel) return "playlists";
+        // Opened from Statistics, which has no sidebar row either (GitHub #281).
+        if (CurrentView is FormatSongsViewModel) return "statistics";
         return "home";
     }
 
@@ -3224,12 +4350,13 @@ public partial class MainWindowViewModel : ViewModelBase
                normalizedPath.StartsWith(normalizedRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
+    // A dropped drive ("W:\") stays "W:\": trimmed to "W:", its files were listed (and imported)
+    // as "W:Artist\song.mp3".
     private static string? TryNormalizePath(string path)
     {
         try
         {
-            return Path.GetFullPath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return RootPaths.TrimTrailingSeparators(Path.GetFullPath(path));
         }
         catch
         {
@@ -3289,12 +4416,13 @@ public partial class MainWindowViewModel : ViewModelBase
         WireLyricsPageToPlayer();
     }
 
-    /// <summary>Navigates to lyrics view and searches for lyrics for the given track.</summary>
-    private void SearchLyricsForTrack(Track track)
-    {
-        OpenLyricsView();
-        _lyricsVm.SearchLyricsForTrack(track);
-    }
+    /// <summary>
+    /// Song menus' Search Lyrics: see <see cref="LyricsViewModel.SearchLyricsFromSongMenu"/>.
+    /// <see cref="ShowLyricsPage"/>, not <see cref="OpenLyricsView"/>: from the lyrics page itself
+    /// (island ⋯ › Lyrics) the latter pushed the page onto its own back history, so closing it
+    /// needed two presses.
+    /// </summary>
+    private void SearchLyricsForTrack(Track track) => _lyricsVm.SearchLyricsFromSongMenu(track, ShowLyricsPage);
 
     /// <summary>Opens the lyrics page, or stays on it when it is already up (unlike
     /// <see cref="ToggleLyricsCommand"/>). Used by Lyrics Studio's preview.</summary>
@@ -3311,29 +4439,51 @@ public partial class MainWindowViewModel : ViewModelBase
         // Scrobble the *previous* track if it was played long enough
         TryScrobblePreviousTrack();
 
-        // Record new track start for scrobble tracking
-        _scrobbleTrack = track;
-        _scrobbleClock.Start(DateTime.UtcNow);
-
         // Update Discord presence
         if (_discord.IsConnected)
         {
             _ = UpdateDiscordPresenceAsync(track, TimeSpan.Zero, true);
+            // The next song's moving cover is made while this one plays.
+            if (Player.UpNext.Count > 0) _discordArtwork.Prepare(Player.UpNext[0]);
         }
 
-        // A song, album or artist set to not scrobble doesn't show as Now Playing either.
-        var excluded = Settings.IsScrobbleExcluded(track);
-
-        // Update Last.fm Now Playing
-        if (!excluded && _lastFm.IsAuthenticated && Settings.LastFmScrobblingEnabled)
-            _ = _lastFm.UpdateNowPlayingAsync(track);
-
-        // Update ListenBrainz Now Playing (independent of Last.fm)
-        if (!excluded && _listenBrainz.IsAuthenticated && Settings.ListenBrainzScrobblingEnabled)
-            _ = _listenBrainz.UpdateNowPlayingAsync(track);
+        StartScrobbleListen(track);
 
         // Queue play-state sync for enabled server-backed connections.
         _ = _syncService.PushPlayStateAsync(track);
+    }
+
+    /// <summary>Previous restarted the song: the listen that ended there is judged like a song
+    /// that was left, and a new one starts (new start time, the clock at zero, Now Playing again),
+    /// as a Repeat One restart does through <see cref="OnTrackStartedForIntegrations"/>. Discord
+    /// follows the seek (<see cref="OnPlayerSeekedForIntegrations"/>).</summary>
+    private void OnTrackRestartedForIntegrations(object? sender, Track track)
+    {
+        TryScrobblePreviousTrack();
+        StartScrobbleListen(track);
+    }
+
+    /// <summary>A new listen of <paramref name="track"/> for the scrobble rule, and its Now Playing.</summary>
+    private void StartScrobbleListen(Track track)
+    {
+        var now = DateTime.UtcNow;
+        _scrobbleTrack = track;
+        _scrobbleListenCounted = Player.CurrentListenScrobbled;
+        _scrobbleClock.Start(now);
+        // Restarted while paused: the listen begins when playback does.
+        if (Player.State == PlaybackState.Paused) _scrobbleClock.Pause(now);
+
+        // A song, album or artist set to not scrobble doesn't show as Now Playing either, and
+        // nothing does with Settings' "Show Now Playing" off (GitHub #291; finished plays still go).
+        var nowPlaying = Settings.ScrobbleNowPlaying && !Settings.IsScrobbleExcluded(track);
+
+        // Update Last.fm Now Playing
+        if (nowPlaying && _lastFm.IsAuthenticated && Settings.LastFmScrobblingEnabled)
+            _ = _lastFm.UpdateNowPlayingAsync(track);
+
+        // Update ListenBrainz Now Playing (independent of Last.fm)
+        if (nowPlaying && _listenBrainz.IsAuthenticated && Settings.ListenBrainzScrobblingEnabled)
+            _ = _listenBrainz.UpdateNowPlayingAsync(track);
     }
 
     private void OnPlayerPropertyChangedForIntegrations(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -3345,13 +4495,15 @@ public partial class MainWindowViewModel : ViewModelBase
             // AdvanceQueueCore nulls CurrentTrack before setting State=Stopped.
             if (_discord.IsConnected)
             {
-                if (Player.State == PlaybackState.Stopped || Player.State == PlaybackState.Paused)
+                // A pause clears the card too unless Settings > Discord "Show paused songs" is on (GitHub #294).
+                var showsCard = DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused);
+                if (Player.State == PlaybackState.Stopped || (Player.State == PlaybackState.Paused && !showsCard))
                 {
                     _ = _discord.ClearAsync();
                 }
-                else if (Player.State == PlaybackState.Playing && Player.CurrentTrack != null)
+                else if (showsCard && Player.CurrentTrack != null)
                 {
-                    _ = UpdateDiscordPresenceAsync(Player.CurrentTrack, Player.Position, true);
+                    _ = UpdateDiscordPresenceAsync(Player.CurrentTrack, Player.Position, Player.State == PlaybackState.Playing);
                 }
             }
 
@@ -3372,20 +4524,55 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             _ = UpdateDiscordPresenceAsync(clipTrack, Player.Position, true);
         }
+        // The playing song's animated cover was just added, replaced or removed (the editor, a
+        // fetch on opening its album): the card follows now. Before, nothing sent it again, so a
+        // cover saved while its album played stayed still on Discord until the next song (owner
+        // 12-13). Only for the song the card is up for: a song change sends its own card.
+        else if (e.PropertyName == nameof(Player.CurrentAnimatedCoverPath) && Settings.DiscordAnimatedArtwork &&
+                 _discord.IsConnected && Player.CurrentTrack is { } coverTrack && coverTrack.Id == _discordCardTrackId &&
+                 DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused))
+        {
+            _ = UpdateDiscordPresenceAsync(coverTrack, Player.Position, Player.State == PlaybackState.Playing);
+        }
     }
 
     private void OnPlayerSeekedForIntegrations(object? sender, TimeSpan newPosition)
     {
         if (!_discord.IsConnected || Player.CurrentTrack == null) return;
+        // No card up (stopped, or paused with "Show paused songs" off): a seek must not put one back.
+        if (!DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused)) return;
 
+        // Paused: the position is in the card's text, so a seek updates it right away.
+        var playing = Player.State == PlaybackState.Playing;
         var now = DateTime.UtcNow;
         if (now - _lastDiscordSeekUpdate < DiscordSeekThrottle) return;
         _lastDiscordSeekUpdate = now;
 
-        _ = UpdateDiscordPresenceAsync(Player.CurrentTrack, newPosition, Player.State == PlaybackState.Playing);
+        _ = UpdateDiscordPresenceAsync(Player.CurrentTrack, newPosition, playing);
     }
 
     private void OnLoonDisconnected() => _discord.InvalidateArtworkCache();
+
+    /// <summary>A loop's GIF was just made: when it is the playing song's loop, send its card
+    /// again, now with the moving cover.</summary>
+    private void OnDiscordAnimatedCoverReady(string loop) =>
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (!_discord.IsConnected || Player.CurrentTrack is not { } current) return;
+            if (!DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused)) return;
+            if (!string.Equals(_discordArtwork.LoopOf(current), loop, StringComparison.OrdinalIgnoreCase)) return;
+            _ = UpdateDiscordPresenceAsync(current, Player.Position, Player.State == PlaybackState.Playing);
+        });
+
+    /// <summary>Discord was opened after Noctis (or Rich Presence was just switched on): show the
+    /// song that is playing now. Every other publish waits for a play, pause, seek or track
+    /// change, so the card stayed empty until then.</summary>
+    private void OnDiscordConnected() =>
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (!_discord.IsConnected || !DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused) || Player.CurrentTrack is not { } track) return;
+            _ = UpdateDiscordPresenceAsync(track, Player.Position, Player.State == PlaybackState.Playing);
+        });
 
     private void OnLoonReconnected()
     {
@@ -3397,8 +4584,9 @@ public partial class MainWindowViewModel : ViewModelBase
         // require Playing, so a relay reconnect while paused — and the relay's very first
         // connect, which also raises this — left the presence pinned to an unreachable URL
         // for the rest of the track with no other path back to the real cover.
+        // A paused card (only up with "Show paused songs" on) also carries the artwork URL, so it is refreshed too.
         var track = Player.CurrentTrack;
-        if (track == null || Player.State == PlaybackState.Stopped) return;
+        if (track == null || !DiscordPresenceOptions.ShowsCard(Player.State, Settings.DiscordShowWhenPaused)) return;
 
         _ = UpdateDiscordPresenceAsync(track, Player.Position, Player.State == PlaybackState.Playing);
     }
@@ -3407,15 +4595,18 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         try
         {
-            var artworkUrl = _loon.GetArtworkUrl(track.AlbumArtworkPath);
+            _discordCardTrackId = track.Id;
+            var artworkUrl = _discordArtwork.UrlFor(track);
 
             var dto = new DiscordPresenceTrack(
                 track.Title ?? "Unknown",
-                track.Artist ?? "Unknown Artist",
+                // As every artist line shows it, not the stored credit ("A; B"; GitHub #187).
+                track.ArtistCreditDisplay,
                 track.Album,
                 artworkUrl,
                 ShowAlbum: Settings.DiscordShowAlbum,
-                StatusDisplay: DiscordPresenceOptions.ParseStatusDisplay(Settings.DiscordStatusDisplay));
+                StatusDisplay: DiscordPresenceOptions.ParseStatusDisplay(Settings.DiscordStatusDisplay),
+                SongInfoAsCardTitle: Settings.DiscordSongInfoAsCardTitle);
             // Music video audio: the clip's length, as the engine reports it, not the song file's.
             var duration = Player.IsPlayingMusicVideoAudio ? Player.Duration : track.Duration;
             await _discord.UpdateAsync(dto, position, duration, isPlaying);
@@ -3426,47 +4617,52 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
-    private void TryScrobblePreviousTrack()
+    /// <summary>Judges the listen that just ended; true when it is scrobbled (now, or before the
+    /// last quit when it resumed a song left past the scrobble point).</summary>
+    private bool TryScrobblePreviousTrack()
     {
         if (_scrobbleTrack == null)
-            return;
+            return false;
 
-        var lastFmActive = _lastFm.IsAuthenticated && Settings.LastFmScrobblingEnabled;
-        var listenBrainzActive = _listenBrainz.IsAuthenticated && Settings.ListenBrainzScrobblingEnabled;
-        // Plugins' OnTrackScrobbled fires on the same rule, with or without a scrobbling service.
-        var pluginsListening = Plugins.HasScrobbleListeners;
-        if (!lastFmActive && !listenBrainzActive && !pluginsListening)
+        // The rest of a listen scrobbled before the last quit: not a second play.
+        if (_scrobbleListenCounted)
         {
             _scrobbleTrack = null;
-            return;
+            return true;
+        }
+
+        var (lastFmOwed, listenBrainzOwed) = ScrobbleTargets();
+        // Plugins' OnTrackScrobbled fires on the same rule, with or without a scrobbling service.
+        var pluginsListening = Plugins.HasScrobbleListeners;
+        if (!lastFmOwed && !listenBrainzOwed && !pluginsListening)
+        {
+            _scrobbleTrack = null;
+            return false;
         }
 
         // Re-read here, not only at track start: "don't scrobble" picked mid-song still applies.
         if (Settings.IsScrobbleExcluded(_scrobbleTrack))
         {
             _scrobbleTrack = null;
-            return;
+            return false;
         }
 
-        // Last.fm scrobble rules (ListenBrainz mirrors them), on time actually played.
+        // Last.fm scrobble rules (ListenBrainz mirrors them), on time actually played, and
+        // Settings' "Scrobble after" share when it asks for more (GitHub #291).
         bool shouldScrobble = ScrobblePlayClock.ShouldScrobble(
-            _scrobbleTrack.Duration, _scrobbleClock.Played(DateTime.UtcNow));
+            _scrobbleTrack.Duration, _scrobbleClock.Played(DateTime.UtcNow), Settings.ScrobbleThresholdPercent);
 
         if (shouldScrobble)
         {
             var track = _scrobbleTrack;
             var startedAt = _scrobbleClock.StartedAt;
-            var pending = new List<Task>(2);
-            if (lastFmActive)
-                pending.Add(_lastFm.ScrobbleAsync(track, startedAt));
-            if (listenBrainzActive)
-                pending.Add(_listenBrainz.ScrobbleAsync(track, startedAt));
 
             // Exposed so shutdown can await it. Fire-and-forget here meant the outbound
             // HTTP request was killed with the process — the last track of every session
             // silently failed to scrobble, because App.OnFrameworkInitializationCompleted
-            // calls desktop.Shutdown() as soon as ShutdownAsync returns.
-            _pendingScrobbles = pending.Count > 0 ? Task.WhenAll(pending) : Task.CompletedTask;
+            // calls desktop.Shutdown() as soon as ShutdownAsync returns. The play is in the
+            // queue file before the send starts, so one cut short goes out at the next start.
+            _pendingScrobbles = QueueScrobbleAsync(track, startedAt, lastFmOwed, listenBrainzOwed);
 
             if (pluginsListening)
             {
@@ -3476,6 +4672,27 @@ public partial class MainWindowViewModel : ViewModelBase
         }
 
         _scrobbleTrack = null;
+        return shouldScrobble;
+    }
+
+    /// <summary>
+    /// GitHub #197: the services a counted play is owed to. Each one turned on and either signed in,
+    /// or signed out without the user asking for it — a session Last.fm expired, or a login only
+    /// another computer sharing the data folder can read: the account name stays then, while Log Out
+    /// clears it. Those plays wait in the queue and go out once the service is signed in again.
+    /// </summary>
+    private (bool LastFm, bool ListenBrainz) ScrobbleTargets() =>
+        (Settings.LastFmScrobblingEnabled && (_lastFm.IsAuthenticated || !string.IsNullOrEmpty(Settings.LastFmUsername)),
+         Settings.ListenBrainzScrobblingEnabled && (_listenBrainz.IsAuthenticated || !string.IsNullOrEmpty(Settings.ListenBrainzUsername)));
+
+    /// <summary>Queues a counted play for the services named, then sends what is queued (GitHub #197).</summary>
+    private Task QueueScrobbleAsync(Track track, DateTime startedAt, bool lastFm, bool listenBrainz)
+    {
+        if (!lastFm && !listenBrainz) return Task.CompletedTask;
+        var utc = startedAt.Kind == DateTimeKind.Local ? startedAt.ToUniversalTime() : DateTime.SpecifyKind(startedAt, DateTimeKind.Utc);
+        _scrobbleQueue.Add(new ScrobbleEntry(track.Artist ?? string.Empty, track.Title ?? string.Empty, track.Album,
+            (int)Math.Max(0, track.Duration.TotalSeconds), new DateTimeOffset(utc).ToUnixTimeSeconds()), lastFm, listenBrainz);
+        return _scrobbleQueue.FlushAsync(now: true);
     }
 
     /// <summary>Whether a phone's plays go on to Last.fm and ListenBrainz from here (signed in and
@@ -3486,18 +4703,16 @@ public partial class MainWindowViewModel : ViewModelBase
     /// <summary>
     /// A play from a phone in Through Computer mode (the server's scrobble call): the phone already
     /// applied the scrobble rule on its played time, and marks the plays it sent itself so they never
-    /// come here. This computer's own choices still decide: each service signed in and on, and its
-    /// "don't scrobble" songs, albums and artists. Sent with the phone's start time, as a desktop
-    /// play is. Plugins' OnTrackScrobbled is for this computer's own playback and is not raised.
+    /// come here. This computer's own choices still decide: each service on (and signed in, or
+    /// waiting for a sign-in, see <see cref="ScrobbleTargets"/>), and its "don't scrobble" songs,
+    /// albums and artists. Sent with the phone's start time through the same queue as a desktop
+    /// play. Plugins' OnTrackScrobbled is for this computer's own playback and is not raised.
     /// </summary>
     public Task ForwardPhoneScrobbleAsync(Track track, DateTime startedAtUtc)
     {
         if (Settings.IsScrobbleExcluded(track)) return Task.CompletedTask;
-        var (lastFmActive, listenBrainzActive) = PhoneScrobbleServices;
-        var pending = new List<Task>(2);
-        if (lastFmActive) pending.Add(_lastFm.ScrobbleAsync(track, startedAtUtc));
-        if (listenBrainzActive) pending.Add(_listenBrainz.ScrobbleAsync(track, startedAtUtc));
-        return pending.Count > 0 ? Task.WhenAll(pending) : Task.CompletedTask;
+        var (lastFm, listenBrainz) = ScrobbleTargets();
+        return QueueScrobbleAsync(track, startedAtUtc, lastFm, listenBrainz);
     }
 
     /// <summary>In-flight scrobble posts from the most recent track transition.</summary>
@@ -3512,6 +4727,69 @@ public partial class MainWindowViewModel : ViewModelBase
         catch (Exception ex) { Debug.WriteLine($"[MainWindowVM] Final scrobble flush: {ex.Message}"); }
     }
 
+    /// <summary>The capped log took its oldest plays out (see
+    /// <see cref="Noctis.Services.IPlayHistoryService.PlaysTrimmed"/>): their days are saved for
+    /// the Wrap from <paramref name="before"/>, the log that still holds them, off the UI thread.
+    /// At the cap every play trims one, so the days already saved are checked first.</summary>
+    private void OnPlaysTrimmedForWrap(IReadOnlyList<PlayHistoryEvent> before, int count)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var archive = App.Services?.GetService<IWrapArchiveService>() ?? new WrapArchiveService();
+                var dates = new HashSet<DateTime>();
+                for (var i = 0; i < count && i < before.Count; i++) dates.Add(before[i].PlayedAtUtc.ToLocalTime().Date);
+                var missing = archive.MissingDays(dates);
+                if (missing.Count == 0) return;
+                var tracksById = _library.Tracks.ToDictionary(t => t.Id);
+                archive.ArchiveDays(before, tracksById, missing);
+            }
+            catch (Exception ex)
+            {
+                DebugLogger.Error(DebugLogger.Category.Error, "WrapArchive.PlaysTrimmed", ex.Message);
+            }
+        });
+    }
+
+    /// <summary>Plays left the log (see <see cref="Noctis.Services.IPlayHistoryService.PlaysLeft"/>):
+    /// a saved Wrap day they were on takes them out, off the UI thread.</summary>
+    private void OnPlaysLeftForWrap(IReadOnlyList<PlayHistoryEvent> removed)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var archive = App.Services?.GetService<IWrapArchiveService>() ?? new WrapArchiveService();
+                var tracksById = _library.Tracks.ToDictionary(t => t.Id);
+                archive.PlaysLeftSavedDays(removed, _playHistory.Events, tracksById);
+            }
+            catch (Exception ex)
+            {
+                DebugLogger.Error(DebugLogger.Category.Error, "WrapArchive.PlaysLeft", ex.Message);
+            }
+        });
+    }
+
+    /// <summary>The play log lost or gained plays of a time span (see
+    /// <see cref="Noctis.Services.IPlayHistoryService.PlaysChanged"/>): the saved Wrap periods it
+    /// touches are rebuilt off the UI thread.</summary>
+    private void OnPlaysChangedForWrap(DateTime fromUtc, DateTime toUtc, bool arrived)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var archive = App.Services?.GetService<IWrapArchiveService>() ?? new WrapArchiveService();
+                var tracksById = _library.Tracks.ToDictionary(t => t.Id);
+                archive.PlaysRemoved(fromUtc, toUtc, _playHistory.Events, tracksById, onlyIfLogCovers: arrived);
+            }
+            catch (Exception ex)
+            {
+                DebugLogger.Error(DebugLogger.Category.Error, "WrapArchive.PlaysChanged", ex.Message);
+            }
+        });
+    }
 }
 
 

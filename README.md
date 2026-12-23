@@ -45,6 +45,9 @@ winget install heartached.Noctis
 # Scoop (add the bucket once, then install)
 scoop bucket add extras
 scoop install extras/noctis
+
+# Chocolatey (in a terminal run as administrator)
+choco install noctis
 ```
 
 The Scoop package keeps its library and settings in Scoop's `persist\noctis\data`
@@ -53,9 +56,12 @@ folder, so it starts with its own library rather than an installer copy's.
 Or download the installer or portable zip from the
 [latest release](https://github.com/heartached/Noctis/releases/latest).
 
-**macOS and Linux**: download the `.dmg`, the AppImage (x64) or the `.tar.gz` (x64 and ARM64) from the
+**macOS and Linux**: download the `.dmg`, the `.deb` (x64, for Debian, Ubuntu, Mint, Zorin OS
+and other Debian-based distros), the AppImage (x64) or the `.tar.gz` (x64 and ARM64) from the
 [latest release](https://github.com/heartached/Noctis/releases/latest).
-Both ship with everything they need, so there is nothing else to install.
+The `.dmg` and the AppImage ship with everything they need. The `.deb` installs VLC's libraries
+from your distro as dependencies, and the `.tar.gz` needs them installed (see
+[libvlc](#native-dependency-libvlc) below).
 
 **Self-hosting**: `noctis-server` is the same library scanner and OpenSubsonic API
 without a window, for a NAS, a VPS or Docker. Grab `noctis-server-linux-x64.tar.gz`
@@ -65,94 +71,87 @@ or `noctis-server-linux-arm64.tar.gz` from the
 ```sh
 docker build -t noctis-server .
 docker run -d --name noctis -p 4747:4747 -v /path/to/music:/music:ro -v noctis-data:/data noctis-server
-docker exec -it noctis /app/noctis-server user add alice
+docker exec -it -u app noctis /app/noctis-server user add alice
 ```
 
 Options and client notes are in [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
+**Windows 7 (community port)**: Noctis itself needs Windows 10 or newer. A community
+member keeps an unofficial Windows 7 port at
+[majordark8139/Noctis](https://github.com/majordark8139/Noctis). It is not built,
+tested or supported by this project, so use it at your own risk and report its
+problems on that repository.
+
 ---
 
-## Features
+<h2 align="center">Features</h2>
 
-### Sound
+<table>
+<tr>
+<td width="50%" valign="top" align="center">
 
-- [x] Plays FLAC, ALAC, WAV, AIFF, APE, WavPack, MP3, AAC, OGG, Opus, WMA, M4A and M4B audiobooks
-- [x] Bit-perfect exclusive output on Windows
-- [x] Parametric EQ with presets, and a saved preset per track if you want one
-- [x] Gapless playback, crossfade and AutoMix transitions
-- [x] ReplayGain and Sound Check volume leveling
-- [x] Automatic BPM and musical key detection
-- [x] Track Radio and Autoplay keep the music going when the queue runs out
-- [x] Batch converter between formats (ffmpeg)
-- [x] Audio CD playback
-- [x] Multi-channel upmix, and pitch shift independent of playback speed
-- [x] Spectrogram window and an audio visualizer (Bars, Mirror, Wave)
+**Playback**
 
-### Library
+- **Plays almost anything** — FLAC, ALAC, WAV, AIFF, APE, WavPack, MP3, AAC, OGG, Opus, WMA and more, plus audio CDs.
+- **Bit-perfect exclusive output** on Windows, at each track's own sample rate.
+- **Gapless playback with true crossfade**, adjustable 1–12s.
+- **AutoMix** — blends one song into the next using tempo and key.
+- **ReplayGain** — track, album or auto, with a built-in loudness scanner.
+- **Equalizer** — up to 10 bands, 18 presets and a curve you can drag.
+- **Playback speed and pitch** control.
+- **Sleep timer** — with a fade out at the end.
+- **Mono audio** and **headphone surround**.
+- **Format converter** and **spectrogram**.
 
-- [x] Songs, Albums, Artists, Folders and Playlists views
-- [x] Albums split into Albums, Singles and EPs
-- [x] Smart playlists, favorites, star ratings and play counts
-- [x] Full metadata editor for artwork, lyrics and per-track options
-- [x] Auto-tagging and cover art search using Deezer, MusicBrainz and Apple Music
-- [x] Drag and drop import, watched folders, bulk edits
-- [x] Playlist import from Exportify CSV, TuneMyMusic JSON and m3u files
-- [x] Duplicate finder and file organizer
-- [x] Command palette
-- [x] Listening stats with a monthly and yearly Wrap
-- [x] Artist pages with Top Songs, About, Similar Artists and fan counts from Deezer
-- [x] Playlist and album import from TIDAL and Deezer links
-- [x] Send to Folder and Open with Noctis file associations; Add from YouTube as an official plugin
-- [x] Explicit content toggle, with an Explicit badge on albums
-- [x] Group Artists By with editable separators; drag and drop for playlists and the sidebar
-- [x] Rebindable keyboard shortcuts
+**Library**
 
-### Lyrics
+- **Songs, Albums, Artists, Folders and Playlists** — with smart playlists and ratings.
+- **Tag editor** — artwork and metadata search from Deezer, MusicBrainz and Apple Music.
+- **Artist pages** — top songs, videos, biography and similar artists.
+- **Hi-Res Lossless badges** — bit depth and sample rate shown for every file.
+- **Duplicate finder and file organizer**, plus a **Wishlist** for albums you don't own yet.
+- **Playlist import and export** — M3U, CSV or JSON files, or a Deezer or TIDAL link.
+- **Command palette** — search the whole library with Ctrl+K.
+- **Listening stats** — with a Wrap for any period and a yearly Wrapped story you can save as a video.
 
-- [x] Word-by-word karaoke lyrics, Apple Music style
-- [x] Reads plain text, LRC, word-level LRC, TTML and Lyricsfile sidecars
-- [x] Auto-fetched from LRCLIB, NetEase, Musixmatch, lrc.red, Unison, Kugou and YouTube Music, cached offline
-- [x] Lyrics panel you can keep open next to any page
-- [x] Written By credits for the songwriters and producers
-- [x] Built-in lyrics editor with `.lrc` export
-- [x] Share lyrics as image cards or short clips
-- [x] Lyrics Studio: speech-to-lyrics alignment on your own machine with Whisper
-- [x] Video or GIF backgrounds on the lyrics page, per song or per album, and music videos in the artwork slot
-- [x] Global lyrics offset and lyrics import from file
+**Privacy**
 
-### Look and feel
+- **No telemetry, analytics or ads**, and no account needed.
 
-- [x] Cover Flow browsing with Carousel, Cascade and Collage layouts
-- [x] Now Playing artwork as a CD, a vinyl record or a cassette
-- [x] Animated cover art
-- [x] Ambient blurred backdrops on the lyrics page
-- [x] Themes and accent colors, plus a custom theme editor
-- [x] Liquid Glass translucent window mode
-- [x] Resizable mini player with search, queue, volume and karaoke lyrics
-- [x] Kawarp warped background, album pages tinted from the cover, accent color that can follow the album art
-- [x] Settings organized into 13 searchable pages
+</td>
+<td width="50%" valign="top" align="center">
 
-### Connect
+**Lyrics**
 
-- [x] Stream from Jellyfin, Navidrome, Airsonic, Gonic or any Subsonic server
-- [x] Built-in Noctis Server: stream your library to Symfonium, substreamer, Feishin or any Subsonic client
-- [x] Self-hosted `noctis-server` for a NAS, a VPS or Docker, see [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
-- [x] Discord Rich Presence
-- [x] Scrobble to Last.fm and ListenBrainz
-- [x] Web remote so you can control playback from your phone
-- [x] Media keys on every platform, plus Windows taskbar controls
-- [x] Artist images from Deezer
-- [x] Sleep timer, tray icon and launch at login
-- [x] Updates itself from GitHub releases
-- [x] Song progress on the Windows taskbar
+- **Word-by-word karaoke lyrics** — fetched automatically and kept offline.
+- **Reads every common format** — LRC, word-level LRC, TTML and plain text.
+- **Lyrics editor and Lyrics Studio** — time lyrics on your own machine.
+- **Full screen lyrics** — with the cover's colors behind them.
+- **Music videos** and video backgrounds on the lyrics page.
 
-### Languages
+**Look and feel**
 
-- [x] English, Arabic, French, German, Japanese, Korean, Russian, Spanish, Turkish, Simplified Chinese and Traditional Chinese
+- **Themes and accent colors** — Dark, Gray, Midnight, Ink, Smoke, Light or System, a custom theme editor and Liquid Glass.
+- **Cover Flow and animated covers** — plus vinyl, CD or cassette artwork you can drag like a DJ.
+- **Mini player** — with lyrics, queue and search.
+- **Tray icon** — close or minimize to the tray.
 
-<p align="center">
-  <img src="docs/images/discord.png" width="380" alt="Discord Rich Presence" />
-</p>
+**Connect**
+
+- **Stream from your server** — Jellyfin, Navidrome or any Subsonic server.
+- **Share your own library** with Subsonic apps, or self-host `noctis-server` ([guide](docs/SELF-HOSTING.md)).
+- **Sync between two computers** — favorites, ratings, play counts and playlists (Settings › Account & Devices).
+- **Scrobbling** to Last.fm and ListenBrainz, **Discord Rich Presence** and media keys.
+- **Plugins** — official ones a click away in Settings › Plugins.
+- **Local API** — other apps can read and control playback over HTTP ([docs](docs/LOCAL-API.md)).
+
+**Languages**
+
+English, Arabic, Dutch, French, German, Japanese, Korean, Persian, Russian, Spanish, Turkish, Simplified Chinese and Traditional Chinese
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -184,8 +183,9 @@ Supported platforms: Windows 10/11 (x64), macOS 12+ (Intel and Apple Silicon), L
 
 ### Native dependency: libvlc
 
-The released downloads already carry everything they need. This only matters if
-you are building from source.
+The released `.dmg`, AppImage and Windows downloads already carry everything they
+need, and the `.deb` pulls libvlc in as a dependency. This matters if you are building
+from source or running the Linux `.tar.gz`.
 
 - **Windows:** bundled automatically via NuGet, nothing to install.
 - **macOS:** install [VLC](https://www.videolan.org/vlc/), which Noctis loads from
@@ -194,12 +194,12 @@ you are building from source.
   ```bash
   brew install --cask vlc
   ```
-- **Linux:** install via your package manager. The `-dev` package provides the
-  unversioned `libvlc.so` symlink that the .NET loader looks for. The released
+- **Linux:** install via your package manager. Noctis loads the runtime library
+  (`libvlc.so.5`), so the `-dev` package is not needed (it works too). The released
   AppImage bundles libvlc and its plugins, so it runs without this.
   ```bash
   # Debian/Ubuntu
-  sudo apt install libvlc-dev
+  sudo apt install libvlc5 vlc-plugin-base
   # Fedora
   sudo dnf install vlc-devel
   # Arch
@@ -218,7 +218,13 @@ xattr -dr com.apple.quarantine Noctis.app   # remove Gatekeeper quarantine flag
 open Noctis.app
 ```
 
-**Linux**, using the AppImage:
+**Linux**, using the `.deb` (Debian/Ubuntu-based distros). Noctis then appears in your
+app menu and can be pinned to the dock; to update, install the next release's `.deb` the same way:
+```bash
+sudo apt install ./Noctis-linux-amd64.deb
+```
+
+Or the AppImage (needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12 or later):
 ```bash
 chmod +x Noctis-x86_64.AppImage
 ./Noctis-x86_64.AppImage
@@ -263,9 +269,30 @@ Yours Truly, heartached.
 
 ---
 
+## Privacy
+
+No telemetry. No analytics. No crash reporting. No ads. No account needed.
+
+Noctis only goes online for the features that need it: checking GitHub for a new version, fetching lyrics, artwork and metadata for your music, and talking to the services you connect yourself (Last.fm, ListenBrainz, Discord, your own media server). Your library and your listening history stay on your computer.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). The application is in review, so current releases are not signed yet.
+
+- Committers and reviewers: [heartached](https://github.com/heartached)
+- Approvers: [heartached](https://github.com/heartached)
+
+Signed files are built from this repository by GitHub Actions, and every release is approved by hand. See [Privacy](#privacy) for what the app sends over the network.
+
+---
+
 ## License
 
 MIT, see [LICENSE](LICENSE)
+
+Bundled font: [Vazirmatn](https://github.com/rastikerdar/vazirmatn) (Persian and Arabic text), SIL Open Font License 1.1, see [OFL.txt](src/Noctis.UI/Assets/Fonts/Vazirmatn/OFL.txt)
 
 ---
 

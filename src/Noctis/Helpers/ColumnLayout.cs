@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Noctis.Localization;
 
 namespace Noctis.Helpers;
 
@@ -12,7 +13,12 @@ public sealed class ColumnSpec
     public required string Key { get; init; }
 
     /// <summary>Header-menu name.</summary>
-    public string Label { get; init; } = string.Empty;
+    public string Label { get => LabelKey != null ? Loc.T(LabelKey) : _label; init => _label = value; }
+    private readonly string _label = string.Empty;
+
+    /// <summary>Localization key of <see cref="Label"/>, read on each use: a list page is built
+    /// once and kept, and a name read at build time stayed in the old language after a switch.</summary>
+    public string? LabelKey { get; init; }
 
     /// <summary>Width before the user resizes it. Ignored while <see cref="Star"/> flexes it.</summary>
     public double Width { get; init; }
@@ -83,6 +89,16 @@ public sealed class ColumnLayout
     public event Action<string, bool>? VisibilityRequested;
 
     public ColumnSpec? Find(string key) => _byKey.GetValueOrDefault(key);
+
+    /// <summary>
+    /// Columns the header menu leaves out right now (asked on each open), e.g. the Songs page
+    /// Rating column while Show Star Ratings is off (Discord 11-24, Halil).
+    /// </summary>
+    public Func<string, bool>? IsLeftOutOfMenu { get; set; }
+
+    /// <summary>The header menu's columns, in the user's order (no pinned or left-out ones).</summary>
+    public IEnumerable<ColumnSpec> MenuColumns =>
+        Ordered.Where(s => !s.Pinned && IsLeftOutOfMenu?.Invoke(s.Key) != true);
 
     /// <summary>Shown columns, left to right, the pinned ones last.</summary>
     public IReadOnlyList<ColumnSpec> Visible =>

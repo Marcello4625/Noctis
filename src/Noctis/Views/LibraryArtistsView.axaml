@@ -4,6 +4,7 @@
              xmlns:vm="using:Noctis.ViewModels"
              xmlns:m="using:Noctis.Models"
              xmlns:ctrl="using:Noctis.Controls"
+             xmlns:views="using:Noctis.Views"
              x:Class="Noctis.Views.LibraryArtistsView"
              x:DataType="vm:LibraryArtistsViewModel"
              Background="{DynamicResource AppMainBackground}">
@@ -15,6 +16,18 @@
         </Style>
         <Style Selector="Button.artist-tile:pressed /template/ ContentPresenter">
             <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <!-- Ctrl-selection (GitHub #318): the album tiles' plate (Border.select-ring, Styles.axaml),
+             as a disc a little wider than the portrait and behind it, so it shows as a tinted rim
+             with the accent outline and the photo itself is not tinted. MultiSelectHelper sets
+             .ctrl-selected (and .sel-instant on a scroll re-bind) on the disc's Panel. -->
+        <Style Selector="Panel.artist-disc.ctrl-selected > Border.select-ring">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="Panel.artist-disc.sel-instant > Border.select-ring">
+            <Setter Property="Transitions">
+                <Transitions />
+            </Setter>
         </Style>
     </UserControl.Styles>
 
@@ -35,6 +48,12 @@
                      ScrollViewer.VerticalScrollBarVisibility="Auto"
                      SelectionMode="Single"
                      AutoScrollToSelectedItem="False">
+                <!-- Rows scrolled off stay in the tree and take the next artists (11-14). -->
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <ctrl:RetainingVirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
                 <ListBox.Styles>
                     <Style Selector="ListBoxItem">
                         <Setter Property="Focusable" Value="False" />
@@ -56,13 +75,10 @@
                 </ListBox.Styles>
                 <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="m:ArtistRow">
-                        <ItemsControl ItemsSource="{Binding Artists}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <UniformGrid Columns="{Binding $parent[UserControl].((vm:LibraryArtistsViewModel)DataContext).GridColumns, FallbackValue=7}" Rows="1" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
+                        <!-- A row re-used for other artists keeps its tiles (TileRow, 11-14). -->
+                        <ctrl:TileRow RebindSameItems="True" Items="{Binding Artists}"
+                                      Columns="{Binding $parent[UserControl].((vm:LibraryArtistsViewModel)DataContext).GridColumns, FallbackValue=7}" Rows="1">
+                            <ctrl:TileRow.ItemTemplate>
                                 <DataTemplate DataType="{x:Type m:Artist}">
                                     <!-- Only the portrait circle is interactive: the Button IS the circle
                                          (fixed square + elliptical Clip, which Avalonia hit-testing honours),
@@ -70,7 +86,8 @@
                                          the name underneath no longer open the artist. -->
                                     <StackPanel Spacing="10" HorizontalAlignment="Center" Margin="4,6">
                                     <!-- 190px disc (user ask 09-15, up from 160); the artist page's Similar Artists tiles match. -->
-                                    <Panel HorizontalAlignment="Center" Width="190" Height="190">
+                                    <Panel Classes="artist-disc" HorizontalAlignment="Center" Width="190" Height="190">
+                                    <Border Classes="select-ring" Margin="-6" CornerRadius="101" />
                                     <Button Classes="artist-tile"
                                             AutomationProperties.Name="{Binding Name}"
                                             Focusable="False"
@@ -84,6 +101,7 @@
                                             Cursor="Hand"
                                             Command="{Binding $parent[UserControl].((vm:LibraryArtistsViewModel)DataContext).OpenArtistCommand, FallbackValue={x:Null}}"
                                             CommandParameter="{Binding}"
+                                            Loaded="OnArtistTileLoaded"
                                             ContextRequested="OnArtistTileContextRequested">
                                         <Button.Clip>
                                             <EllipseGeometry Center="95,95" RadiusX="95" RadiusY="95" />
@@ -124,7 +142,7 @@
                                             Margin="0,0,6,6"
                                             IsHitTestVisible="False"
                                             IsVisible="{Binding IsFavorite}">
-                                        <Path Data="{StaticResource StarIcon}" Stretch="Uniform" Width="15" Height="15" Fill="{DynamicResource AccentColorBrush}"
+                                        <Path Data="{StaticResource StarIcon}" Stretch="Uniform" Width="15" Height="15" Fill="{DynamicResource StarGoldBrush}"
                                               HorizontalAlignment="Center"
                                               VerticalAlignment="Center" />
                                     </Border>
@@ -139,13 +157,38 @@
                                                              TextAlignment="Center"
                                                              MaxWidth="198"
                                                              HorizontalAlignment="Center" />
+                                    <!-- GitHub #233: "3 albums · 41 songs", built with the rows (Artist.CountsLine),
+                                         so a scrolled-in tile binds a ready string. Every tile has one, so the
+                                         rows stay one height. Pulled up under the name, not the panel's 10px gap. -->
+                                    <TextBlock Text="{Binding CountsLine}"
+                                               Margin="0,-8,0,0"
+                                               FontSize="12"
+                                               Opacity="0.55"
+                                               TextWrapping="NoWrap"
+                                               MaxLines="1"
+                                               TextTrimming="CharacterEllipsis"
+                                               TextAlignment="Center"
+                                               MaxWidth="198"
+                                               HorizontalAlignment="Center" />
                                     </StackPanel>
                                 </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                            </ctrl:TileRow.ItemTemplate>
+                        </ctrl:TileRow>
                     </DataTemplate>
                 </ListBox.ItemTemplate>
             </ListBox>
+
+            <!-- Rubber-band selection, as on Albums and Favorites (GitHub #318): placed from code
+                 while a drag that began on empty space (the page margins, the gaps between the
+                 portraits) sweeps the grid. -->
+            <Canvas x:Name="BandLayer" IsHitTestVisible="False" ClipToBounds="True">
+                <Border x:Name="BandRect"
+                        IsVisible="False"
+                        CornerRadius="3"
+                        BorderThickness="1"
+                        Background="{DynamicResource SelectionFillBrush}"
+                        BorderBrush="{DynamicResource SelectionStrokeBrush}" />
+            </Canvas>
 
             <!-- List view (Discord, vari): one row per artist, laid out like the Songs page —
                  the same header buttons, row-body box, stripe and hover. The
@@ -167,6 +210,8 @@
                             Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Center" HorizontalAlignment="Center" />
                     <Button ctrl:ColumnsPanel.Column="Time" Content="{loc:T LibraryArtists.ColumnTime}" Command="{Binding SortByColumnCommand}" CommandParameter="time"
                             Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Center" HorizontalAlignment="Center" />
+                    <Button ctrl:ColumnsPanel.Column="Plays" Content="{loc:T LibraryArtists.ColumnPlays}" Command="{Binding SortByColumnCommand}" CommandParameter="plays"
+                            Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Center" HorizontalAlignment="Center" />
                     <Button ctrl:ColumnsPanel.Column="Genre" Content="{loc:T LibraryArtists.ColumnGenre}" Command="{Binding SortByColumnCommand}" CommandParameter="genre"
                             Background="Transparent" BorderThickness="0" Padding="0" MinWidth="0" FontSize="12" FontWeight="SemiBold" Opacity="0.7" Cursor="Hand" HorizontalContentAlignment="Left" HorizontalAlignment="Left" />
                 </ctrl:ColumnHeaderPanel>
@@ -187,6 +232,12 @@
                          Padding="0,0,0,115"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          ScrollViewer.VerticalScrollBarVisibility="Auto">
+                    <!-- Rows scrolled off stay in the tree and take the next artist (11-14). -->
+                    <ListBox.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <ctrl:RetainingVirtualizingStackPanel />
+                        </ItemsPanelTemplate>
+                    </ListBox.ItemsPanel>
                     <ListBox.Styles>
                         <Style Selector="ListBoxItem">
                             <Setter Property="Focusable" Value="False" />
@@ -228,11 +279,10 @@
                         <Style Selector="Border.row-body:pointerover">
                             <Setter Property="Background" Value="{DynamicResource TrackListHoverBrush}" />
                         </Style>
-                        <!-- Last, so it wins on striped and hovered rows: the selected row (click or
-                             arrow keys) takes the Songs list's selection wash. -->
-                        <Style Selector="ListBox.artist-list ListBoxItem:selected Border.row-body">
-                            <Setter Property="Background" Value="{DynamicResource TrackListMultiSelectBrush}" />
-                        </Style>
+                        <!-- The selected rows (a click, the arrow keys, Ctrl / Shift + click, Ctrl+A)
+                             carry .ctrl-selected and show the Songs list's selection plate (the row
+                             template's select-ring, GitHub #318); the ListBox's own :selected row is
+                             only the keyboard's place and paints nothing of its own. -->
                     </ListBox.Styles>
                     <ListBox.ItemTemplate>
                         <DataTemplate x:DataType="m:ArtistListRow">
@@ -267,7 +317,7 @@
                                                     Margin="0,0,-3,-3"
                                                     IsHitTestVisible="False"
                                                     IsVisible="{Binding IsFavorite}">
-                                                <Path Data="{StaticResource StarIcon}" Stretch="Uniform" Width="9" Height="9" Fill="{DynamicResource AccentColorBrush}"
+                                                <Path Data="{StaticResource StarIcon}" Stretch="Uniform" Width="9" Height="9" Fill="{DynamicResource StarGoldBrush}"
                                                       HorizontalAlignment="Center"
                                                       VerticalAlignment="Center" />
                                             </Border>
@@ -293,6 +343,10 @@
                                     </Border>
                                     <Border ctrl:ColumnsPanel.Column="Time">
                                         <TextBlock Text="{Binding DurationFormatted}" FontSize="12" Opacity="0.5"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Border ctrl:ColumnsPanel.Column="Plays">
+                                        <TextBlock Text="{Binding PlayCount}" FontSize="12" Opacity="0.5"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <Border ctrl:ColumnsPanel.Column="Genre">
@@ -332,13 +386,26 @@
                         VerticalAlignment="Center"
                         Spacing="8">
                 <TextBlock Text="{loc:T LibraryArtists.NoArtistsFound}"
-                           IsVisible="{Binding !HasActiveFilter}"
+                           IsVisible="{Binding IsNoArtistsState}"
                            FontSize="18"
                            Opacity="0.5"
                            HorizontalAlignment="Center"
                            TextAlignment="Center" />
                 <TextBlock Text="{loc:T LibraryArtists.AddMusicFoldersSettings}"
-                           IsVisible="{Binding !HasActiveFilter}"
+                           IsVisible="{Binding IsNoArtistsState}"
+                           FontSize="13"
+                           Opacity="0.3"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center" />
+                <!-- GitHub #233: every artist is under the Hide Small Artists threshold. -->
+                <TextBlock Text="{loc:T LibraryArtists.AllArtistsHidden}"
+                           IsVisible="{Binding IsSmallArtistsHiddenState}"
+                           FontSize="18"
+                           Opacity="0.5"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center" />
+                <TextBlock Text="{loc:T LibraryArtists.AllArtistsHiddenHint}"
+                           IsVisible="{Binding IsSmallArtistsHiddenState}"
                            FontSize="13"
                            Opacity="0.3"
                            HorizontalAlignment="Center"
@@ -356,6 +423,11 @@
                            HorizontalAlignment="Center"
                            TextAlignment="Center" />
             </StackPanel>
+
+            <!-- GitHub #318: the Songs page's floating selection bar, for two or more artists
+                 (their songs to a playlist, or next in the queue). -->
+            <views:TrackSelectionBar x:Name="SelectionBar"
+                                     DataContext="{Binding Selection}" />
         </Grid>
 
         </DockPanel>

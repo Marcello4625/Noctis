@@ -6,6 +6,7 @@ using Android.OS;
 using Android.Views;
 using Avalonia.Android;
 using Noctis.Android.Services;
+using Noctis.Mobile.Services;
 using Noctis.Services;
 
 namespace Noctis.Android;
@@ -18,6 +19,10 @@ namespace Noctis.Android;
     MainLauncher = true,
     LaunchMode = LaunchMode.SingleTask,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.UiMode | ConfigChanges.FontScale)]
+// A music app to the system (Duckyvictus 11-25): what Intent.makeMainSelectorActivity(ACTION_MAIN,
+// CATEGORY_APP_MUSIC) and "default music app" pickers look for. Its own filter, beside the launcher one
+// MainLauncher makes, so the app drawer still shows one icon.
+[IntentFilter(new[] { Intent.ActionMain }, Categories = new[] { Intent.CategoryAppMusic, Intent.CategoryDefault })]
 public class MainActivity : AvaloniaMainActivity
 {
     private const int PickFolderRequest = 4242;
@@ -34,6 +39,18 @@ public class MainActivity : AvaloniaMainActivity
     private TaskCompletionSource<IReadOnlyList<global::Android.Net.Uri>>? _openDocuments;
     private TaskCompletionSource<bool>? _permission;
 
+    /// <summary>The notification dialog's pending answer, and when it was asked. Static: an activity
+    /// recreated while Android's dialog is up gets the answer, and resolves the same task.</summary>
+    private static TaskCompletionSource<NotificationAnswer>? _notificationAnswer;
+    private static long _notificationAskedAt;
+    private static bool _notificationExplainBefore;
+
+    /// <summary>Notifications were refused before: how an answer without a dialog is told from a
+    /// refusal in it (<see cref="NotificationAnswers"/>).</summary>
+    private const string NotificationsRefusedKey = "notifications_refused";
+
+    private ISharedPreferences? PermissionPrefs => GetSharedPreferences("noctis_permissions", FileCreationMode.Private);
+
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         Current = this;
@@ -41,7 +58,8 @@ public class MainActivity : AvaloniaMainActivity
         // After base.OnCreate: AvaloniaActivity registers its OnBackPressedCallback there, and
         // this event is raised from it.
         BackRequested += OnBackRequested;
-        RequestNotificationPermission();
+        // No notification permission asked here any more (GitHub #316): the app explains it first
+        // and asks from there (NotificationsViewModel, RequestNotificationPermissionAsync).
     }
 
     /// <summary>
@@ -63,33 +81,6 @@ public class MainActivity : AvaloniaMainActivity
     private void OnBackRequested(object? sender, AndroidBackRequestedEventArgs e)
     {
         if (AndroidApp.Current?.TryHandleSystemBack() == true) e.Handled = true;
-    }
-
-    /// <summary>
-    /// Asks for POST_NOTIFICATIONS, which from API 33 is a runtime permission: declaring it in
-    /// the manifest is not enough, and without it Media3's media notification and the
-    /// lock-screen card it backs are silently dropped. The activity is the only place that can
-    /// ask — a service cannot show the dialog — and this is the earliest point it exists.
-    /// Refusal is not handled beyond this: the service still runs in the foreground (a
-    /// foreground service whose notification cannot be shown is still a foreground service),
-    /// so playback and its process priority are unaffected, only the card is missing. Android
-    /// itself auto-denies after two refusals, so re-asking on a later launch costs nothing and
-    /// picks the permission up if the user grants it in Settings.
-    /// </summary>
-    private void RequestNotificationPermission()
-    {
-        if (Build.VERSION.SdkInt < BuildVersionCodes.Tiramisu) return;   // install-granted before 33
-        try
-        {
-            if (CheckSelfPermission(global::Android.Manifest.Permission.PostNotifications) == Permission.Granted) return;
-            RequestPermissions(new[] { global::Android.Manifest.Permission.PostNotifications }, PostNotificationsRequest);
-        }
-        catch (Exception ex)
-        {
-            // Never take the app down over a notification: a permission request can throw if
-            // the activity is already finishing when it lands here.
-            DebugLog.Write("Android", $"POST_NOTIFICATIONS request failed: {ex.Message}");
-        }
     }
 
     /// <summary>
@@ -169,6 +160,14 @@ public class MainActivity : AvaloniaMainActivity
         // And a pending permission dialog: its answer would land on the new instance.
         _permission?.TrySetResult(false);
         _permission = null;
+        // The notification dialog's answer reaches an activity recreated for a configuration change
+        // (the task is static); one that ends for good leaves no one to answer, so it ends here.
+        // The permission itself is read again on the next resume.
+        if (!IsChangingConfigurations)
+        {
+            _notificationAnswer?.TrySetResult(NotificationAnswer.Refused);
+            _notificationAnswer = null;
+        }
         BackRequested -= OnBackRequested;
         AndroidFrameRate.Instance.Detach(this);
         if (ReferenceEquals(Current, this)) Current = null;
@@ -205,9 +204,58 @@ public class MainActivity : AvaloniaMainActivity
         return _permission.Task;
     }
 
+    /// <summary>
+    /// Shows Android's dialog for POST_NOTIFICATIONS (API 33+), after the app said what it is for
+    /// (NotificationsViewModel). Refused, the dialog was dismissed, or Android answered without a
+    /// dialog (refused for good, <see cref="NotificationAnswers"/>),
+    /// which the caller turns into the app's notification settings. Refusal costs the download
+    /// notification only: playback and its foreground service are unaffected.
+    /// </summary>
+    public Task<NotificationAnswer> RequestNotificationPermissionAsync()
+    {
+        if (Build.VERSION.SdkInt < BuildVersionCodes.Tiramisu) return Task.FromResult(NotificationAnswer.Allowed);
+        if (_notificationAnswer is { Task.IsCompleted: false } pending) return pending.Task;
+        var answer = new TaskCompletionSource<NotificationAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _notificationAnswer = answer;
+        _notificationAskedAt = global::Android.OS.SystemClock.ElapsedRealtime();
+        _notificationExplainBefore = ShouldShowRequestPermissionRationale(global::Android.Manifest.Permission.PostNotifications);
+        try
+        {
+            RequestPermissions(new[] { global::Android.Manifest.Permission.PostNotifications }, PostNotificationsRequest);
+        }
+        catch (Exception ex)
+        {
+            // Never take the app down over a notification: a request can throw if the activity is finishing.
+            DebugLog.Write("Android", $"POST_NOTIFICATIONS request failed: {ex.Message}");
+            _notificationAnswer = null;
+            answer.TrySetResult(NotificationAnswer.Refused);
+        }
+        return answer.Task;
+    }
+
     public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults)
     {
         base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PostNotificationsRequest)
+        {
+            var pendingAnswer = _notificationAnswer;
+            _notificationAnswer = null;
+            // No result at all: the request was cut short, nobody answered.
+            if (grantResults.Length == 0)
+            {
+                pendingAnswer?.TrySetResult(NotificationAnswer.Refused);
+                return;
+            }
+            var allowed = grantResults.All(r => r == Permission.Granted);
+            var elapsed = global::Android.OS.SystemClock.ElapsedRealtime() - _notificationAskedAt;
+            var answer = NotificationAnswers.Read(allowed, _notificationExplainBefore,
+                ShouldShowRequestPermissionRationale(global::Android.Manifest.Permission.PostNotifications),
+                PermissionPrefs?.GetBoolean(NotificationsRefusedKey, false) ?? false, elapsed);
+            PermissionPrefs?.Edit()?.PutBoolean(NotificationsRefusedKey, !allowed)?.Apply();
+            DebugLog.Write("Android", $"Notification permission answered in {elapsed} ms: {answer}");
+            pendingAnswer?.TrySetResult(answer);
+            return;
+        }
         if (requestCode != AudioPermissionRequest) return;
         var pending = _permission;
         _permission = null;
@@ -232,8 +280,9 @@ public class MainActivity : AvaloniaMainActivity
     /// <paramref name="mimeTypes"/>; resolves to the picked URIs (empty when backed out of).
     /// The grant is the one-time read the result carries: the caller reads the files at once,
     /// so no persistable permission is taken (the 128/512 cap stays for music folders).
+    /// <paramref name="multiple"/> false asks for one file.
     /// </summary>
-    public Task<IReadOnlyList<global::Android.Net.Uri>> OpenDocumentsAsync(string[] mimeTypes)
+    public Task<IReadOnlyList<global::Android.Net.Uri>> OpenDocumentsAsync(string[] mimeTypes, bool multiple = true)
     {
         _openDocuments?.TrySetResult(Array.Empty<global::Android.Net.Uri>());
         _openDocuments = new TaskCompletionSource<IReadOnlyList<global::Android.Net.Uri>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -241,7 +290,7 @@ public class MainActivity : AvaloniaMainActivity
         intent.AddCategory(Intent.CategoryOpenable);
         intent.SetType("*/*");
         intent.PutExtra(Intent.ExtraMimeTypes, mimeTypes);
-        intent.PutExtra(Intent.ExtraAllowMultiple, true);
+        intent.PutExtra(Intent.ExtraAllowMultiple, multiple);
         intent.AddFlags(ActivityFlags.GrantReadUriPermission);
         StartActivityForResult(intent, OpenDocumentsRequest);
         return _openDocuments.Task;

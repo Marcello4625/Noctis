@@ -24,6 +24,18 @@ public partial class DuplicateFinderDialog : Window
     public DuplicateFinderDialog()
     {
         InitializeComponent();
+        SizeChanged += (_, _) => SizeCard();
+    }
+
+    /// <summary>The card's width, and Link &amp; Save Space's (two releases side by side) when the
+    /// window has room.</summary>
+    private const double CardWidth = 720, LinkCardWidth = 900, CardWindowMargin = 48, NarrowBelow = 840;
+
+    private void SizeCard()
+    {
+        var width = _vm?.IsLinkMode == true ? Math.Clamp(Bounds.Width - CardWindowMargin, CardWidth, LinkCardWidth) : CardWidth;
+        DialogCard.Width = width;
+        DialogCard.Classes.Set("narrow", width < NarrowBelow);
     }
 
     public DuplicateFinderDialog(DuplicateFinderViewModel vm) : this()
@@ -32,6 +44,8 @@ public partial class DuplicateFinderDialog : Window
         // PillDialogHost turns this into the animated close; nothing is returned through
         // Close(result), so the deferred close loses nothing.
         vm.Closed += (_, _) => Close();
+        // The delete question must open over this window, not the main one it covers.
+        vm.Confirm = message => ConfirmationDialog.ShowAsync(this, message);
         _vm = vm;
         vm.PropertyChanged += OnVmPropertyChanged;
         Opened += (_, _) => { if (vm.IsBusy) StartSpin(); };
@@ -40,6 +54,7 @@ public partial class DuplicateFinderDialog : Window
 
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(DuplicateFinderViewModel.IsLinkMode)) SizeCard();
         if (e.PropertyName != nameof(DuplicateFinderViewModel.IsBusy) || _vm is null) return;
         if (_vm.IsBusy) StartSpin();
         else if (_spinning) _restAt = Math.Ceiling((Spin.Angle + 1) / 360) * 360; // at least a little more turn

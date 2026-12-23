@@ -30,17 +30,11 @@ public partial class SettingsViewModel
     /// <summary>QR mode, but no code can be shown (no account yet, no LAN address): say so.</summary>
     public bool ShowsQrUnavailable => !IsManualPairing && !HasPairingQr;
 
-    /// <summary>The phone card's quieter corner: this PC's name, the API key for other apps.</summary>
-    [ObservableProperty] private bool _isPhoneAdvancedOpen;
-
     [RelayCommand]
     private void ShowQrPairing() => IsManualPairing = false;
 
     [RelayCommand]
     private void ShowManualPairing() => IsManualPairing = true;
-
-    [RelayCommand]
-    private void TogglePhoneAdvanced() => IsPhoneAdvancedOpen = !IsPhoneAdvancedOpen;
 
     /// <summary>New code: the shown one stops working and a fresh one takes its place.</summary>
     [RelayCommand]
@@ -97,7 +91,9 @@ public partial class SettingsViewModel
                 return;
             }
             var secret = server.IssuePairingCode(account.Name, out var expiresUtc);
-            var payload = PairingPayload.Build(hosts, server.Port, NoctisServerFingerprint, secret);
+            // With the computer's public address when it has one: a phone that is not at home
+            // signs in through it (and needs the phone app of 12-12 or later to read the code).
+            var payload = PairingPayload.Build(hosts, server.Port, NoctisServerFingerprint, secret, NoctisServerPublicUrl);
             SetPairingQr(QrCodeBitmap.TryRender(payload));
             _pairingQrExpiresUtc = expiresUtc;
             UpdatePairingCountdown(renew: false);
@@ -142,8 +138,26 @@ public partial class SettingsViewModel
         if (IsPairingVisible) RefreshPairingQr();
     }
 
-    /// <summary>The main window left Settings: the pairing panel folds, which kills its code.</summary>
-    public void OnSettingsLeft() => IsPairingVisible = false;
+    /// <summary>The main window left Settings: the pairing panel folds, which kills its code,
+    /// and the Account &amp; Devices tab's red texts go at once (owner 12-12: coming back to
+    /// Settings, an old "That address doesn't lead to Noctis" was still there).</summary>
+    public void OnSettingsLeft()
+    {
+        IsPairingVisible = false;
+        // The devices' minute ticker is the open tab's: closed on Account & Devices, it went on
+        // reading the key store and the sync ledger on the UI thread once a minute for good.
+        SetPhoneDevicesTicker(false);
+        // Statistics' play-log watch is the shown tab's too.
+        StopStatsWatch();
+        ComputerLinkError = string.Empty;
+        GuestError = string.Empty;
+        CancelStorageRefresh();
+        CloseIntegrationPopup();
+        // The search goes with the sheet: kept, it hid every card of the page the next open
+        // landed on (the island's quick playlist button opens Player, Home's Open Settings Library).
+        SearchQuery = string.Empty;
+        CloseDestructiveConfirms();
+    }
 
     private void SetPairingQr(Avalonia.Media.Imaging.Bitmap? qr)
     {

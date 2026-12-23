@@ -8,7 +8,8 @@
              x:Class="Noctis.Mobile.Views.ShellView"
              x:DataType="vm:ShellViewModel"
              views:RowMark.Mode="{Binding SongRowMark}"
-             Background="{DynamicResource PhoneBackgroundBrush}">
+             controls:GlassPanel.ReduceGlass="{Binding ReduceGlass}"
+             FlowDirection="{Binding FlowDirection}">
 
     <UserControl.Styles>
         <StyleInclude Source="avares://Noctis.Mobile/Views/MobileStyles.axaml" />
@@ -43,6 +44,12 @@
         </DataTemplate>
         <DataTemplate DataType="vm:AccountPageViewModel">
             <views:AccountPage />
+        </DataTemplate>
+        <DataTemplate DataType="vm:ComputerRemotePageViewModel">
+            <views:ComputerRemotePage />
+        </DataTemplate>
+        <DataTemplate DataType="vm:AddSongsPageViewModel">
+            <views:AddSongsPage />
         </DataTemplate>
     </UserControl.DataTemplates>
 
@@ -107,6 +114,8 @@
          is the Queue sheet, which keeps the tab bar under it (the owner's mockup): the
          code-behind raises the chrome over the overlays while the Queue page is on screen. -->
     <Grid>
+        <!-- The window's page brush, its own layer: a Background's mesh is drawn directly. -->
+        <views:PageBackdrop Brush="{DynamicResource PhoneBackgroundBrush}" />
         <!-- The app under a sheet: it steps back and dims while Settings or Now Playing is up
              (ShellView.ApplyBackdrop). The chrome steps back with it from its own layer. -->
         <Panel Name="AppLayer">
@@ -116,7 +125,8 @@
                      page brush itself, over the same slot as a pushed page's: with a Background
                      mesh on, the roots and the page are one mesh, stretched alike, so nothing jumps
                      as one slides over the other (the window's own copy spans the status bar too). -->
-                <Panel Name="RootLayer" Background="{DynamicResource PhoneBackgroundBrush}">
+                <Panel Name="RootLayer">
+                    <views:PageBackdrop Name="RootBackdrop" Brush="{DynamicResource PhoneBackgroundBrush}" />
                     <views:HomePage DataContext="{Binding}" IsVisible="{Binding IsHomeSelected}" />
                     <views:LibraryPage DataContext="{Binding}" IsVisible="{Binding IsLibrarySelected}" />
                     <views:SearchPage DataContext="{Binding Search}" IsVisible="{Binding $parent[views:ShellView].((vm:ShellViewModel)DataContext).IsSearchSelected}" />
@@ -127,7 +137,7 @@
                             <views:FitWidth Name="PlaylistsTitleFit" VerticalAlignment="Center">
                                 <TextBlock Name="PlaylistsTitle" Classes="title" Text="{loc:T Nav.Playlists}" TextTrimming="CharacterEllipsis" />
                             </views:FitWidth>
-                            <views:PlaylistTools Grid.Column="1" VerticalAlignment="Center" DataContext="{Binding PlaylistsRoot}" />
+                            <views:PlaylistTools Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" DataContext="{Binding PlaylistsRoot}" />
                             <views:ProfileButton Grid.Column="2" Name="PlaylistsProfile" Margin="10,0,0,0" VerticalAlignment="Center"
                                                  AvatarPath="{Binding ProfileAvatarPath}" Command="{Binding OpenSettingsCommand}" />
                         </Grid>
@@ -139,11 +149,49 @@
                             <views:FitWidth Name="FavoritesTitleFit" VerticalAlignment="Center">
                                 <TextBlock Name="FavoritesTitle" Classes="title" Text="{loc:T Nav.Favorites}" TextTrimming="CharacterEllipsis" />
                             </views:FitWidth>
-                            <views:ListTools Grid.Column="1" VerticalAlignment="Center" DataContext="{Binding FavoritesRoot}" />
+                            <views:ListTools Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" DataContext="{Binding FavoritesRoot}" />
                             <views:ProfileButton Grid.Column="2" Name="FavoritesProfile" Margin="10,0,0,0" VerticalAlignment="Center"
                                                  AvatarPath="{Binding ProfileAvatarPath}" Command="{Binding OpenSettingsCommand}" />
                         </Grid>
                         <ContentControl Grid.Row="1" Name="FavoritesHost" Content="{Binding FavoritesRoot}"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                    </Grid>
+                    <!-- Songs, Albums and Artists as tabs (Settings › Tab Bar): the Library rows' pages,
+                         embedded under the tab's own header as Favorites is. Their roots exist once the
+                         tab has been on the bar (ShellViewModel.SongsRoot); before that the hosts are empty. -->
+                    <Grid Name="SongsRoot" RowDefinitions="Auto,*" IsVisible="{Binding IsSongsSelected}">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Classes="tab-header">
+                            <views:FitWidth Name="SongsTitleFit" VerticalAlignment="Center">
+                                <TextBlock Name="SongsTitle" Classes="title" Text="{loc:T Nav.Songs}" TextTrimming="CharacterEllipsis" />
+                            </views:FitWidth>
+                            <views:ListTools Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" DataContext="{Binding SongsRoot}" />
+                            <views:ProfileButton Grid.Column="2" Name="SongsProfile" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                 AvatarPath="{Binding ProfileAvatarPath}" Command="{Binding OpenSettingsCommand}" />
+                        </Grid>
+                        <ContentControl Grid.Row="1" Name="SongsHost" Content="{Binding SongsRoot}"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                    </Grid>
+                    <Grid Name="AlbumsRoot" RowDefinitions="Auto,*" IsVisible="{Binding IsAlbumsSelected}">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Classes="tab-header">
+                            <views:FitWidth Name="AlbumsTitleFit" VerticalAlignment="Center">
+                                <TextBlock Name="AlbumsTitle" Classes="title" Text="{loc:T Nav.Albums}" TextTrimming="CharacterEllipsis" />
+                            </views:FitWidth>
+                            <views:AlbumTools Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" DataContext="{Binding AlbumsRoot}" />
+                            <views:ProfileButton Grid.Column="2" Name="AlbumsProfile" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                 AvatarPath="{Binding ProfileAvatarPath}" Command="{Binding OpenSettingsCommand}" />
+                        </Grid>
+                        <ContentControl Grid.Row="1" Name="AlbumsHost" Content="{Binding AlbumsRoot}"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                    </Grid>
+                    <Grid Name="ArtistsRoot" RowDefinitions="Auto,*" IsVisible="{Binding IsArtistsSelected}">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Classes="tab-header">
+                            <views:FitWidth Name="ArtistsTitleFit" VerticalAlignment="Center">
+                                <TextBlock Name="ArtistsTitle" Classes="title" Text="{loc:T Nav.Artists}" TextTrimming="CharacterEllipsis" />
+                            </views:FitWidth>
+                            <views:ProfileButton Grid.Column="1" Name="ArtistsProfile" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                 AvatarPath="{Binding ProfileAvatarPath}" Command="{Binding OpenSettingsCommand}" />
+                        </Grid>
+                        <ContentControl Grid.Row="1" Name="ArtistsHost" Content="{Binding ArtistsRoot}"
                                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
                     </Grid>
                 </Panel>
@@ -179,11 +227,13 @@
                                 <!-- The selected tab's inner capsule: the host slides between tabs, the
                                      droplet lifts while it travels (ShellView.LiftSelectionPill). -->
                                 <Panel Name="SelectionPillHost" HorizontalAlignment="Left" Margin="0,4" IsHitTestVisible="False">
-                                    <views:GlassDroplet Name="SelectionPill" Background="{DynamicResource PhoneChromeSelectedBrush}" CornerRadius="27"
+                                    <views:GlassDroplet Name="SelectionPill" Background="{DynamicResource PhoneChromeSelectedBrush}" CornerRadius="27" StaysGlass="{Binding GlassTabPill}"
                                                         UseAppGlass="False" IsGlassActive="True" BlurRadius="0" EdgeThickness="0" />
                                 </Panel>
                                 <!-- Filled glyphs on every tab, as Apple's: the selected one takes the accent. -->
-                                <!-- Apple Music's order: Home first (the start tab), Search last. -->
+                                <!-- Apple Music's order: Home first (the start tab), Search last. Settings ›
+                                     Tab Bar picks which tabs stand here and in what order: the code-behind
+                                     gives the bar one column per tab and hides the rest (ApplyBarTabs). -->
                                 <Grid Name="TabBar" ColumnDefinitions="*,*,*,*,*">
                                     <Button Grid.Column="0" Name="HomeTab" Classes="tab" Classes.selected="{Binding IsHomeSelected}"
                                             Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:MobileTab.Home}">
@@ -220,6 +270,27 @@
                                             <views:FitWidth MinScale="0.75" HorizontalAlignment="Center"><TextBlock Text="{loc:T Mobile.Search}" /></views:FitWidth>
                                         </StackPanel>
                                     </Button>
+                                    <Button Name="SongsTab" Classes="tab" Classes.selected="{Binding IsSongsSelected}" IsVisible="False"
+                                            Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:MobileTab.Songs}">
+                                        <StackPanel Spacing="2">
+                                            <PathIcon Data="{DynamicResource TabSongsFilledIcon}" />
+                                            <views:FitWidth MinScale="0.75" HorizontalAlignment="Center"><TextBlock Text="{loc:T Nav.Songs}" /></views:FitWidth>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Name="AlbumsTab" Classes="tab" Classes.selected="{Binding IsAlbumsSelected}" IsVisible="False"
+                                            Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:MobileTab.Albums}">
+                                        <StackPanel Spacing="2">
+                                            <PathIcon Data="{DynamicResource TabAlbumsFilledIcon}" />
+                                            <views:FitWidth MinScale="0.75" HorizontalAlignment="Center"><TextBlock Text="{loc:T Nav.Albums}" /></views:FitWidth>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Name="ArtistsTab" Classes="tab" Classes.selected="{Binding IsArtistsSelected}" IsVisible="False"
+                                            Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:MobileTab.Artists}">
+                                        <StackPanel Spacing="2">
+                                            <PathIcon Data="{DynamicResource TabArtistsFilledIcon}" />
+                                            <views:FitWidth MinScale="0.75" HorizontalAlignment="Center"><TextBlock Text="{loc:T Nav.Artists}" /></views:FitWidth>
+                                        </StackPanel>
+                                    </Button>
                                 </Grid>
                             </Panel>
 
@@ -232,6 +303,9 @@
                                     <PathIcon Data="{DynamicResource TabFavoritesFilledIcon}" IsVisible="{Binding IsFavoritesSelected}" />
                                     <PathIcon Data="{DynamicResource TabPlaylistsFilledIcon}" IsVisible="{Binding IsPlaylistsSelected}" />
                                     <PathIcon Data="{DynamicResource TabSearchFilledIcon}" IsVisible="{Binding IsSearchSelected}" />
+                                    <PathIcon Data="{DynamicResource TabSongsFilledIcon}" IsVisible="{Binding IsSongsSelected}" />
+                                    <PathIcon Data="{DynamicResource TabAlbumsFilledIcon}" IsVisible="{Binding IsAlbumsSelected}" />
+                                    <PathIcon Data="{DynamicResource TabArtistsFilledIcon}" IsVisible="{Binding IsArtistsSelected}" />
                                 </Panel>
                             </Button>
                         </Panel>
@@ -260,8 +334,9 @@
                                  edge along the bottom: progress at a glance, as the full player shows it.
                                  Each is a Settings › Appearance › Player Bar switch, both off by default:
                                  then the capsule is plain glass, as Apple's. -->
+                            <!-- Left to right in Arabic too: a playback timeline (MobileStyles). -->
                             <Border Name="MiniProgress" CornerRadius="26" ClipToBounds="True" IsHitTestVisible="False"
-                                    IsVisible="{Binding ShowsMiniProgress}">
+                                    IsVisible="{Binding ShowsMiniProgress}" FlowDirection="LeftToRight">
                                 <views:FractionPanel Fraction="{Binding Player.ProgressFraction}">
                                     <Border Name="MiniProgressFill" Background="{Binding MiniProgressFill}" IsVisible="{Binding ShowMiniProgressFill}" />
                                     <Border Name="MiniProgressLine" Background="{Binding MiniProgressLine}" Height="2"
@@ -269,7 +344,7 @@
                                 </views:FractionPanel>
                             </Border>
                             <Border Background="{DynamicResource GlassBarSheen}" CornerRadius="26" IsHitTestVisible="False" />
-                            <Grid ColumnDefinitions="*,Auto,Auto" Margin="10,0,6,0">
+                            <Grid ColumnDefinitions="*,Auto" Margin="10,0,6,0">
                                 <!-- Stretch both ways: Fluent sets Left/Center, which shrank the tap target
                                      to the title text on device (MiniBar_TitleButton_FillsTheWholeRow). -->
                                 <!-- Swipe sideways for the next (left) or previous (right) song: the row
@@ -329,15 +404,18 @@
                                     </StackPanel>
                                 </Grid>
                                 </Panel>
-                                <Button Grid.Column="1" Name="MiniPlayButton" Classes="icon mini tx" Command="{Binding Player.TogglePlayPauseCommand}">
-                                    <controls:TransportGlyph Name="MiniPlayGlyph" Kind="PlayPause" IsPlaying="{Binding Player.IsPlaying}" />
-                                </Button>
-                                <!-- Expanded only, like Apple's: the folded row has room for Play alone.
-                                     Greyed when there is nothing to skip to. -->
-                                <Button Grid.Column="2" Name="MiniNextButton" Classes="icon mini tx" Classes.unavailable="{Binding !Player.HasNext}"
-                                        IsEnabled="{Binding Player.HasNext}" Command="{Binding Player.NextCommand}">
-                                    <controls:TransportGlyph Name="MiniNextGlyph" Classes="forward" Kind="Next" />
-                                </Button>
+                                <!-- Play, then Next, left to right in Arabic too: media transport keeps its order. -->
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" FlowDirection="LeftToRight">
+                                    <Button Name="MiniPlayButton" Classes="icon mini tx" AutomationProperties.Name="{loc:T Mobile.PlayPause}" Command="{Binding Player.TogglePlayPauseCommand}">
+                                        <controls:TransportGlyph Name="MiniPlayGlyph" Kind="PlayPause" IsPlaying="{Binding Player.IsPlaying}" />
+                                    </Button>
+                                    <!-- Expanded only, like Apple's: the folded row has room for Play alone.
+                                         Greyed when there is nothing to skip to. -->
+                                    <Button Name="MiniNextButton" Classes="icon mini tx" AutomationProperties.Name="{loc:T Mobile.Next}" Classes.unavailable="{Binding !Player.HasNext}"
+                                            IsEnabled="{Binding Player.HasNext}" Command="{Binding Player.NextCommand}">
+                                        <controls:TransportGlyph Name="MiniNextGlyph" Classes="forward" Kind="Next" />
+                                    </Button>
+                                </StackPanel>
                             </Grid>
                         </Panel>
                     </controls:GlassPanel>
@@ -359,8 +437,10 @@
         <!-- Over the app while a sheet is up: dims it and takes the taps meant for it. -->
         <Border Name="SheetDim" Background="Black" Opacity="0" IsVisible="False" />
 
-        <!-- Sheets (Settings) and the pages pushed inside them (Account), over the tab bar. -->
-        <views:PageStack Name="SheetHost" Margin="{Binding TopSafePadding}" />
+        <!-- Sheets (Settings) and the pages pushed inside them (Account, Listening History's Show
+             All), over the tab bar. A pushed page that draws no backdrop of its own gets the page
+             colour, as in PageHost: the app under the sheet no longer shows through it. -->
+        <views:PageStack Name="SheetHost" Margin="{Binding TopSafePadding}" PageBackground="{DynamicResource PhoneBackgroundBrush}" />
 
         <!-- Always dark (ruling 8), whatever the app theme: the scope makes Fluent's slider
              tracks and theme-brushed icons resolve their dark resources over the dark scrim.

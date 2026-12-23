@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Noctis.Services;
 
@@ -16,6 +17,9 @@ public static class DebugLog
     private static readonly List<string> Lines = new();
     private static readonly HashSet<string> OnceKeys = new(StringComparer.Ordinal);
     private static bool _seeded;
+    // How many lines at the start of Lines are the system-info header. The ring drops its
+    // oldest lines after these, never the header itself.
+    private static int _headerLines;
 
     // Disk mirror (CrashJournal). Invoked inside Lock so the file gets lines in
     // exactly the order the ring does.
@@ -58,11 +62,13 @@ public static class DebugLog
             SeedLocked();
             var line = $"[{DateTime.Now:HH:mm:ss}] [{source}] {message}";
             Lines.Add(line);
+            // The oldest lines go, but not the header: it used to be the first thing dropped,
+            // so a session past 500 lines copied a log with no version, OS or install location.
             if (Lines.Count > MaxLines)
-                Lines.RemoveRange(0, Lines.Count - MaxLines);
+                Lines.RemoveRange(_headerLines, Lines.Count - MaxLines);
             InvokeSinkLocked(line);
         }
-        Changed?.Invoke();
+        RaiseChanged();
     }
 
     public static void Write(string source, Exception ex) => Write(source, ex.ToString());
@@ -122,6 +128,23 @@ public static class DebugLog
         catch { _sink = null; /* a mirror that cannot write: stay memory-only */ }
     }
 
+    /// <summary>
+    /// Raises <see cref="Changed"/> with each subscriber contained, like the sink: a log view's
+    /// refresh must never throw into the code that was logging. Write runs on scan workers, and a
+    /// subscriber's Dispatcher.UIThread.Post there threw NullReferenceException in the instant
+    /// Avalonia was still building a UI dispatcher another worker had asked for, which skipped the
+    /// file that worker was about to read.
+    /// </summary>
+    private static void RaiseChanged()
+    {
+        if (Changed is not { } handlers) return;
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try { ((Action)handler)(); }
+            catch { /* a view of the log, never the log itself */ }
+        }
+    }
+
     /// <summary>Current log contents as one string (oldest first).</summary>
     public static string Snapshot()
     {
@@ -130,6 +153,51 @@ public static class DebugLog
             SeedLocked();
             return string.Join(Environment.NewLine, Lines);
         }
+    }
+
+    /// <summary>
+    /// The header and the newest <paramref name="tailLines"/> lines, with one line between
+    /// them saying how many were left out. For a view that lays the text out again on every
+    /// write (the Settings log pane): the whole ring is up to 500 entries, and re-wrapping
+    /// all of it per log line made Settings stutter. <see cref="Snapshot()"/> stays complete.
+    /// </summary>
+    public static string Snapshot(int tailLines)
+    {
+        lock (Lock)
+        {
+            SeedLocked();
+            return ComposeTail(Lines, _headerLines, tailLines);
+        }
+    }
+
+    /// <summary>
+    /// The first <paramref name="headLines"/> and last <paramref name="tailLines"/> lines of
+    /// <paramref name="text"/> (see <see cref="Snapshot(int)"/>); the text itself when it is
+    /// no longer than that.
+    /// </summary>
+    public static string Tail(string text, int headLines, int tailLines)
+    {
+        var lines = text.Split('\n');
+        if (lines.Length <= headLines + tailLines) return text;
+        for (var i = 0; i < lines.Length; i++)
+            lines[i] = lines[i].TrimEnd('\r');
+        return ComposeTail(lines, headLines, tailLines);
+    }
+
+    internal static string ComposeTail(IReadOnlyList<string> lines, int headLines, int tailLines)
+    {
+        headLines = Math.Clamp(headLines, 0, lines.Count);
+        tailLines = Math.Max(tailLines, 0);
+        var hidden = lines.Count - headLines - tailLines;
+        if (hidden <= 0) return string.Join(Environment.NewLine, lines);
+
+        var sb = new StringBuilder();
+        for (var i = 0; i < headLines; i++)
+            sb.AppendLine(lines[i]);
+        sb.Append($"… {hidden} earlier {(hidden == 1 ? "line" : "lines")} not shown here (Copy Logs includes them)");
+        for (var i = lines.Count - tailLines; i < lines.Count; i++)
+            sb.AppendLine().Append(lines[i]);
+        return sb.ToString();
     }
 
     /// <summary>Clears the session log, keeping the system-info header.</summary>
@@ -148,7 +216,7 @@ public static class DebugLog
             foreach (var line in Lines)
                 InvokeSinkLocked(line);
         }
-        Changed?.Invoke();
+        RaiseChanged();
     }
 
     /// <summary>
@@ -178,5 +246,6 @@ public static class DebugLog
         Lines.Add($"Install location: {(string.IsNullOrEmpty(appImage) ? AppContext.BaseDirectory : appImage)}");
         Lines.Add($"Session started: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         Lines.Add("────────────────────────────");
+        _headerLines = Lines.Count;
     }
 }

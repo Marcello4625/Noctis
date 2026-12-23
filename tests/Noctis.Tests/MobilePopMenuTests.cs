@@ -32,10 +32,70 @@ public class MobilePopMenuTests(ITestOutputHelper output)
     {
         for (var i = 0; i < frames; i++)
         {
+            var start = Now();
             Dispatcher.UIThread.RunJobs();
             AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+            FrameSpans.Add((start, Now()));
             Thread.Sleep(16);   // the frame clock is the wall clock
         }
+    }
+
+    private static double Now() => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>Each frame's work, start to end (ms): the transitions step somewhere inside it.</summary>
+    private static readonly List<(double Start, double End)> FrameSpans = new();
+
+    /// <summary>How long a run of <paramref name="durationMs"/> on <paramref name="ease"/> takes
+    /// to get past eased progress <paramref name="from"/> (Enter), and from there on to
+    /// <paramref name="to"/> (Cross).</summary>
+    private static (double EnterMs, double CrossMs) EaseSpan(Avalonia.Animation.Easings.Easing ease, double durationMs, double from, double to)
+    {
+        double? entered = null;
+        for (var i = 0; i <= 10000; i++)
+        {
+            var p = i / 10000.0;
+            var v = ease.Ease(p);
+            if (entered == null && v > from) entered = p;
+            if (entered != null && v >= to) return (entered.Value * durationMs, (p - entered.Value) * durationMs);
+        }
+        return ((entered ?? 1) * durationMs, durationMs);
+    }
+
+    /// <summary>
+    /// The frames show <paramref name="what"/> on its way between <paramref name="lo"/> and
+    /// <paramref name="hi"/> (a glide, not a snap): a value between the two. Or, when it went
+    /// across in one frame, that frame was at least as long as the motion takes to cross: then no
+    /// frame could have landed inside, which is noted in <paramref name="undecided"/>, not passed.
+    /// With real Skia (NOCTIS_TEST_SKIA=1, drawing the glass on the CPU) a frame of the pop took
+    /// 110-270 ms here (12-14), as long as the whole 160 ms fade; a snap shows as a jump across in
+    /// one short frame. <paramref name="frames"/> holds each value's frame (the first value's: the
+    /// moment the motion was asked for). The pop holds its start pose until drawn, so the motion
+    /// is under way only after the last frame still on the start value.
+    /// </summary>
+    private static void AssertMovesThrough(string what, IReadOnlyList<double> values, IReadOnlyList<(double Start, double End)> frames,
+        double lo, double hi, (double EnterMs, double CrossMs) span, List<string> undecided)
+    {
+        if (values.Any(v => v > lo && v < hi)) return;
+        var shown = string.Join(" ", values.Select(v => v.ToString("0.000")));
+        for (var i = 1; i < values.Count; i++)
+        {
+            var (a, b) = (values[i - 1], values[i]);
+            if (!(a <= lo && b >= hi || a >= hi && b <= lo)) continue;
+            var longest = frames[i].End - frames[i - 1].Start;   // the most time apart the two steps can be
+            Assert.True(longest >= span.CrossMs,
+                $"{what} snapped: across ({lo}, {hi}) in a frame of at most {longest:0} ms, the motion takes {span.CrossMs:0} ms to cross: {shown}");
+            undecided.Add($"{what} went across ({lo}, {hi}) in one frame of up to {longest:0} ms, the motion takes {span.CrossMs:0} ms");
+            return;
+        }
+        // Not across at all. The card hides on the close's timer (wall clock): with slow frames it
+        // can go before a frame came after the motion got under way.
+        // The motion started after the last frame still on the start value, by the end of the
+        // next one at the latest: the least time it has run by the last frame.
+        var still = values.Count - 1;
+        while (still > 0 && values[still] != values[0]) still--;
+        var after = still + 1 < values.Count - 1 ? frames[^1].Start - frames[still + 1].End : 0;
+        Assert.True(after <= span.EnterMs, $"{what} never moved off {values[0]:0.000} in {after:0} ms (it would have in {span.EnterMs:0} ms): {shown}");
+        undecided.Add($"{what}: the card hid before a frame came {span.EnterMs:0} ms into the motion (frames: {shown})");
     }
 
     /// <summary>A real tap on <paramref name="target"/>'s centre: press and release.</summary>
@@ -96,11 +156,79 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         window.Close();
     }
 
+    /// <summary>The first ⋯ after launch built its rows inside the tap's frame (61-75 ms on an S23,
+    /// 11-14). A moment after launch the song menu is built while hidden: nothing shows, nothing
+    /// takes a tap, and the first open rebinds those very rows to the song instead of building them.</summary>
+    [AvaloniaFact]
+    public void TheSongMenu_IsBuiltWhileHidden_SoTheFirstOpenOnlyRebindsIt()
+    {
+        var (rig, window, view) = OpenNowPlaying();
+        using var _ = rig;
+        var menu = MenuOf(view);
+        menu.Prebuild();
+        Assert.False(menu.IsVisible);
+        Assert.False(menu.IsHitTestVisible);
+        var built = MobileFixtures.Named<Button>(menu, "MenuAddToPlaylist");
+
+        var more = MobileFixtures.Named<Button>(view, "NowPlayingMore");
+        Tap(window, more);
+        Pump(30);
+        Assert.True(menu.IsVisible);
+        Assert.True(menu.IsHitTestVisible);
+        Assert.Same(built, MobileFixtures.Named<Button>(menu, "MenuAddToPlaylist"));
+        var sheet = Assert.IsType<ContextSheetViewModel>(menu.FindControl<ContentControl>("MenuContent")!.Content);
+        Assert.Equal("Tone", sheet.Track!.Title);
+        Assert.Equal(1, ScaleOf(menu.FindControl<Panel>("Card")!), 3);
+
+        // Once a menu has opened there is nothing left to build: a late prebuild leaves it alone.
+        rig.Shell.CloseSheet();
+        Pump(30);
+        menu.Prebuild();
+        Assert.Same(sheet, menu.FindControl<ContentControl>("MenuContent")!.Content);
+        window.Close();
+    }
+
+    /// <summary>The glass is lite while the card moves (S23 11-14: the full glass cost frames over
+    /// 25 ms through most of the pop): lite from the open's first frame through the spring, the full
+    /// glass at rest (cross-faded in), lite again as soon as the close starts.</summary>
+    [AvaloniaFact]
+    public void TheGlass_IsLiteWhileTheCardMoves_AndFullAtRest()
+    {
+        var (rig, window, view) = OpenNowPlaying();
+        using var _ = rig;
+        var menu = MenuOf(view);
+        var glass = menu.FindControl<GlassPanel>("Glass")!;
+        Assert.Equal(0, glass.Lite);                                     // the default: full glass
+
+        var more = MobileFixtures.Named<Button>(view, "NowPlayingMore");
+        more.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        more.Command!.Execute(null);
+        Assert.Equal(1, glass.Lite);                                     // the start pose
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var liteDuringSpring = new List<double>();
+        while (clock.Elapsed.TotalMilliseconds < PopMenu.PopOpenMs * 0.8)
+        {
+            Pump(1);
+            liteDuringSpring.Add(glass.Lite);
+        }
+        Assert.All(liteDuringSpring, l => Assert.Equal(1, l));
+        Pump((int)((PopMenu.PopOpenMs + PopMenu.LiteOutMs) / 16) + 20);
+        Assert.Equal(0, glass.Lite, 3);                                  // at rest: the full glass
+        Assert.Equal(1, glass.Fade, 3);
+
+        rig.Shell.CloseSheet();
+        Pump((int)(PopMenu.LiteInMs / 16) + 4);
+        Assert.True(glass.Lite > 0.99 || !menu.IsVisible, $"lite {glass.Lite} while closing");
+        Pump(30);
+        Assert.False(menu.IsVisible);
+        window.Close();
+    }
+
     /// <summary>The phone's pop (tester 11-04): the card starts at <see cref="PopMenu.PopScale"/>
     /// with its frost and the dim faded out, holds that pose until it has been drawn, then springs
-    /// out of the ⋯ button (most of the way at once, a hair past, settled), the frost and the dim
-    /// in together; the close is quicker and heads back into the button, inert at once, hiding
-    /// the card after it.</summary>
+    /// out of the ⋯ button (most of the way at once, a hair past, settled), the frost whole at once
+    /// and the rows and the dim fading in over it; the close is quicker and heads back into the
+    /// button, inert at once, hiding the card after it.</summary>
     [AvaloniaFact]
     public void TheMenu_GrowsOutOfTheButton_AndShrinksBackIntoIt_Smoothly()
     {
@@ -129,9 +257,14 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         // the slow first frame. (Headless, the dispatcher runs those frames as jobs.)
         Assert.Null(card.Transitions);
 
+        var body = menu.FindControl<ScrollViewer>("Body")!;
         var scales = new List<double> { PopMenu.PopScale };
         var fades = new List<double> { 0 };
         var dims = new List<double> { 0 };
+        var rows = new List<double> { body.Opacity };
+        FrameSpans.Clear();
+        var asked = Now();
+        FrameSpans.Add((asked, asked));
         var checkedTransitions = false;
         for (var i = 0; i < 40; i++)
         {
@@ -139,24 +272,36 @@ public class MobilePopMenuTests(ITestOutputHelper output)
             scales.Add(ScaleOf(card));
             fades.Add(glass.Fade);
             dims.Add(dim.Opacity);
+            rows.Add(body.Opacity);
             if (!checkedTransitions && card.Transitions is { Count: > 0 })
             {
                 checkedTransitions = true;
                 var grow = Assert.IsType<TransformOperationsTransition>(Assert.Single(card.Transitions));
                 Assert.Equal(TimeSpan.FromMilliseconds(PopMenu.PopOpenMs), grow.Duration);
                 Assert.IsType<PopSpringEase>(grow.Easing);
-                var frost = Assert.IsType<DoubleTransition>(Assert.Single(glass.Transitions!));
+                var content = Assert.IsType<DoubleTransition>(Assert.Single(body.Transitions!));
                 var shade = Assert.IsType<DoubleTransition>(Assert.Single(dim.Transitions!));
-                Assert.Equal(TimeSpan.FromMilliseconds(PopMenu.PopFadeMs), frost.Duration);
-                Assert.Equal(frost.Duration, shade.Duration);                // the dim fades with the frost
-                Assert.Same(frost.Easing, shade.Easing);
+                Assert.Equal(TimeSpan.FromMilliseconds(PopMenu.PopFadeMs), content.Duration);
+                Assert.Equal(content.Duration, shade.Duration);              // the dim fades with the rows
+                Assert.Same(content.Easing, shade.Easing);
             }
         }
+        // Beta 6: the glass is whole on the first frame anything of the card shows; the rows fade
+        // in over it, never ahead of it (a half-strength frost under readable rows read as the
+        // glass arriving late).
+        Assert.All(fades, f => Assert.True(f == 0 || f == 1, $"glass faded in: {string.Join(" ", fades)}"));
+        for (var i = 0; i < rows.Count; i++)
+            Assert.True(fades[i] >= rows[i], $"frame {i}: rows {rows[i]:0.000} over glass {fades[i]:0.000}");
+        var undecided = new List<string>();
+        AssertMovesThrough("the rows", rows, FrameSpans, 0.02, 0.98,
+            EaseSpan(PopMenu.PopFadeEase, PopMenu.PopFadeMs, 0.02, 0.98), undecided);   // the rows still glide in
+        var openFrames = FrameSpans.ToList();
         Assert.True(checkedTransitions);
         output.WriteLine("open scale: " + string.Join(" ", scales.Select(v => v.ToString("0.0000"))));
         output.WriteLine("open fade:  " + string.Join(" ", fades.Select(v => v.ToString("0.000"))));
         output.WriteLine("open dim:   " + string.Join(" ", dims.Select(v => v.ToString("0.000"))));
-        Assert.Contains(scales, s => s > PopMenu.PopScale + 0.02 && s < 0.99);   // frames in between: a glide, not a snap
+        AssertMovesThrough("the open's scale", scales, openFrames, PopMenu.PopScale + 0.02, 0.99,     // frames in between: a glide, not a snap
+            EaseSpan(PopMenu.PopEase, PopMenu.PopOpenMs, 0.02 / (1 - PopMenu.PopScale), (0.99 - PopMenu.PopScale) / (1 - PopMenu.PopScale)), undecided);
         Assert.Equal(1, scales[^1], 3);
         Assert.Equal(1, fades[^1], 3);
         Assert.Equal(1, dims[^1], 3);
@@ -173,19 +318,36 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         Assert.Equal(TimeSpan.FromMilliseconds(PopMenu.PopCloseMs), shrink.Duration);
         Assert.True(shrink.Duration < TimeSpan.FromMilliseconds(PopMenu.PopOpenMs), "the close is quicker than the open");
         Assert.Equal(origin, card.RenderTransformOrigin.ToPixels(card.Bounds.Size));   // back into the button
-        var closing = new List<double>();
+        var closing = new List<double> { ScaleOf(card) };
         var closingFade = new List<double>();
+        var closingRows = new List<double> { body.Opacity };
+        FrameSpans.Clear();
+        var closed = Now();
+        FrameSpans.Add((closed, closed));
         for (var i = 0; i < (int)(PopMenu.PopCloseMs / 16) + 8 && menu.IsVisible; i++)
         {
             Pump(1);
+            if (!menu.IsVisible) break;
             closing.Add(ScaleOf(card));
             closingFade.Add(glass.Fade);
+            closingRows.Add(body.Opacity);
         }
         output.WriteLine("close scale: " + string.Join(" ", closing.Select(v => v.ToString("0.000"))));
         output.WriteLine("close fade:  " + string.Join(" ", closingFade.Select(v => v.ToString("0.000"))));
-        Assert.Contains(closing, s => s > PopMenu.PopCloseScale + 1e-3 && s < 1 - 1e-3);  // shrinks through the frames
+        output.WriteLine("close rows:  " + string.Join(" ", closingRows.Select(v => v.ToString("0.000"))));
+        // Shrinks through the frames.
+        var shrinkSpan = 1 - PopMenu.PopCloseScale;
+        AssertMovesThrough("the close's scale", closing, FrameSpans.Take(closing.Count).ToList(), PopMenu.PopCloseScale + 1e-3, 1 - 1e-3,
+            EaseSpan(PopMenu.PopCloseEase, PopMenu.PopCloseMs, 1e-3 / shrinkSpan, 1 - 1e-3 / shrinkSpan), undecided);
+        // The rows fade out on the whole glass, which goes with the card: no faded glass lingers.
+        Assert.All(closingFade, f => Assert.Equal(1, f));
+        AssertMovesThrough("the close's rows", closingRows, FrameSpans.Take(closingRows.Count).ToList(), 0.02, 0.98,
+            EaseSpan(PopMenu.PopCloseFadeEase, PopMenu.PopCloseMs, 0.02, 0.98), undecided);
         Assert.False(menu.IsVisible);
         window.Close();
+        // Everything else held; what the frames were too slow to show is said, not passed.
+        if (undecided.Count > 0)
+            Assert.Skip("frames too slow to see the motion: " + string.Join("; ", undecided));
     }
 
     /// <summary>The open curve: a spring that is most of the way there at once, runs a hair past
@@ -296,7 +458,7 @@ public class MobilePopMenuTests(ITestOutputHelper output)
             var fade = PopMenu.PopFadeEase.Ease(Math.Min(1, t * PopMenu.PopOpenMs / PopMenu.PopFadeMs));
             var scale = PopMenu.PopScale + (1 - PopMenu.PopScale) * spring.Ease(t);
             foreach (var c in new Control[] { card, glass, body, dim }) c.Transitions = null;
-            glass.Fade = fade;
+            glass.Fade = 1;   // whole from the first frame (PopIn)
             body.Opacity = fade;
             dim.Opacity = fade;
             card.RenderTransform = new PopPose(scale, 0).Transform();
@@ -336,14 +498,14 @@ public class MobilePopMenuTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Now Playing's artist line (owner 10-14, Apple Music's): a tap pops a small glass bubble out
-    /// of the artist with only Go to Album (the album under it) and Go to Artist (every credited
-    /// artist under it), sitting just above the text with its lower-left corner by it, growing
-    /// out of it. Back or a tap outside closes only the bubble; each row closes the player and
-    /// opens its page, the artist row the one the ⋯ menu's Go to Artist opens.
+    /// Now Playing's artist line on a song with several artists (beta 6, #mobile-beta; the bubble
+    /// is Apple Music's, owner 10-14): a tap pops a small glass bubble out of the artist with one
+    /// row per credited artist, sitting just above the text with its lower-left corner by it,
+    /// growing out of it. Back or a tap outside closes only the bubble; a row closes the player
+    /// and opens that artist. The title opens the album, with no bubble.
     /// </summary>
     [AvaloniaFact]
-    public void TheArtistLine_PopsGoToAlbumAndGoToArtist_OutOfItself()
+    public void TheArtistLine_OnSeveralArtists_PopsOneRowEach_OutOfItself()
     {
         var song = MobileFixtures.Song("Leave the Door Open", artist: "Bruno Mars, Anderson .Paak & Silk Sonic");
         var album = MobileFixtures.MakeAlbum("An Evening with Silk Sonic", "Bruno Mars", song);
@@ -360,6 +522,8 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         }
 
         Button ArtistLine() => MobileFixtures.Named<Button>(view.FindControl<NowPlayingPage>("NowPlaying")!, "ArtistButton");
+        Button TitleLine() => MobileFixtures.Named<Button>(view.FindControl<NowPlayingPage>("NowPlaying")!, "TitleButton");
+        List<Button> Rows() => MobileFixtures.Named<ItemsControl>(menu, "LinkRows").GetVisualDescendants().OfType<Button>().ToList();
 
         rig.Shell.Player.PlayTracks(rig.Library.TrackList, 0);
         OpenPlayer();
@@ -372,15 +536,15 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         Assert.IsType<TrackLinksMenuViewModel>(rig.Shell.PopMenu);
         Assert.True(rig.Shell.IsNowPlayingOpen);
         Assert.Equal(1, ScaleOf(card), 3);
-        foreach (var name in new[] { "LinkGoToAlbum", "LinkGoToArtist" })
-            Assert.True(MobileFixtures.Named<Control>(menu, name).IsEffectivelyVisible, name);
-        Assert.Equal(2, MobileFixtures.Named<StackPanel>(menu, "LinkRows").Children.Count);
+        Assert.Equal(2, Rows().Count);
+        Assert.All(Rows(), r => Assert.True(r.IsEffectivelyVisible));
         Assert.DoesNotContain(menu.GetVisualDescendants().OfType<Control>(), c => c.Name is "MenuFavourite" or "Tiles" or "MenuAddToQueue");
         var texts = menu.GetVisualDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
-        Assert.Equal(new[] { "Go to Album", "An Evening with Silk Sonic", "Go to Artist", "Bruno Mars, Anderson .Paak & Silk Sonic" }, texts);
-        // The ⋯ menu's glyphs (the desktop's).
+        // Split as the Artists list splits (Settings › Library separators: "&" is not one by default).
+        Assert.Equal(new[] { "Bruno Mars", "Anderson .Paak & Silk Sonic" }, texts);
+        // The ⋯ menu's artist glyph (the desktop's) on each row.
         var glyphs = menu.GetVisualDescendants().OfType<PathIcon>().Select(i => i.Data).ToList();
-        Assert.Equal(new[] { card.FindResource("PhAlbum"), card.FindResource("PhArtist") }, glyphs);
+        Assert.Equal(new[] { card.FindResource("PhArtist"), card.FindResource("PhArtist") }, glyphs);
         Assert.All(glyphs, Assert.NotNull);
 
         // Apple's place: just above the artist, its lower-left corner by the text, over the title.
@@ -409,27 +573,21 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         Assert.True(rig.Shell.IsNowPlayingOpen);
         Pump(15);
 
-        // Go to Album: the player closes and the album opens.
+        // A row: the player closes and that artist opens.
         Tap(window, artist);
         Pump(25);
-        Tap(window, MobileFixtures.Named<Button>(menu, "LinkGoToAlbum"));
+        Tap(window, Rows()[1]);
+        Assert.False(rig.Shell.IsMenuOpen);
+        Assert.False(rig.Shell.IsNowPlayingOpen);
+        Assert.Equal("Anderson .Paak & Silk Sonic", Assert.IsType<ArtistPageViewModel>(rig.Shell.CurrentPage).Title);
+        Pump(15);
+
+        // The title: straight to the album, no bubble.
+        OpenPlayer();
+        Tap(window, TitleLine());
         Assert.False(rig.Shell.IsMenuOpen);
         Assert.False(rig.Shell.IsNowPlayingOpen);
         Assert.Equal(album.Id, Assert.IsType<AlbumPageViewModel>(rig.Shell.CurrentPage).AlbumId);
-        Pump(15);
-
-        // Go to Artist: the artist the ⋯ menu's Go to Artist opens (the one the song is filed under).
-        OpenPlayer();
-        Tap(window, ArtistLine());
-        Pump(25);
-        Tap(window, MobileFixtures.Named<Button>(menu, "LinkGoToArtist"));
-        Assert.False(rig.Shell.IsMenuOpen);
-        Assert.False(rig.Shell.IsNowPlayingOpen);
-        Assert.Equal(song.GroupingArtist, Assert.IsType<ArtistPageViewModel>(rig.Shell.CurrentPage).Title);
-        Pump(15);
-        rig.Shell.OpenTrackSheetCommand.Execute(song);
-        rig.Shell.Sheet!.GoToArtistCommand.Execute(null);
-        Assert.Equal(song.GroupingArtist, rig.Shell.CurrentPage!.Title);
         window.Close();
     }
 
@@ -497,13 +655,20 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         AssertWaveform(menu);
         Assert.DoesNotContain(menu.GetVisualDescendants().OfType<Control>(), c => c.Name is "Tiles" or "MenuAddToQueue" or "OptionItems");
 
-        // OK: only the card closes, with the menu's close.
+        // OK: only the card closes, with the menu's close. Its transitions are read as the close
+        // sets them: with real rendering (NOCTIS_TEST_SKIA=1) the tap's own frames took 446 ms, the
+        // 200 ms close had finished inside the tap and dropped them again (12-13).
+        Transitions? closeTransitions = null;
+        card.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == Animatable.TransitionsProperty && e.NewValue is Transitions { Count: > 0 } set) closeTransitions = set;
+        };
         Tap(window, MobileFixtures.Named<Button>(menu, "QualityDone"));
         Assert.False(rig.Shell.IsMenuOpen);
         Assert.True(rig.Shell.IsNowPlayingOpen);
         Assert.False(menu.IsHitTestVisible);
         Assert.Equal(TimeSpan.FromMilliseconds(PopMenu.PopCloseMs),
-            Assert.IsType<TransformOperationsTransition>(Assert.Single(card.Transitions!)).Duration);
+            Assert.IsType<TransformOperationsTransition>(Assert.Single(closeTransitions!)).Duration);
         Pump(15);
         Assert.False(menu.IsVisible);
 
@@ -949,5 +1114,131 @@ public class MobilePopMenuTests(ITestOutputHelper output)
         output.WriteLine($"light glass: {darkest:0.000} over black");
         Assert.True(PageTint.ContrastRatio(Brush(light, "MenuGlassText"), Gray(darkest)) >= 4.5);
         Assert.True(PageTint.ContrastRatio(Composite(Brush(light, "MenuGlassSecondaryText"), Gray(darkest)), Gray(darkest)) >= 4.5);
+    }
+
+    /// <summary>
+    /// S23 (11-14): the ⋯ over the lyrics cost 72-110 ms of the tap's frame on every open. The
+    /// card keeps its rows between opens, but the Rate row got a new list of stars each time and
+    /// built its five star buttons again. Now a reopen only rebinds: same star buttons, and a
+    /// small fraction of the first open's allocation.
+    /// </summary>
+    [AvaloniaFact]
+    public void Reopening_KeepsTheRows_IncludingTheStars()
+    {
+        var (rig, window, view) = OpenNowPlaying();
+        using var __ = rig;
+        Button FirstStar() => MenuOf(view).GetVisualDescendants().OfType<Button>().First(b => b.Classes.Contains("np-star"));
+
+        rig.Shell.OpenNowPlayingMenuCommand.Execute(null);
+        Pump(2);
+        var star = FirstStar();
+        rig.Shell.CloseSheet();
+        Pump(15);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        rig.Shell.OpenNowPlayingMenuCommand.Execute(null);
+        var reopen = GC.GetAllocatedBytesForCurrentThread() - before;
+        Pump(2);
+        output.WriteLine($"reopen: {reopen / 1024} KB");
+        Assert.Same(star, FirstStar());
+        Assert.InRange(reopen, 0, 200 * 1024);   // was ~875 KB: the star buttons built again
+        window.Close();
+    }
+
+    /// <summary>
+    /// The card kept only the last menu's view: a sort or filter menu (or the Library's, the
+    /// artist links, the quality card) in between threw the song menu's rows away, and the next ⋯
+    /// built all of them again inside the tap's frame. Each kind of menu now keeps its own built
+    /// view: back to a song's menu after a sort menu only rebinds the same rows.
+    /// </summary>
+    [AvaloniaFact]
+    public void ASortMenuInBetween_DoesNotRebuildTheSongMenu()
+    {
+        var (rig, window, view) = OpenNowPlaying();
+        using var __ = rig;
+        var menu = MenuOf(view);
+        var song = rig.Library.TrackList[0];
+        Button AddToPlaylist() => MobileFixtures.Named<Button>(menu, "MenuAddToPlaylist");
+
+        rig.Shell.OpenTrackMenu(song, null);
+        Pump(2);
+        var row = AddToPlaylist();
+        rig.Shell.CloseSheet();
+        Pump(15);
+        rig.Shell.ShowOptions(OptionsMenuViewModel.ForItems(new List<OptionsMenuItem>
+        {
+            new(rig.Shell, "Title", true, () => { }),
+            new(rig.Shell, "Artist", false, () => { }),
+        }));
+        Pump(2);
+        Assert.Contains(menu.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Artist" && t.IsEffectivelyVisible);
+        Assert.DoesNotContain(menu.GetVisualDescendants().OfType<Button>(), b => b.Name == "MenuAddToPlaylist" && b.IsEffectivelyVisible);
+        rig.Shell.CloseSheet();
+        Pump(15);
+
+        var other = MobileFixtures.Song("Other", artist: "Someone Else");
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        rig.Shell.OpenTrackMenu(other, null);
+        var reopen = GC.GetAllocatedBytesForCurrentThread() - before;
+        Pump(2);
+        output.WriteLine($"song menu after a sort menu: {reopen / 1024} KB");
+        Assert.Same(row, AddToPlaylist());
+        Assert.True(row.IsEffectivelyVisible);
+        Assert.Contains(menu.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Someone Else" && t.IsEffectivelyVisible);   // rebound
+        Assert.DoesNotContain(menu.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Artist" && t.IsEffectivelyVisible);
+        Assert.InRange(reopen, 0, 200 * 1024);
+        window.Close();
+    }
+    /// <summary>
+    /// Add to Playlist's list was a new list on every open, so the sheet built a row for every
+    /// playlist each time (40 playlists: 7.3 MB, headless). Opened again with the same playlists
+    /// it keeps its rows; a rename, a new or a deleted playlist still shows at once.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task ThePlaylistSheet_KeepsItsRows_UntilThePlaylistsChange()
+    {
+        using var rig = MobileFixtures.MakeRig(new[] { MobileFixtures.Song("A"), MobileFixtures.Song("B") });
+        for (var i = 0; i < 40; i++) await rig.Shell.Library.CreatePlaylistAsync("List " + i);
+        var window = MobileFixtures.Mount(rig.Shell, out var view);
+        var sheet = view.FindControl<ContextSheet>("Sheet")!;
+        List<Button> Rows() => sheet.GetVisualDescendants().OfType<Button>().Where(b => b.Classes.Contains("sheet-action")).ToList();
+        void OpenFor(Track track)
+        {
+            rig.Shell.OpenTrackMenu(track, null);
+            rig.Shell.Sheet!.ShowPlaylistsCommand.Execute(null);
+            MobileFixtures.Land(window);
+            window.UpdateLayout();
+        }
+        void Close()
+        {
+            rig.Shell.CloseSheet();
+            MobileFixtures.Land(window);
+            Pump(15);
+            window.UpdateLayout();
+        }
+
+        OpenFor(rig.Library.TrackList[0]);
+        var first = Rows()[0];
+        Assert.Equal(40, Rows().Count);
+        Close();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        OpenFor(rig.Library.TrackList[1]);
+        var reopen = GC.GetAllocatedBytesForCurrentThread() - before;
+        output.WriteLine($"playlist sheet reopened: {reopen / 1024} KB");
+        Assert.Same(first, Rows()[0]);
+        Assert.InRange(reopen, 0, 1024 * 1024);
+        Close();
+
+        // A rename and a new playlist: both show on the next open.
+        await rig.Shell.Library.RenamePlaylistAsync(rig.Shell.Library.Playlists.First(p => p.Name == "List 0"), "Renamed");
+        await rig.Shell.Library.CreatePlaylistAsync("Fresh");
+        OpenFor(rig.Library.TrackList[0]);
+        var names = Rows().Select(b => b.GetVisualDescendants().OfType<TextBlock>().First().Text).ToList();
+        Assert.Contains("Renamed", names);
+        Assert.Contains("Fresh", names);
+        Assert.DoesNotContain("List 0", names);
+        Assert.Equal(41, names.Count);
+        window.Close();
     }
 }

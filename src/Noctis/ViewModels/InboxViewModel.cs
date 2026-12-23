@@ -50,7 +50,7 @@ public partial class InboxViewModel : ViewModelBase, ISearchable
         _library.LibraryUpdated += (_, _) =>
         {
             _isDirty = true;
-            if (_isActive) Dispatcher.UIThread.Post(Refresh);
+            if (_isActive) Dispatcher.UIThread.Post(() => UiStallWatchdog.Time("InboxRefresh", Refresh));
         };
     }
 
@@ -118,13 +118,13 @@ public partial class InboxViewModel : ViewModelBase, ISearchable
     [RelayCommand(CanExecute = nameof(HasWaiting))]
     private void PlayAll()
     {
-        if (Tracks.Count > 0) _player.ReplaceQueueAndPlay(Tracks.ToList(), 0);
+        if (Tracks.Count > 0) _player.WithSource(PlaySource.Section(PlaySourceKind.Inbox)).PlayAll(Tracks.ToList());
     }
 
     [RelayCommand(CanExecute = nameof(HasWaiting))]
     private void ShuffleAll()
     {
-        if (Tracks.Count > 0) _player.PlayShuffled(Tracks.ToList());
+        if (Tracks.Count > 0) _player.WithSource(PlaySource.Section(PlaySourceKind.Inbox)).PlayShuffled(Tracks.ToList());
     }
 
     /// <summary>Double-click / Play: plays the list from that song, so Next walks the Inbox.</summary>
@@ -134,7 +134,7 @@ public partial class InboxViewModel : ViewModelBase, ISearchable
         if (track == null) return;
         var list = Tracks.ToList();
         var index = list.IndexOf(track);
-        _player.ReplaceQueueAndPlay(list, Math.Max(index, 0));
+        _player.WithSource(PlaySource.Section(PlaySourceKind.Inbox)).ReplaceQueueAndPlay(list, Math.Max(index, 0));
     }
 
     /// <summary>Moves the songs into the library (the row button, the menu, the header button
@@ -185,7 +185,7 @@ public partial class InboxViewModel : ViewModelBase, ISearchable
         await MetadataHelper.OpenAudioConverterDialog(new List<Track> { track });
     }
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task ToggleFavorite(Track track)
     {
         if (track == null) return;
